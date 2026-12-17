@@ -1,0 +1,4 @@
+interface:
+  display_name: "PCB Design"
+  short_description: "EDA-agnostic schematic & PCB engineering knowledge, SI/PDN/EMC rules, and Python PCB calculator."
+  default_prompt: "Use $pcb-design to review, plan, or audit this schematic and PCB layout."
