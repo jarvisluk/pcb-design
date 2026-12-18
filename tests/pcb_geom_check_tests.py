@@ -71,23 +71,23 @@ def _pad(
 
 class PcbGeomCheckTests(unittest.TestCase):
     # ------------------------------------------------------------------
-    # 1. Closed loops
+    # 1. Closed loops (ALL nets for same-layer trace-only; signal/diff for multi-layer)
     # ------------------------------------------------------------------
-    def test_detects_closed_loop_on_signal_net_and_excludes_gnd_power(self):
+    def test_detects_same_layer_trace_loops_on_signal_gnd_and_power(self):
         board = {
             "units": "mm",
             "tracks": [
-                # OVERCUR3Z trapezoid closed loop
+                # OVERCUR3Z trapezoid closed loop -> ERROR
                 _seg("l1", "OVERCUR3Z", 1, 0, 0, 4, 0, 0.15),
                 _seg("l2", "OVERCUR3Z", 1, 4, 0, 5, 1, 0.15),
                 _seg("l3", "OVERCUR3Z", 1, 5, 1, 1, 1, 0.15),
                 _seg("l4", "OVERCUR3Z", 1, 1, 1, 0, 0, 0.15),
-                # GND closed ring (should be excluded)
+                # Pure same-layer GND trace-only ring -> MUST be flagged (WARN by default)
                 _seg("g1", "GND", 1, 10, 0, 14, 0, 0.3),
                 _seg("g2", "GND", 1, 14, 0, 14, 4, 0.3),
                 _seg("g3", "GND", 1, 14, 4, 10, 4, 0.3),
                 _seg("g4", "GND", 1, 10, 4, 10, 0, 0.3),
-                # +3V3 closed ring (excluded by default)
+                # Pure same-layer +3V3 power trace-only ring -> MUST be flagged (WARN by default)
                 _seg("p1", "+3V3", 1, 20, 0, 24, 0, 0.5),
                 _seg("p2", "+3V3", 1, 24, 0, 24, 4, 0.5),
                 _seg("p3", "+3V3", 1, 24, 4, 20, 4, 0.5),
@@ -95,9 +95,38 @@ class PcbGeomCheckTests(unittest.TestCase):
             ],
         }
         report = gc.run_audit(board, gc.CheckConfig(enabled_checks=("closed_loop",)))
-        self.assertEqual(report["summary"]["by_check"]["closed_loop"]["ERROR"], 1)
-        self.assertEqual(report["findings"][0]["net"], "OVERCUR3Z")
+        by_net = {f["net"]: f for f in report["findings"]}
+        self.assertEqual(set(by_net.keys()), {"OVERCUR3Z", "GND", "+3V3"})
+        self.assertEqual(by_net["OVERCUR3Z"]["severity"], "ERROR")
+        self.assertEqual(by_net["OVERCUR3Z"]["details"]["loop_type"], "same_layer_trace_loop")
+        self.assertEqual(by_net["GND"]["severity"], "WARN")
+        self.assertEqual(by_net["GND"]["details"]["loop_type"], "same_layer_trace_loop")
+        self.assertEqual(by_net["+3V3"]["severity"], "WARN")
+        self.assertEqual(by_net["+3V3"]["details"]["loop_type"], "same_layer_trace_loop")
         self.assertFalse(report["summary"]["passed"])
+
+        # With strict_power_loops=True, GND & power trace-only loops promote to ERROR
+        strict_report = gc.run_audit(
+            board, gc.CheckConfig(enabled_checks=("closed_loop",), strict_power_loops=True)
+        )
+        self.assertEqual(strict_report["summary"]["by_check"]["closed_loop"]["ERROR"], 3)
+
+    def test_gnd_stitching_vias_across_layers_no_false_positive(self):
+        # GND traces on L1 and L2 linked by two stitching vias across planes (no same-layer cycle)
+        board = {
+            "units": "mm",
+            "tracks": [
+                _seg("gt1", "GND", 1, 0, 0, 5, 0, 0.3),
+                _seg("gb1", "GND", 2, 0, 0, 5, 0, 0.3),
+            ],
+            "vias": [
+                _via("gv1", "GND", 0, 0),
+                _via("gv2", "GND", 5, 0),
+            ],
+        }
+        report = gc.run_audit(board, gc.CheckConfig(enabled_checks=("closed_loop",)))
+        self.assertEqual(report["findings"], [])
+        self.assertTrue(report["summary"]["passed"])
 
     def test_detects_multi_layer_via_bridged_loop(self):
         board = {
@@ -114,6 +143,7 @@ class PcbGeomCheckTests(unittest.TestCase):
         report = gc.run_audit(board, gc.CheckConfig(enabled_checks=("closed_loop",)))
         self.assertEqual(report["summary"]["by_check"]["closed_loop"]["ERROR"], 1)
         self.assertEqual(report["findings"][0]["net"], "SIG_A")
+        self.assertEqual(report["findings"][0]["details"]["loop_type"], "multilayer_or_pad_loop")
 
     # ------------------------------------------------------------------
     # 2. Bad angles (90 deg, acute, non-45 deg)

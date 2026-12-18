@@ -5,7 +5,7 @@ Zero third-party dependencies (Python 3 standard library only). Reads an
 EDA-exported PCB JSON snapshot (tracks/lines, vias, pads, diffPairs) and runs
 six deterministic geometry/topology checks:
 
-1. closed_loop            -- Closed loops / redundant parallel branches on signal nets
+1. closed_loop            -- Closed loops / redundant parallel branches (same-layer trace-only on ALL nets incl. GND/power; multi-layer via/pad loops on signal/diff-pair nets)
 2. bad_angle              -- 90-degree, acute (<90 deg), and non-45-degree trace bends
 3. diff_pair_uncoupled    -- Differential-pair uncoupled segments (> 2*(W+S)) and layer mismatches
 4. narrow_serpentine      -- Tight same-net parallel/serpentine self-coupling (< 3W edge gap)
@@ -137,6 +137,7 @@ class CheckConfig:
     snap_tol_mm: float = 0.025
     min_loop_perimeter_mm: float = 0.2
     include_power_loops: bool = False
+    strict_power_loops: bool = False
     pad_fanout_mm: float = 1.5
     diff_sample_step_mm: float = 0.2
     diff_spacing_mm: float | None = None
@@ -575,6 +576,79 @@ def _split_t_junctions(segs: list[Segment], tol: float) -> list[Segment]:
 # Check 1: Closed loops / redundant parallel branches
 # ---------------------------------------------------------------------------
 
+def _extract_fundamental_cycles(
+    edges_list: list[tuple[int, int, Segment]],
+    node_coords: list[tuple[str, float, float]],
+    min_perimeter: float,
+) -> list[tuple[list[Segment], list[list[float]], float]]:
+    """Extract fundamental cycles from an undirected multigraph using BFS spanning tree."""
+    adj: dict[int, list[tuple[int, int, Segment]]] = defaultdict(list)
+    for eid, (u, v, s) in enumerate(edges_list):
+        adj[u].append((v, eid, s))
+        adj[v].append((u, eid, s))
+
+    visited: set[int] = set()
+    tree_parent: dict[int, tuple[int | None, int | None]] = {}
+    depth: dict[int, int] = {}
+    tree_edges: set[int] = set()
+
+    for start in list(adj.keys()):
+        if start in visited:
+            continue
+        queue = [start]
+        visited.add(start)
+        tree_parent[start] = (None, None)
+        depth[start] = 0
+        qi = 0
+        while qi < len(queue):
+            cur = queue[qi]
+            qi += 1
+            for nxt, eid, _ in adj[cur]:
+                if nxt not in visited:
+                    visited.add(nxt)
+                    tree_parent[nxt] = (cur, eid)
+                    depth[nxt] = depth[cur] + 1
+                    tree_edges.add(eid)
+                    queue.append(nxt)
+
+    cycles: list[tuple[list[Segment], list[list[float]], float]] = []
+    for eid, (u, v, _) in enumerate(edges_list):
+        if eid in tree_edges:
+            continue
+        path_u: list[tuple[int, int]] = []
+        path_v: list[tuple[int, int]] = []
+        a, b = u, v
+        while depth[a] > depth[b]:
+            pa, peid = tree_parent[a]
+            assert pa is not None and peid is not None
+            path_u.append((a, peid))
+            a = pa
+        while depth[b] > depth[a]:
+            pb, peid = tree_parent[b]
+            assert pb is not None and peid is not None
+            path_v.append((b, peid))
+            b = pb
+        while a != b:
+            pa, peid_a = tree_parent[a]
+            pb, peid_b = tree_parent[b]
+            assert pa is not None and peid_a is not None
+            assert pb is not None and peid_b is not None
+            path_u.append((a, peid_a))
+            path_v.append((b, peid_b))
+            a, b = pa, pb
+
+        cycle_eids = [eid] + [e for _, e in path_u] + [e for _, e in reversed(path_v)]
+        cycle_segs = [edges_list[e][2] for e in cycle_eids]
+        perimeter = sum(cs.length for cs in cycle_segs)
+        if perimeter < min_perimeter:
+            continue
+        cycle_nodes = [u] + [n for n, _ in path_u] + [a] + [n for n, _ in reversed(path_v)]
+        coords = [_round_pt(node_coords[n][1], node_coords[n][2]) for n in cycle_nodes]
+        cycles.append((cycle_segs, coords, perimeter))
+
+    return cycles
+
+
 def check_closed_loops(
     segments_by_net: dict[str, list[Segment]],
     vias_by_net: dict[str, list[Via]],
@@ -585,22 +659,98 @@ def check_closed_loops(
     snap = config.snap_tol_mm
 
     for net, raw_segs in sorted(segments_by_net.items()):
-        if is_gnd_net(net):
-            continue
-        if not config.include_power_loops and is_power_net(net, config.power_net_patterns):
-            continue
         if len(raw_segs) < 2:
             continue
 
-        # Split T-junctions per layer
+        net_is_gnd = is_gnd_net(net)
+        net_is_pwr = is_power_net(net, config.power_net_patterns)
+        net_class = "gnd" if net_is_gnd else ("power" if net_is_pwr else "signal")
+
+        # Split T-junctions per layer once for both passes
         segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
         for s in raw_segs:
             segs_by_layer[s.layer].append(s)
-        net_segs: list[Segment] = []
-        for layer_segs in segs_by_layer.values():
-            net_segs.extend(_split_t_junctions(layer_segs, snap))
+        split_by_layer: dict[str, list[Segment]] = {
+            layer: _split_t_junctions(layer_segs, snap)
+            for layer, layer_segs in segs_by_layer.items()
+        }
 
-        # Cluster coordinates per layer into graph vertices
+        # ------------------------------------------------------------------
+        # Pass A: Pure same-layer trace-only closed loops on ALL nets
+        # (including GND & power; ignores copper pours, vias, and pads)
+        # ------------------------------------------------------------------
+        same_layer_cycle_seg_sets: set[frozenset[str]] = set()
+        for layer, layer_segs in sorted(split_by_layer.items()):
+            if len(layer_segs) < 2:
+                continue
+            l_nodes: list[tuple[str, float, float]] = []
+            l_buckets: dict[tuple[int, int], list[int]] = defaultdict(list)
+
+            def get_layer_node(x: float, y: float) -> int:
+                gx = int(round(x / snap))
+                gy = int(round(y / snap))
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for nid in l_buckets.get((gx + dx, gy + dy), ()):
+                            _, nx, ny = l_nodes[nid]
+                            if math.hypot(nx - x, ny - y) <= snap:
+                                return nid
+                nid = len(l_nodes)
+                l_nodes.append((layer, x, y))
+                l_buckets[(gx, gy)].append(nid)
+                return nid
+
+            l_edges: list[tuple[int, int, Segment]] = []
+            for s in layer_segs:
+                u = get_layer_node(s.sx, s.sy)
+                v = get_layer_node(s.ex, s.ey)
+                if u != v:
+                    l_edges.append((u, v, s))
+
+            for cycle_segs, coords, perimeter in _extract_fundamental_cycles(
+                l_edges, l_nodes, config.min_loop_perimeter_mm
+            ):
+                same_layer_cycle_seg_sets.add(frozenset(cs.seg_id for cs in cycle_segs))
+                if net_class == "signal" or config.strict_power_loops:
+                    sev = "ERROR"
+                else:
+                    sev = "WARN"
+                findings.append(
+                    Finding(
+                        check="closed_loop",
+                        severity=sev,
+                        net=net,
+                        layer=layer,
+                        message=(
+                            f"Same-layer trace-only closed loop on {net_class} net {net} "
+                            f"layer {layer} ({len(cycle_segs)} segments, perimeter {perimeter:.2f} mm)"
+                        ),
+                        coords_mm=coords[:12],
+                        details={
+                            "loop_type": "same_layer_trace_loop",
+                            "net_class": net_class,
+                            "segment_count": len(cycle_segs),
+                            "perimeter_mm": round(perimeter, 3),
+                            "layers": [layer],
+                            "segment_ids": [cs.seg_id for cs in cycle_segs[:12]],
+                        },
+                    )
+                )
+
+        # ------------------------------------------------------------------
+        # Pass B: Multi-layer via-bridged / pad-bridged closed loops
+        # (Signal & diff-pair nets by default; excludes GND/power so pours
+        #  and stitching-via arrays linking across planes never false-alarm)
+        # ------------------------------------------------------------------
+        if net_is_gnd:
+            continue
+        if net_is_pwr and not config.include_power_loops:
+            continue
+
+        net_segs: list[Segment] = []
+        for layer_segs in split_by_layer.values():
+            net_segs.extend(layer_segs)
+
         node_coords: list[tuple[str, float, float]] = []
         layer_buckets: dict[tuple[str, int, int], list[int]] = defaultdict(list)
 
@@ -618,7 +768,6 @@ def check_closed_loops(
             layer_buckets[(layer, gx, gy)].append(nid)
             return nid
 
-        # Union-find to merge coincident nodes through vias or same pad
         parent: list[int] = []
 
         def ensure_uf() -> None:
@@ -645,8 +794,7 @@ def check_closed_loops(
         ensure_uf()
 
         # Connect nodes across layers at via locations
-        net_vias = vias_by_net.get(net, [])
-        for via in net_vias:
+        for via in vias_by_net.get(net, []):
             via_tol = max(snap * 2.0, via.diameter * 0.5)
             matched: list[int] = []
             for nid, (_, nx, ny) in enumerate(node_coords):
@@ -656,8 +804,7 @@ def check_closed_loops(
                 union(matched[0], other)
 
         # Connect nodes landing on the same pad (catches pad-bridged loops)
-        net_pads = pads_by_net.get(net, [])
-        for pad in net_pads:
+        for pad in pads_by_net.get(net, []):
             rx = max(pad.width * 0.5, 0.15) + snap
             ry = max(pad.height * 0.5, 0.15) + snap
             matched = []
@@ -669,79 +816,25 @@ def check_closed_loops(
             for other in matched[1:]:
                 union(matched[0], other)
 
-        # Build merged multigraph (each segment is one edge)
-        adj: dict[int, list[tuple[int, int, Segment]]] = defaultdict(list)
         edges_list: list[tuple[int, int, Segment]] = []
         for u, v, s in raw_edges:
             ru, rv = find(u), find(v)
             if ru == rv:
-                # Single segment starting & ending on same merged pad/via: ignore
                 continue
-            eid = len(edges_list)
             edges_list.append((ru, rv, s))
-            adj[ru].append((rv, eid, s))
-            adj[rv].append((ru, eid, s))
 
-        # Extract fundamental cycles using BFS spanning tree
-        visited: set[int] = set()
-        tree_parent: dict[int, tuple[int | None, int | None]] = {}
-        depth: dict[int, int] = {}
-        tree_edges: set[int] = set()
-
-        for start in list(adj.keys()):
-            if start in visited:
+        for cycle_segs, coords, perimeter in _extract_fundamental_cycles(
+            edges_list, node_coords, config.min_loop_perimeter_mm
+        ):
+            seg_set = frozenset(cs.seg_id for cs in cycle_segs)
+            if seg_set in same_layer_cycle_seg_sets:
                 continue
-            queue = [start]
-            visited.add(start)
-            tree_parent[start] = (None, None)
-            depth[start] = 0
-            qi = 0
-            while qi < len(queue):
-                cur = queue[qi]
-                qi += 1
-                for nxt, eid, _ in adj[cur]:
-                    if nxt not in visited:
-                        visited.add(nxt)
-                        tree_parent[nxt] = (cur, eid)
-                        depth[nxt] = depth[cur] + 1
-                        tree_edges.add(eid)
-                        queue.append(nxt)
-
-        for eid, (u, v, seg) in enumerate(edges_list):
-            if eid in tree_edges:
-                continue
-            # Reconstruct path from u to v in spanning tree
-            path_u: list[tuple[int, int]] = []
-            path_v: list[tuple[int, int]] = []
-            a, b = u, v
-            while depth[a] > depth[b]:
-                pa, peid = tree_parent[a]
-                assert pa is not None and peid is not None
-                path_u.append((a, peid))
-                a = pa
-            while depth[b] > depth[a]:
-                pb, peid = tree_parent[b]
-                assert pb is not None and peid is not None
-                path_v.append((b, peid))
-                b = pb
-            while a != b:
-                pa, peid_a = tree_parent[a]
-                pb, peid_b = tree_parent[b]
-                assert pa is not None and peid_a is not None
-                assert pb is not None and peid_b is not None
-                path_u.append((a, peid_a))
-                path_v.append((b, peid_b))
-                a, b = pa, pb
-
-            cycle_eids = [eid] + [e for _, e in path_u] + [e for _, e in reversed(path_v)]
-            cycle_segs = [edges_list[e][2] for e in cycle_eids]
-            perimeter = sum(cs.length for cs in cycle_segs)
-            if perimeter < config.min_loop_perimeter_mm:
-                continue
-
             cycle_layers = sorted({cs.layer for cs in cycle_segs})
-            cycle_nodes = [u] + [n for n, _ in path_u] + [a] + [n for n, _ in reversed(path_v)]
-            coords = [_round_pt(node_coords[n][1], node_coords[n][2]) for n in cycle_nodes]
+            # Skip single-layer cycles already covered by Pass A
+            if len(cycle_layers) == 1 and any(
+                prev <= seg_set or seg_set <= prev for prev in same_layer_cycle_seg_sets
+            ):
+                continue
             findings.append(
                 Finding(
                     check="closed_loop",
@@ -749,11 +842,14 @@ def check_closed_loops(
                     net=net,
                     layer=",".join(cycle_layers),
                     message=(
-                        f"Closed routing loop on net {net} ({len(cycle_segs)} segments, "
-                        f"perimeter {perimeter:.2f} mm, layers {','.join(cycle_layers)})"
+                        f"Multi-layer/pad-bridged closed loop on {net_class} net {net} "
+                        f"({len(cycle_segs)} segments, perimeter {perimeter:.2f} mm, "
+                        f"layers {','.join(cycle_layers)})"
                     ),
                     coords_mm=coords[:12],
                     details={
+                        "loop_type": "multilayer_or_pad_loop",
+                        "net_class": net_class,
                         "segment_count": len(cycle_segs),
                         "perimeter_mm": round(perimeter, 3),
                         "layers": cycle_layers,
@@ -1624,7 +1720,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-width-mm", action="append", default=[], type=_parse_min_width_rule)
     p.add_argument("--via-dup-dist-mm", type=float, default=1.5)
     p.add_argument("--allow-multi-via-nets", default="", help="Comma-separated net glob patterns allowed close multi-vias")
-    p.add_argument("--include-power-loops", action="store_true")
+    p.add_argument("--include-power-loops", action="store_true", help="Also check multi-layer via/pad-bridged loops on power nets")
+    p.add_argument("--strict-power-loops", action="store_true", help="Promote GND/power same-layer trace-only loops from WARN to ERROR")
     p.add_argument("--max-print", type=int, default=50, help="Max findings printed in text mode (0 = all)")
     return p
 
@@ -1695,6 +1792,7 @@ def main(argv: list[str] | None = None) -> int:
         report_info=args.report_info,
         enabled_checks=enabled,
         include_power_loops=args.include_power_loops,
+        strict_power_loops=args.strict_power_loops,
     )
 
     report = run_audit(raw, cfg)
