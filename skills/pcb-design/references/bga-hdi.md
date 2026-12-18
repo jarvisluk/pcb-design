@@ -84,6 +84,18 @@ stackup, via technology, placement, or fabricator before propagating fanout.
 Keep pad copper, solder-mask opening, paste aperture, via fill/cap, body outline,
 and courtyard as separate geometries.
 
+### Quantitative Fine-Pitch BGA & HDI Escape Rules *(TI SPRUIP9, TI SPRABB3, IPC-7351A)*
+- **Pad type & sizing**: Strongly prefer **NSMD (Non-Solder-Mask-Defined)** pads for `0.5 mm` and `0.65 mm` pitch BGAs for tighter etch tolerance, smaller pad footprint, and lower solder-joint stress. Typical IPC-7351A Density Level B sizing (`~80%` of ball diameter):
+  - `0.80 mm` pitch: `0.400 mm` NSMD pad / `0.500 mm` SMO
+  - `0.65 mm` pitch: `0.350 mm` NSMD pad / `0.450 mm` SMO (or `0.300 mm` pad / `0.402 mm` SMO with `4 mil` trace/space and `8 mil` drill for 6-layer VCA escape per TI SPRUIP9)
+  - `0.50 mm` pitch: `0.300 mm` NSMD pad / `0.400 mm` SMO
+- **Dog-bone vs. blind microvia vs. via-in-pad (VIP)**:
+  - **Dog-bone (preferred when space permits)**: Keep the connecting dog-bone trace **`>= 5 mil (0.127 mm)`** long so a reliable solder-mask dam forms (`< 3 mil` prevents mask coverage). Example `0.65 mm` VCA 6-layer escape: `0.203 mm (8 mil)` drill, `0.406 mm (16 mil)` pad, `0.102 mm (4 mil)` annular ring, `0.965 mm (38 mil)` antipad, `>= 0.559 mm (22 mil)` via-to-via spacing.
+  - **Blind microvias (`0.5–0.8 mm` pitch)**: Drilled diameter **`<= 4 mil (0.10 mm)`** with aspect ratio **`<= 0.75:1`** requires no via fill or over-plating without increasing solder voiding.
+  - **PTH Via-in-Pad (VIP)**: Last resort; must be filled (conductive or non-conductive) and planarized/capped (IPC-4761 Type VII) to prevent solder wicking and outgassing. Offset VIP may shift the hole by up to $R_{\text{PAD}} + R_{\text{VIA\_PAD}} - 0.002\text{ in}$.
+- **0.5 mm BGA stencil rules (TI SPRABB3)**: Use round, laser-cut electropolished apertures with **Area Ratio `AR >= 0.66`** (`0.66–0.80` optimal); overprint a `10 mil` pad by `1–3 mil` (`11–16 mil` aperture on a `100 µm / 3.94 mil` stencil).
+- **Escape channels**: Regular full-grid BGAs yield 1 trace per via channel; Via Channel Array (VCA) packages (e.g., `25 × 25`, `0.65 mm` pitch) enable 100% breakout in 6 layers (`4` signal + `2` power/GND planes).
+
 Before release, confirm:
 
 - NSMD/SMD choice and dimensions match the exact package/assembler guidance;

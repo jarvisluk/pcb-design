@@ -57,16 +57,21 @@ Use `pcb_geom_check.py` as a mandatory post-DRC gate on exported PCB geometry JS
 ## 4. Reference Routing Map
 Load the reference files relevant to the current board during the Section 0 Pre-Flight Gate:
 
+- **Pre-Layout Schematic Review Checklists (Power, Boot, DDR, USB-C PD, RF)**: `references/schematic-review-checklists.md`
 - **Stackup & Layer Assignment**: `references/stackup-planning.md`
-- **General Placement, Routing, Clearances & DFM/DFA**: `references/layout-rules.md`
-- **Power Converters (Buck/Boost/LDO/PMIC) & Thermal**: `references/power-layout.md`
+- **General Placement, Routing, Clearances & Visual QA**: `references/layout-rules.md`
+- **Manufacturing, DFM & IPC Standards (IPC-2221/2152/7351/6012 + Reference Fab)**: `references/manufacturing-dfm-ipc.md`
+- **Power Converters (Buck/Boost/4-Switch Buck-Boost/LDO/PMIC)**: `references/power-layout.md`
+- **PCB Thermal Management (Copper Area, Weight & Thermal Via Arrays)**: `references/thermal-management.md`
 - **Mixed-Signal (ADC/DAC/Analog Front-End)**: `references/mixed-signal-layout.md`
-- **Controlled Impedance, Diff Pairs & Via Transitions**: `references/impedance-and-vias.md`
-- **Interface Rules (USB 2.0/3.x, PCIe, HDMI, MIPI, Ethernet, SPI/I2C)**: `references/protocol-profiles.md`
-- **Crystal & Clock Loops**: `references/crystal-clock.md`
+- **Controlled Impedance, Diff Pairs, Vias & Weave Skew**: `references/impedance-and-vias.md`
+- **Interface Rules (USB 2.0/3.x, USB-C PD, PCIe, SATA, HDMI, MIPI, DDR4, Ethernet)**: `references/protocol-profiles.md`
+- **Crystal & Clock Loops (ST AN2867 Gain Margin & Drive Level)**: `references/crystal-clock.md`
+- **QFN Footprints, Thermal Pads & Window-Pane Stencil Design**: `references/qfn-footprints-stencil.md`
 - **BGA Fanout & HDI Microvias**: `references/bga-hdi.md`
 - **Onboard PCB/Chip Antennas & RF Feeds**: `references/onboard-antenna.md`
-- **PDN Decoupling & EMC/ESD**: `references/pdn-emc.md`
+- **ESD Protection Layout & Packaging (IEC 61000-4-2, Flow-Through TVS)**: `references/esd-protection.md`
+- **PDN Decoupling & EMC/EMI**: `references/pdn-emc.md`
 - **Screening Formulas & Authoritative Sources**: `references/screening-calculations.md`, `references/sources.md`
 
 ## 5. Honesty & Verification Discipline

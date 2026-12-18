@@ -48,28 +48,46 @@ propagation, Ohm-law geometry, and classical conductor equations. Their printed
 constants and assumptions are part of the result contract; they are screens,
 not release evidence.
 
-## Power, mixed-signal, BGA, and stackup
+## Power, mixed-signal, BGA, QFN, thermal, and stackup
 
-- Texas Instruments, SLVAFJ3, “Layout Optimization of 4-Switch Buck-Boost
-  Converters,” for topology-aware switching-loop and placement analysis:
+- Texas Instruments, **SLYT614**, “Five Steps to a Great PCB Layout for a Step-Down Converter.”
+- Texas Instruments, **SNVA021 (AN-1149)**, “Layout Guidelines for Switching Power Supplies.”
+- Texas Instruments, **SNVA803**, “Improve DC/DC Regulator EMI with Optimized Power Stage Layout.”
+- Texas Instruments, **SLPA005**, “Reducing Ringing Through PCB Layout Techniques.”
+- Texas Instruments, **SLVAFJ3**, “Layout Optimization of 4-Switch Buck-Boost Converters (2023)”:
   https://www.ti.com/lit/an/slvafj3/slvafj3.pdf
-- AMD, UG863, “Target Impedance,” for PDN target-impedance methodology:
-  https://docs.amd.com/r/en-US/ug863-versal-pcb-design/Target-Impedance
-- Analog Devices, MT-031, “Grounding Data Converters and Solving the Mystery of
-  AGND and DGND,” for converter-grounding decisions:
-  https://www.analog.com/media/en/training-seminars/tutorials/MT-031.pdf
-- Analog Devices, “What are the Basic Guidelines for Layout Design of Mixed
-  Signal PCBs?”, for return-current-oriented mixed-signal partitioning:
-  https://www.analog.com/en/resources/analog-dialogue/articles/what-are-the-basic-guidelines-for-layout-design-of-mixed-signal-pcbs.html
-- Texas Instruments, SPRUIP9, “AM570x BGA PCB Design,” for package-specific BGA
-  escape and board-technology planning:
+- Texas Instruments, **SNVA419 (AN-2020)**, “PCB Thermal Design By Insight, Not Hindsight.”
+- Texas Instruments, **SLOA122**, “QFN Layout Guidelines (Thermal Pad & Stencil).”
+- Texas Instruments, **SPRUIP9**, “AM570x BGA PCB Design”:
   https://www.ti.com/lit/ug/spruip9/spruip9.pdf
-- Texas Instruments, SPRABB3, “PCB Design Guidelines for 0.5-mm Package-on-
-  Package Applications,” for fine-pitch routing and fabrication constraints:
+- Texas Instruments, **SPRABB3**, “PCB Design Guidelines for 0.5-mm Package-on-Package Applications”:
   https://www.ti.com/lit/an/sprabb3/sprabb3.pdf
-- Intel, “IA PCB Stack-up Overview,” for layer-role, reference-plane, material,
-  and fabrication-construction planning:
+- Analog Devices, **MT-031**, “Grounding Data Converters and Solving the Mystery of AGND and DGND”:
+  https://www.analog.com/media/en/training-seminars/tutorials/MT-031.pdf
+- Analog Devices, **MT-101**, “Decoupling Techniques.”
+- Analog Devices, “What are the Basic Guidelines for Layout Design of Mixed Signal PCBs?”:
+  https://www.analog.com/en/resources/analog-dialogue/articles/what-are-the-basic-guidelines-for-layout-design-of-mixed-signal-pcbs.html
+- Altera / Intel, **AN 574**, “PCB PDN Design Methodology.”
+- AMD, **UG863**, “Target Impedance”:
+  https://docs.amd.com/r/en-US/ug863-versal-pcb-design/Target-Impedance
+- Intel, “IA PCB Stack-up Overview”:
   https://www.intel.com/content/dam/www/public/us/en/documents/white-papers/ia-pcb-stack-up-overview.pdf
+
+## High-speed SI, EMC, ESD & hardware checklists
+
+- Henry W. Ott, *Electromagnetic Compatibility Engineering*, Wiley, 2009.
+- Howard W. Johnson & Martin Graham, *High-Speed Digital Design: A Handbook of Black Magic*, Prentice Hall.
+- Eric Bogatin, *Signal and Power Integrity — Simplified*, 3rd ed., Pearson.
+- Texas Instruments, **SPRAAR7**, “High-Speed Interface Layout Guidelines (2023).”
+- Texas Instruments, **SCAA082**, “High-Speed Layout Guidelines.”
+- Texas Instruments, **SZZA009**, “PCB Design Guidelines for Reduced EMI.”
+- Texas Instruments, **SLVA680**, “ESD Protection Layout Guide.”
+- Texas Instruments, **SLVAEX9**, “ESD Packaging and Layout Guide (2022).”
+- Texas Instruments, **SPRABN2**, “Processor Schematic Checklist (Power, Boot, Clock, DDR, I2C).”
+- Micron Technology, **TN-40-40**, “DDR4 Point-to-Point PCB Design Guide.”
+- STMicroelectronics, **AN2867**, “Guidelines for Oscillator Design on STM8AF/AL/S and STM32 MCUs/MPUs.”
+- STMicroelectronics, **AN5225**, “Introduction to USB Type-C Power Delivery.”
+- Espressif Systems, “ESP32-S3 Hardware Design Guidelines — PCB Layout Design” and “Official Schematic Checklist.”
 
 These are methodology references. Exact component, package, interface, and
 fabrication revisions remain the governing sources for a specific board.
@@ -93,4 +111,6 @@ fabrication revisions remain the governing sources for a specific board.
 
 ## Manufacturing and assembly
 
-- Chosen PCB Fabricator & Assembler Capability Pages: verify current trace/space, via drill/annular ring, impedance stackup, silkscreen, and SMD spacing limits before finalizing manufacturing rules.
+- IPC Standards: **IPC-2221B/C** (Conductor Spacing / Generic Standard), **IPC-2152** (Current-Carrying Capacity), **IPC-7351** (SMT Land Pattern Density Levels), **IPC-6012** (Qualification & Performance Class 2/3), and **IPC-4761** (Via Protection Types).
+- Clyde F. Coombs Jr. & Happy T. Holden, *Printed Circuits Handbook*, McGraw-Hill.
+- Chosen PCB Fabricator & Assembler Capability Pages (with JLCPCB Official Capabilities, Controlled Impedance Stackup, and SMT Assembly DFM Checklist included in `manufacturing-dfm-ipc.md` as a clearly labeled reference baseline): verify current trace/space, via drill/annular ring, impedance stackup, silkscreen, and SMD spacing limits before finalizing manufacturing rules.

@@ -42,19 +42,16 @@ both paths.
 ## Ground and power strategy
 
 Choose between a continuous ground plane and intentionally partitioned planes
-from the actual return-current map:
+from the actual return-current map *(Sources: ADI MT-031; Henry Ott, Electromagnetic Compatibility Engineering)*:
 
-1. Prefer a continuous reference when placement can keep noisy and sensitive
-   currents in separate regions without shared narrow impedance.
-2. Partition only when the device/system source and current-path analysis
-   justify it. Name the currents isolated, the join component/location, and
-   every signal crossing the boundary.
-3. Never route a referenced signal across a split without a deliberate nearby
-   return transition.
-4. Prevent digital, clock, regulator, or cable return current from sharing the
-   analog input, reference, or converter-ground connection.
-5. Treat chassis, shield, analog, digital, and isolated grounds as separate
-   functional boundaries until their coupling/join strategy is defined.
+1. **Prefer a single continuous solid ground plane with strict physical partitioning** (*Henry Ott*): Separate analog and digital circuitry into distinct board zones and enforce strict routing discipline—never route digital traces over the analog region or across plane splits.
+2. **Single-ADC vs. multi-ADC / multicard systems** (*ADI MT-031*):
+   - Splitting `AGND`/`DGND` planes and tying them at a single star point directly under the converter can work on a **single-PCB, single-ADC** board, but is **not recommended for multi-ADC or multicard systems** (where multiple tie points create ground loops).
+   - In high-digital-current multicard systems with separate planes tied at a system star ground, place **back-to-back Schottky diodes** across the split on each PCB to clamp plane-to-plane voltage differences `< 300 mV` and prevent IC latch-up/damage.
+3. **AGND / DGND pin tie rule** (*ADI MT-031*): Connect **both** the converter's `AGND` and `DGND` pins directly to the Analog Ground Plane with minimum lead length (internal package leadframes already have `~0.2 pF` unavoidable stray coupling). Power the converter's $V_D$ pin from $V_A$ through a ferrite bead (or decouple $V_D$ directly to the `DGND` pin / analog ground plane).
+4. **Digital output isolation** (*ADI MT-031*): Isolate noisy digital data outputs from the converter using an adjacent buffer register and **`100–500 Ω` series resistors** to limit transient return currents injected into the analog domain.
+5. Never route a referenced signal across a split without a deliberate nearby
+   return transition, and treat chassis, shield, analog, digital, and isolated grounds as separate functional boundaries until their coupling/join strategy is defined.
 
 Record each rail's noise allowance, transient load, target impedance, filter or
 regulator, decoupling loop, and device-specific sequencing. Do not insert a

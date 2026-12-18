@@ -95,16 +95,19 @@ repair access, and the selected device's reference layout.
   free of avoidable vias. When a layer transition is necessary, use an
   assembly-approved via array and keep opposite current directions closely
   coupled.
+- **Vertical hot-loop shielding over L2 GND** *(TI SNVA803, SLYT614, SLPA005)*:
+  Place small-footprint high-frequency ceramic input capacitors (`0402`/`0603`, e.g., parallel `10 nF` MLCCs) directly at the high-side MOSFET drain / IC `VIN` and `PGND` pins on Layer 1 over an unbroken solid **Layer 2 (L2) GND plane** (`~0.15 mm` dielectric), tying `CIN` ground pads to L2 with multiple `0.30 mm (12 mil)` vias. Compared to a conventional lateral loop (`~20 mm²`, `> 1 nH`), this vertical loop cuts loop area to **`~2 mm²`** and parasitic inductance to **`< 500 pH`**, suppressing switch-node ringing (reducing peak overshoot by `~4 V`, e.g., `62 V → 58 V` at `48 V / 8 A`). Arrange switching loops so on-state and off-state currents curl in the same direction to avoid magnetic-field reversal.
+- **High-current trace & via screening** *(TI SNVA021 / AN-1149)*: Use `>= 15 mil (0.38 mm) per Ampere` as a first-pass power trace baseline (verify against IPC-2152 in `manufacturing-dfm-ipc.md`) and `>= 1` standard via per `200 mA` for layer transitions.
+- **4-switch buck-boost dual hot loops** *(TI SLVAFJ3)*: Minimize **both** high-`di/dt` commutation loops independently: (1) the **Input Buck Loop** (`CIN → Q1 → Q2 → CIN GND`) and (2) the **Output Boost Loop** (`COUT → Q3 → Q4 → COUT GND`). Join `AGND` and `PGND` at a single point at the IC thermal pad.
 - Minimize high-`dv/dt` copper area subject to current and thermal requirements.
-  Do not expand a switch node as decorative copper or route sensitive signals
-  above, below, or beside it without device-specific evidence.
-- Keep gate-drive forward and return conductors coupled. Do not share their
-  return impedance with feedback or current-sense paths.
-- Route differential or Kelvin sensing from the actual sense points. Avoid
-  sampling after a noisy shared copper neck or via field.
+  Keep the `SW` (switch-node) copper polygon to the minimum required to connect the MOSFETs/IC to the inductor pad, and route **`SW` and `BST` on a single layer with zero vias** so high-`dv/dt` electric fields do not couple to the opposite side. Do not expand a switch node as decorative copper or route sensitive signals above, below, or beside it without device-specific evidence.
+- **RC snubber placement** *(TI SLPA005, SLVAFJ3)*: Reserve an RC snubber footprint directly between `SW` and `PGND` with the shortest possible routing (e.g., `3.0 Ω + 680 pF` reference starting point; tune on prototype).
+- Keep gate-drive forward and return conductors tightly coupled (side-by-side or vertically shadowed on L1/L2). Do not share their return impedance with feedback or current-sense paths.
+- Route feedback (`FB`) traces as far as possible from the inductor and noisy power traces—ideally on the opposite side of the board shielded by an internal GND plane. Route differential or Kelvin current-sense pairs (`CSA`/`CSB`) in parallel directly from the sense resistor pads, avoiding `SW` and gate-drive traces, placing filter caps right at the IC pins, and using schematic Net Ties when a sense node shares copper with a switch node.
 - Keep feedback, compensation, clock, analog reference, reset, and antenna
   paths away from switch nodes, inductors, transformers, and commutation loops.
 - Avoid test points that create a high-frequency stub or enlarge a switch node.
+- For quantitative thermal budgeting, copper-weight selection (`2 oz` for `> 3 W`, `4 oz` for `> 6 W`), and thermal-via arrays, see `thermal-management.md`.
 
 ## Ground, thermal, and magnetic decisions
 

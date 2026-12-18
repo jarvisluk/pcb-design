@@ -64,12 +64,18 @@ Use the same delay model for both pair members, and establish uniform impedance 
 
 The calculator reports:
 
-- a first-order barrel inductance estimate;
+- a first-order barrel inductance estimate: $L \approx 5.08\,h\left[\ln\left(\frac{4h}{d}\right) + 1\right]\text{ nH}$ (where $h$ is via length and $d$ is barrel diameter in inches; typical via capacitance is `~0.4–0.53 pF`, adding `~9–27.5 ps` delay on a `50 Ω` line — *Howard Johnson*);
 - quarter-wave stub resonance estimate;
 - wavelength in the dielectric at the specified frequency;
 - return-via spacing as a fraction of wavelength.
 
 Interpret these as screening values. Pad, antipad, plane sequence, backdrilling, connector launch, and return-via geometry dominate real via S-parameters.
+
+### High-Speed Via & Fiberglass Weave Rules *(TI SPRAAR7, 2023)*
+- **Stub length**: Keep unused via stubs **`< 15 mil` (`0.38 mm`)** on multi-gigabit differential pairs; longer stubs require back-drilling or blind/buried vias.
+- **Antipad & non-functional pads**: Use **`>= 30 mil` (`0.76 mm`)** antipad diameter on all reference layers and remove all non-functional/unconnected inner pads on high-speed vias to minimize parasitic capacitance.
+- **Symmetric GND return vias**: Equalize via count and spacing on both legs of a differential pair, and place symmetric GND stitching vias within **`<= 200 mil` (`5.08 mm`)** center-to-center (ideally `<= 50–100 mil`) of signal transition vias whenever changing ground reference layers.
+- **Fiberglass weave skew mitigation**: E-glass ($\varepsilon_r \approx 6$) vs. epoxy resin ($\varepsilon_r \approx 3$) creates intra-pair skew when one leg runs over glass and the other over resin. Mitigate by preferring tighter weaves (`7628` best, `2116` better, `1080` worst), routing pairs at `10°–35°` (or zig-zag), or rotating the PCB panel image `10°–35°`.
 
 Select the via screening frequency from the recorded edge spectrum or formal
 compliance bandwidth. Do not choose a convenient frequency merely to obtain a

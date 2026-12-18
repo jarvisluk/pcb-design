@@ -319,6 +319,18 @@ plane capacitance, but the benefit depends on plane area, separation, material,
 frequency, and the complete PDN. Do not allocate a plane pair or remove discrete
 decoupling from a generic plane-capacitance claim.
 
+### Quantitative stackup & plane-coupling benchmarks
+*(Sources: Henry Ott, Electromagnetic Compatibility Engineering; Eric Bogatin, Signal and Power Integrity — Simplified; 田学军, 《高速PCB设计经验规则应用实践》)*
+
+- **Six multilayer stackup objectives (Henry Ott)**: (1) every signal layer adjacent to a reference plane *(mandatory)*, (2) tight signal-to-plane coupling *(mandatory)*, (3) tight PWR-to-GND coupling, (4) high-speed signals buried between planes, (5) multiple GND planes, and (6) critical signals routed on `<= 2` layers adjacent to the same plane. Meeting `>= 5` objectives requires `>= 8` layers.
+- **4-layer spacing impact**: Keep signal-to-plane dielectric `<= 0.010 in` (e.g., `0.005 in`) with a thick core (`>= 0.040 in`). Tightening signal-to-plane spacing from `0.020 in` to `0.005 in` shrinks loop area `4×` (differential-mode radiation `-12 dB`), lowers plane inductance from `0.13` to `0.085 nH/in` (`-35%`, cable radiation `-4 dB`), and cuts crosstalk `16×` (`-24 dB`). A properly built 4-layer board radiates `>= 20 dB` less than a 2-layer board.
+- **6-layer & 8-layer proven architectures**:
+  - 6-layer preferred: `S(V1)-GND-S(H1)-S(V2)-PWR-S(H2)` (`0.005 / 0.005 / 0.040 / 0.005 / 0.005 in`, satisfies objectives #1, #2, #6). Avoid `S-S-PWR-GND-S-S` unless outer layers carry no signals.
+  - 8-layer high-frequency (`> 500 MHz`): `S(H1)-GND-S(V1)-GND-PWR-S(H2)-GND-S(V2)` (`0.006 / 0.006 / 0.015 / 0.006 / 0.015 / 0.006 / 0.006 in`, satisfies 5/6 objectives) or shielded `S-PWR-GND-S-S-GND-PWR-S`. Do not try to squeeze 6 routing layers onto an 8-layer board—escalate to 10 layers.
+- **Interplane capacitance vs. signal coupling**: Standard PCB interplane capacitance $C_{\text{planes}} = 0.225 \cdot D_k \cdot A / h$ (`nF`, $A$ in $\text{in}^2$, $h$ in mils; e.g., $25\text{ in}^2$ at $h = 4\text{ mil}, D_k = 4 \Rightarrow 5.6\text{ nF}$) is insufficient for bulk decoupling below `~500 MHz`. When forced to trade off, **prioritize tight signal-to-plane coupling over PWR-to-GND coupling**. Keep return-plane width under traces `>= 1×` (preferably `>= 3×`) trace width.
+- **20H rule qualification**: Retracting the power plane by `20H` (where $H$ is PWR-to-GND spacing) confines `~70%` of fringing electric fields (`100H` confines `98%`), **only on `>= 8`-layer boards with `>= 4` internal planes**, both planes internal, and no edge cavity resonance. Blindly applying 20H to 2-, 4-, or 6-layer boards can worsen EMI via edge cavity resonance.
+- For reference fabricator controlled-impedance stackup parameters (prepreg $E_r$, solder-mask $CE_r$, and 4-layer builds), see `manufacturing-dfm-ipc.md`.
+
 Keep the buildup and copper distribution mechanically manufacturable and
 approximately balanced about the board center when the fabricator/package
 requires it. Symmetry does not override a critical reference or impedance need;

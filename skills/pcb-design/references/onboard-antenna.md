@@ -275,6 +275,16 @@ in this skill and is `HIGH_RISK_SI`. A module whose integrated antenna has no
 host RF feed still needs this antenna layer, but does not become high-risk SI
 solely because RF exists inside the module.
 
+### Reference 2.4 GHz Antenna & RF Layout Benchmarks
+*(Sources: TI AN043 / SWRA117D; TI AN058 / SWRA161; Espressif ESP32-S3 Hardware Design Guidelines)*
+
+- **TI AN043 2.4 GHz MIFA reference geometry** (treat as a coupled reference—never scale without EM re-simulation): `L1 = 3.94 mm`, `L2 = 2.70 mm`, `L3 = 5.00 mm`, `L4 = 2.64 mm`, `L5 = 2.00 mm`, `L6 = 4.90 mm`; `W1 = 0.90 mm`, `W2 = 0.50 mm`; `D1 = 0.50 mm`, `D2 = 0.30 mm`, `D3 = 0.30 mm`, `D4 = 0.50 mm`, `D5 = 1.40 mm`, `D6 = 1.70 mm`.
+- **Ground-plane counterpoise sensitivity (TI AN058 & AN043)**: Monopole/IFA/MIFA antennas use the PCB ground plane as the second $\lambda/4$ radiator; board size, ground length, PCB thickness, and even measurement-coax placement (`5–10 MHz` frequency shift and `3–4 dB` return-loss shift from coax alone) directly affect tuning.
+- **Espressif ESP32-S3 RF & matching reference pattern**:
+  - 4-layer stackup: `L1` Signal/Components, `L2` Complete GND, `L3` Power/Signals (complete GND beneath RF and crystal), `L4` Few signals (no components).
+  - Route `50 Ω` RF feed on L1 with `0` vias, `135°` bends or circular arcs, complete L2 GND, and dense GND stitching vias.
+  - Place a `0201` `CLC` matching network right at the RF pin in a zigzag orientation; for `0201` parts, add a `15 mil` `100 Ω ±10%` stub (referenced to L3 with L2 cleared) on the first shunt cap for 2nd-harmonic suppression (not required for `>= 0402`); add a second `CLC` at the antenna feed if needed. Clear all copper layers beneath IPEX/U.FL connectors.
+
 ## Copper, mechanics, and production controls
 
 - Rebuild every pour after antenna or keepout edits and verify that generated
