@@ -29,7 +29,8 @@ skills/pcb-design/
 ├── SKILL.md                          # Compact entrypoint, tier routing & verification rules
 ├── agents/openai.yaml                # Agent metadata (Codex / OpenAI Agents)
 ├── scripts/
-│   └── pcb_calc.py                   # Zero-dependency analytical PCB calculator
+│   ├── pcb_calc.py                   # Zero-dependency analytical PCB calculator
+│   └── pcb_geom_check.py             # Zero-dependency PCB geometry & topology audit gate
 └── references/
     ├── stackup-planning.md           # Layer stackups & plane assignment
     ├── layout-rules.md               # Placement, routing, clearances, DFM/DFA & silkscreen
@@ -44,7 +45,8 @@ skills/pcb-design/
     ├── screening-calculations.md     # Analytical screening guide & formula limits
     └── sources.md                    # Authoritative IPC / TI / Intel / ADI references
 tests/
-└── pcb_calc_tests.py                 # Unit tests with golden engineering vectors
+├── pcb_calc_tests.py                 # Calculator unit tests with golden engineering vectors
+└── pcb_geom_check_tests.py           # Geometry & topology audit unit tests (6 defect classes + zero-FP)
 ```
 
 ## Installation
@@ -80,6 +82,9 @@ python3 skills/pcb-design/scripts/pcb_calc.py trace-dc   --length-mm 50 --width-
 ```bash
 # Run calculator unit tests (12 golden-vector tests)
 python3 tests/pcb_calc_tests.py -v
+
+# Run geometry & topology audit unit tests (10 synthetic tests)
+python3 tests/pcb_geom_check_tests.py -v
 ```
 
 GitHub Actions (`.github/workflows/ci.yml`) automatically runs the unit test suite and verifies that `skills/pcb-design/` remains 100% free of vendor-specific EDA tool references.

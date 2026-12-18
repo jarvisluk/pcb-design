@@ -1,0 +1,1714 @@
+#!/usr/bin/env python3
+"""EDA-agnostic PCB trace geometry and topology audit script.
+
+Zero third-party dependencies (Python 3 standard library only). Reads an
+EDA-exported PCB JSON snapshot (tracks/lines, vias, pads, diffPairs) and runs
+six deterministic geometry/topology checks:
+
+1. closed_loop            -- Closed loops / redundant parallel branches on signal nets
+2. bad_angle              -- 90-degree, acute (<90 deg), and non-45-degree trace bends
+3. diff_pair_uncoupled    -- Differential-pair uncoupled segments (> 2*(W+S)) and layer mismatches
+4. narrow_serpentine      -- Tight same-net parallel/serpentine self-coupling (< 3W edge gap)
+5. trace_width_uniformity -- Mid-run trace width jumps / mixed widths across ALL nets
+6. close_redundant_via    -- Same-net close or redundant vias on signal/diff-pair nets
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import math
+import re
+import statistics
+import sys
+from collections import defaultdict
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+MIL_TO_MM = 0.0254
+EPS = 1e-6
+
+ALL_CHECKS = (
+    "closed_loop",
+    "bad_angle",
+    "diff_pair_uncoupled",
+    "narrow_serpentine",
+    "trace_width_uniformity",
+    "close_redundant_via",
+)
+
+GND_NET_RE = re.compile(
+    r"^(?:[ADPSC]|CHASSIS|SHIELD|POWER|EARTH)?_?(?:GND|VSS|AGND|DGND|PGND|SGND)\d*(?:[_-].*)?$",
+    re.IGNORECASE,
+)
+
+POWER_NET_RE = re.compile(
+    r"^(?:"
+    r"[+-]?\d+V\d*(?:[_-].*)?"
+    r"|[+-]?V(?:BUS|BAT|CC|DD|DDA|DDD|DDA|IN|OUT|SYS|REG|CORE|IO|BAT|BST|SW|REF|PWR)\d*(?:[_-].*)?"
+    r"|(?:AVDD|DVDD|PVDD|CVDD|PWR|POWER|BUCK_SW|LDO_OUT)\d*(?:[_-].*)?"
+    r")$",
+    re.IGNORECASE,
+)
+
+HIGH_SPEED_NET_RE = re.compile(
+    r"(?:USB|SSTX|SSRX|PCIE|HDMI|TMDS|MIPI|LVDS|CLK|CLOCK|XTAL|OSC|RF_|_RF|ANT_|_ANT|ETH|RGMII|MDIO|SDIO|QSPI|DDR|DQS|SCLK|MCLK|BCLK|DP$|DM$)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class Segment:
+    seg_id: str
+    net: str
+    layer: str
+    sx: float
+    sy: float
+    ex: float
+    ey: float
+    width: float
+
+    @property
+    def length(self) -> float:
+        return math.hypot(self.ex - self.sx, self.ey - self.sy)
+
+    @property
+    def dx(self) -> float:
+        return self.ex - self.sx
+
+    @property
+    def dy(self) -> float:
+        return self.ey - self.sy
+
+
+@dataclass(frozen=True)
+class Via:
+    via_id: str
+    net: str
+    x: float
+    y: float
+    diameter: float
+    hole: float
+    layer_span: str = "through"
+
+
+@dataclass(frozen=True)
+class Pad:
+    pad_id: str
+    net: str
+    layer: str
+    x: float
+    y: float
+    width: float
+    height: float
+    is_through_hole: bool
+    comp: str = ""
+    num: str = ""
+
+
+@dataclass(frozen=True)
+class DiffPair:
+    name: str
+    pos_net: str
+    neg_net: str
+    spacing_mm: float | None = None
+    width_mm: float | None = None
+
+
+@dataclass
+class Finding:
+    check: str
+    severity: str  # ERROR, WARN, INFO
+    net: str
+    layer: str
+    message: str
+    coords_mm: list[list[float]] = field(default_factory=list)
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class CheckConfig:
+    units: str = "auto"
+    angle_tol_deg: float = 2.0
+    strict_angles: bool = False
+    min_angle_seg_mm: float = 0.05
+    snap_tol_mm: float = 0.025
+    min_loop_perimeter_mm: float = 0.2
+    include_power_loops: bool = False
+    pad_fanout_mm: float = 1.5
+    diff_sample_step_mm: float = 0.2
+    diff_spacing_mm: float | None = None
+    diff_max_dist_mm: float | None = None
+    extra_diff_pairs: list[tuple[str, str, str]] = field(default_factory=list)
+    serpentine_min_gap_w: float = 3.0
+    serpentine_parallel_deg: float = 15.0
+    neckdown_max_len_mm: float = 1.5
+    width_tol_mm: float = 0.02
+    strict_width: bool = False
+    allow_layer_width_change: bool = True
+    allow_power_layer_width_change: bool = False
+    power_net_patterns: list[str] = field(default_factory=list)
+    min_width_rules: list[tuple[str, float]] = field(default_factory=list)
+    via_dup_dist_mm: float = 1.5
+    thermal_pad_min_dim_mm: float = 1.5
+    allow_multi_via_patterns: list[str] = field(default_factory=list)
+    report_info: bool = False
+    enabled_checks: tuple[str, ...] = ALL_CHECKS
+
+
+def _to_float(val: Any, default: float = 0.0) -> float:
+    if val is None:
+        return default
+    try:
+        num = float(val)
+        return num if math.isfinite(num) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _first_present(obj: dict[str, Any], keys: tuple[str, ...], default: Any = None) -> Any:
+    for k in keys:
+        if k in obj and obj[k] is not None:
+            return obj[k]
+    return default
+
+
+def _norm_layer(layer: Any) -> str:
+    if layer is None:
+        return "UNKNOWN"
+    return str(layer).strip()
+
+
+def _detect_units(raw: dict[str, Any], requested: str) -> str:
+    if requested in ("mm", "mil"):
+        return requested
+    explicit = str(raw.get("units") or raw.get("unit") or "").strip().lower()
+    if explicit in ("mm", "millimeter", "millimeters"):
+        return "mm"
+    if explicit in ("mil", "mils", "thou"):
+        return "mil"
+
+    tracks = raw.get("tracks") or raw.get("lines") or []
+    widths = []
+    for t in tracks[:500]:
+        if isinstance(t, dict):
+            w = _to_float(_first_present(t, ("w", "width", "lineWidth", "line_width")), 0.0)
+            if w > 0:
+                widths.append(w)
+    vias = raw.get("vias") or []
+    via_ds = []
+    for v in vias[:200]:
+        if isinstance(v, dict):
+            d = _to_float(_first_present(v, ("d", "diameter", "outerDiameter")), 0.0)
+            if d > 0:
+                via_ds.append(d)
+
+    if widths:
+        med_w = statistics.median(widths)
+        if med_w >= 2.5:
+            return "mil"
+        if via_ds and statistics.median(via_ds) >= 8.0:
+            return "mil"
+        return "mm"
+    if via_ds:
+        return "mil" if statistics.median(via_ds) >= 8.0 else "mm"
+    return "mm"
+
+
+def _extract_pad_dims(raw_pad: dict[str, Any], scale: float) -> tuple[float, float, bool]:
+    w = _to_float(_first_present(raw_pad, ("width", "w", "sizeX")), 0.0)
+    h = _to_float(_first_present(raw_pad, ("height", "h", "sizeY")), 0.0)
+    pad_spec = raw_pad.get("pad")
+    if isinstance(pad_spec, list) and len(pad_spec) >= 3:
+        w = _to_float(pad_spec[1], w)
+        h = _to_float(pad_spec[2], h)
+    elif isinstance(pad_spec, list) and len(pad_spec) == 2:
+        w = _to_float(pad_spec[1], w)
+        h = w
+
+    hole = raw_pad.get("hole")
+    is_th = False
+    if isinstance(hole, list) and len(hole) >= 2 and _to_float(hole[1], 0.0) > 0:
+        is_th = True
+    elif isinstance(hole, (int, float)) and float(hole) > 0:
+        is_th = True
+    elif _to_float(_first_present(raw_pad, ("holeDiameter", "drill")), 0.0) > 0:
+        is_th = True
+    layer_str = _norm_layer(raw_pad.get("layer")).lower()
+    if layer_str in ("12", "multi", "multilayer", "all", "through", "*.cu"):
+        is_th = True
+
+    return w * scale, h * scale, is_th
+
+
+def parse_board(
+    raw: dict[str, Any], config: CheckConfig
+) -> tuple[list[Segment], list[Via], list[Pad], list[DiffPair], str]:
+    units = _detect_units(raw, config.units)
+    scale = MIL_TO_MM if units == "mil" else 1.0
+
+    raw_tracks = raw.get("tracks")
+    if raw_tracks is None:
+        raw_tracks = raw.get("lines") or []
+    if isinstance(raw_tracks, dict) and isinstance(raw_tracks.get("result"), list):
+        raw_tracks = raw_tracks["result"]
+
+    segments: list[Segment] = []
+    for idx, t in enumerate(raw_tracks):
+        if not isinstance(t, dict):
+            continue
+        net = str(t.get("net") or "").strip()
+        if not net:
+            continue
+        sx = _to_float(_first_present(t, ("sx", "startX", "x1"))) * scale
+        sy = _to_float(_first_present(t, ("sy", "startY", "y1"))) * scale
+        ex = _to_float(_first_present(t, ("ex", "endX", "x2"))) * scale
+        ey = _to_float(_first_present(t, ("ey", "endY", "y2"))) * scale
+        w = _to_float(_first_present(t, ("w", "width", "lineWidth", "line_width"))) * scale
+        if math.hypot(ex - sx, ey - sy) < 1e-5:
+            continue
+        segments.append(
+            Segment(
+                seg_id=str(t.get("id") or f"seg_{idx}"),
+                net=net,
+                layer=_norm_layer(t.get("layer")),
+                sx=sx,
+                sy=sy,
+                ex=ex,
+                ey=ey,
+                width=w,
+            )
+        )
+
+    raw_vias = raw.get("vias") or []
+    if isinstance(raw_vias, dict) and isinstance(raw_vias.get("result"), list):
+        raw_vias = raw_vias["result"]
+    vias: list[Via] = []
+    for idx, v in enumerate(raw_vias):
+        if not isinstance(v, dict):
+            continue
+        net = str(v.get("net") or "").strip()
+        if not net:
+            continue
+        x = _to_float(_first_present(v, ("x", "centerX", "cx"))) * scale
+        y = _to_float(_first_present(v, ("y", "centerY", "cy"))) * scale
+        d = _to_float(_first_present(v, ("d", "diameter", "outerDiameter")), 0.5 / scale) * scale
+        hole = _to_float(_first_present(v, ("hole", "holeDiameter", "drill")), 0.3 / scale) * scale
+        start_l = _first_present(v, ("startLayer", "start_layer", "fromLayer"))
+        end_l = _first_present(v, ("endLayer", "end_layer", "toLayer"))
+        layers_field = v.get("layers")
+        if start_l is not None and end_l is not None:
+            span = f"{start_l}->{end_l}"
+        elif isinstance(layers_field, list) and layers_field:
+            span = "->".join(str(x) for x in layers_field)
+        else:
+            span = str(v.get("viaType") or "through")
+        vias.append(
+            Via(
+                via_id=str(v.get("id") or f"via_{idx}"),
+                net=net,
+                x=x,
+                y=y,
+                diameter=d,
+                hole=hole,
+                layer_span=span,
+            )
+        )
+
+    raw_pads = raw.get("pads") or []
+    if isinstance(raw_pads, dict) and isinstance(raw_pads.get("result"), list):
+        raw_pads = raw_pads["result"]
+    pads: list[Pad] = []
+    for idx, p in enumerate(raw_pads):
+        if not isinstance(p, dict):
+            continue
+        net = str(p.get("net") or "").strip()
+        if not net:
+            continue
+        x = _to_float(_first_present(p, ("x", "centerX", "cx"))) * scale
+        y = _to_float(_first_present(p, ("y", "centerY", "cy"))) * scale
+        pw, ph, is_th = _extract_pad_dims(p, scale)
+        pads.append(
+            Pad(
+                pad_id=str(p.get("id") or f"pad_{idx}"),
+                net=net,
+                layer=_norm_layer(p.get("layer")),
+                x=x,
+                y=y,
+                width=pw,
+                height=ph,
+                is_through_hole=is_th,
+                comp=str(p.get("comp") or p.get("component") or ""),
+                num=str(p.get("num") or p.get("number") or ""),
+            )
+        )
+
+    raw_dp = raw.get("diffPairs")
+    if raw_dp is None:
+        raw_dp = raw.get("diff_pairs") or []
+    if isinstance(raw_dp, dict) and isinstance(raw_dp.get("result"), list):
+        raw_dp = raw_dp["result"]
+
+    diff_pairs: list[DiffPair] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for idx, dp in enumerate(raw_dp if isinstance(raw_dp, list) else []):
+        if not isinstance(dp, dict):
+            continue
+        pos = str(_first_present(dp, ("positiveNet", "posNet", "pos", "p", "positive"), "")).strip()
+        neg = str(_first_present(dp, ("negativeNet", "negNet", "neg", "n", "m", "negative"), "")).strip()
+        if not pos or not neg:
+            continue
+        key = (pos, neg)
+        if key in seen_pairs:
+            continue
+        seen_pairs.add(key)
+        spacing_raw = _first_present(dp, ("spacing", "gap", "spacing_mm"))
+        width_raw = _first_present(dp, ("width", "lineWidth", "width_mm"))
+        spacing_mm = (
+            _to_float(spacing_raw) * (1.0 if "spacing_mm" in dp else scale)
+            if spacing_raw is not None
+            else None
+        )
+        width_mm = (
+            _to_float(width_raw) * (1.0 if "width_mm" in dp else scale)
+            if width_raw is not None
+            else None
+        )
+        diff_pairs.append(
+            DiffPair(
+                name=str(dp.get("name") or f"DP_{idx}"),
+                pos_net=pos,
+                neg_net=neg,
+                spacing_mm=spacing_mm,
+                width_mm=width_mm,
+            )
+        )
+
+    for name, pos, neg in config.extra_diff_pairs:
+        if (pos, neg) not in seen_pairs:
+            seen_pairs.add((pos, neg))
+            diff_pairs.append(DiffPair(name=name, pos_net=pos, neg_net=neg))
+
+    return segments, vias, pads, diff_pairs, units
+
+
+# ---------------------------------------------------------------------------
+# Net classification helpers
+# ---------------------------------------------------------------------------
+
+def is_gnd_net(net: str) -> bool:
+    return bool(GND_NET_RE.match(net.strip()))
+
+
+def is_power_net(net: str, extra_patterns: list[str]) -> bool:
+    name = net.strip()
+    if is_gnd_net(name):
+        return False
+    if POWER_NET_RE.match(name):
+        return True
+    for pat in extra_patterns:
+        if fnmatch.fnmatchcase(name.upper(), pat.upper()):
+            return True
+    return False
+
+
+def is_high_speed_or_rf(net: str, diff_net_set: set[str]) -> bool:
+    if net in diff_net_set:
+        return True
+    return bool(HIGH_SPEED_NET_RE.search(net))
+
+
+# ---------------------------------------------------------------------------
+# Geometry primitives
+# ---------------------------------------------------------------------------
+
+def _pt_to_seg_dist_sq(px: float, py: float, s: Segment) -> tuple[float, float, float, float]:
+    """Return (dist_sq, proj_x, proj_y, t_clamped)."""
+    vx = s.ex - s.sx
+    vy = s.ey - s.sy
+    l2 = vx * vx + vy * vy
+    if l2 <= 1e-12:
+        dx = px - s.sx
+        dy = py - s.sy
+        return dx * dx + dy * dy, s.sx, s.sy, 0.0
+    t = ((px - s.sx) * vx + (py - s.sy) * vy) / l2
+    t_c = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+    qx = s.sx + t_c * vx
+    qy = s.sy + t_c * vy
+    dx = px - qx
+    dy = py - qy
+    return dx * dx + dy * dy, qx, qy, t_c
+
+
+def _seg_to_seg_dist(s1: Segment, s2: Segment) -> float:
+    if _segments_intersect(s1, s2):
+        return 0.0
+    d2 = min(
+        _pt_to_seg_dist_sq(s1.sx, s1.sy, s2)[0],
+        _pt_to_seg_dist_sq(s1.ex, s1.ey, s2)[0],
+        _pt_to_seg_dist_sq(s2.sx, s2.sy, s1)[0],
+        _pt_to_seg_dist_sq(s2.ex, s2.ey, s1)[0],
+    )
+    return math.sqrt(d2)
+
+
+def _orient(ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> float:
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+
+def _on_segment(ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> bool:
+    return (
+        min(ax, bx) - EPS <= cx <= max(ax, bx) + EPS
+        and min(ay, by) - EPS <= cy <= max(ay, by) + EPS
+    )
+
+
+def _segments_intersect(s1: Segment, s2: Segment) -> bool:
+    o1 = _orient(s1.sx, s1.sy, s1.ex, s1.ey, s2.sx, s2.sy)
+    o2 = _orient(s1.sx, s1.sy, s1.ex, s1.ey, s2.ex, s2.ey)
+    o3 = _orient(s2.sx, s2.sy, s2.ex, s2.ey, s1.sx, s1.sy)
+    o4 = _orient(s2.sx, s2.sy, s2.ex, s2.ey, s1.ex, s1.ey)
+    if (o1 > EPS and o2 < -EPS or o1 < -EPS and o2 > EPS) and (
+        o3 > EPS and o4 < -EPS or o3 < -EPS and o4 > EPS
+    ):
+        return True
+    if abs(o1) <= EPS and _on_segment(s1.sx, s1.sy, s1.ex, s1.ey, s2.sx, s2.sy):
+        return True
+    if abs(o2) <= EPS and _on_segment(s1.sx, s1.sy, s1.ex, s1.ey, s2.ex, s2.ey):
+        return True
+    if abs(o3) <= EPS and _on_segment(s2.sx, s2.sy, s2.ex, s2.ey, s1.sx, s1.sy):
+        return True
+    if abs(o4) <= EPS and _on_segment(s2.sx, s2.sy, s2.ex, s2.ey, s1.ex, s1.ey):
+        return True
+    return False
+
+
+def _pt_near_pad(x: float, y: float, layer: str | None, pads: list[Pad], margin: float) -> bool:
+    for p in pads:
+        if layer is not None and not p.is_through_hole and p.layer != layer:
+            continue
+        rx = max(p.width * 0.5, 0.15) + margin
+        ry = max(p.height * 0.5, 0.15) + margin
+        if abs(x - p.x) <= rx and abs(y - p.y) <= ry:
+            if math.hypot(x - p.x, y - p.y) <= max(rx, ry):
+                return True
+    return False
+
+
+def _round_pt(x: float, y: float) -> list[float]:
+    return [round(x, 3), round(y, 3)]
+
+
+def _split_t_junctions(segs: list[Segment], tol: float) -> list[Segment]:
+    """Split segments where another same-layer segment endpoint lands on their interior."""
+    if len(segs) <= 1:
+        return segs
+    tol2 = tol * tol
+    split_params: dict[int, list[float]] = defaultdict(list)
+
+    # Spatial grid for fast endpoint lookup
+    cell = max(tol * 20.0, 1.0)
+    pts: list[tuple[float, float]] = []
+    for s in segs:
+        pts.append((s.sx, s.sy))
+        pts.append((s.ex, s.ey))
+
+    grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for idx, s in enumerate(segs):
+        x0 = int(math.floor((min(s.sx, s.ex) - tol) / cell))
+        x1 = int(math.floor((max(s.sx, s.ex) + tol) / cell))
+        y0 = int(math.floor((min(s.sy, s.ey) - tol) / cell))
+        y1 = int(math.floor((max(s.sy, s.ey) + tol) / cell))
+        for gx in range(x0, x1 + 1):
+            for gy in range(y0, y1 + 1):
+                grid[(gx, gy)].append(idx)
+
+    for px, py in pts:
+        key = (int(math.floor(px / cell)), int(math.floor(py / cell)))
+        for s_idx in grid.get(key, ()):
+            s = segs[s_idx]
+            d2, _, _, t = _pt_to_seg_dist_sq(px, py, s)
+            if d2 <= tol2 and 0.0 < t < 1.0:
+                if t * s.length > tol and (1.0 - t) * s.length > tol:
+                    split_params[s_idx].append(t)
+
+    if not split_params:
+        return segs
+
+    out: list[Segment] = []
+    for idx, s in enumerate(segs):
+        ts = split_params.get(idx)
+        if not ts:
+            out.append(s)
+            continue
+        ts_sorted = sorted(ts)
+        dedup_ts: list[float] = []
+        for t in ts_sorted:
+            if not dedup_ts or (t - dedup_ts[-1]) * s.length > tol:
+                dedup_ts.append(t)
+        prev_t = 0.0
+        for sub_i, t in enumerate(dedup_ts + [1.0]):
+            x1 = s.sx + prev_t * s.dx
+            y1 = s.sy + prev_t * s.dy
+            x2 = s.sx + t * s.dx
+            y2 = s.sy + t * s.dy
+            if math.hypot(x2 - x1, y2 - y1) > 1e-4:
+                out.append(
+                    Segment(
+                        seg_id=f"{s.seg_id}_p{sub_i}",
+                        net=s.net,
+                        layer=s.layer,
+                        sx=x1,
+                        sy=y1,
+                        ex=x2,
+                        ey=y2,
+                        width=s.width,
+                    )
+                )
+            prev_t = t
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Check 1: Closed loops / redundant parallel branches
+# ---------------------------------------------------------------------------
+
+def check_closed_loops(
+    segments_by_net: dict[str, list[Segment]],
+    vias_by_net: dict[str, list[Via]],
+    pads_by_net: dict[str, list[Pad]],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+
+    for net, raw_segs in sorted(segments_by_net.items()):
+        if is_gnd_net(net):
+            continue
+        if not config.include_power_loops and is_power_net(net, config.power_net_patterns):
+            continue
+        if len(raw_segs) < 2:
+            continue
+
+        # Split T-junctions per layer
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in raw_segs:
+            segs_by_layer[s.layer].append(s)
+        net_segs: list[Segment] = []
+        for layer_segs in segs_by_layer.values():
+            net_segs.extend(_split_t_junctions(layer_segs, snap))
+
+        # Cluster coordinates per layer into graph vertices
+        node_coords: list[tuple[str, float, float]] = []
+        layer_buckets: dict[tuple[str, int, int], list[int]] = defaultdict(list)
+
+        def get_node(layer: str, x: float, y: float) -> int:
+            gx = int(round(x / snap))
+            gy = int(round(y / snap))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for nid in layer_buckets.get((layer, gx + dx, gy + dy), ()):
+                        _, nx, ny = node_coords[nid]
+                        if math.hypot(nx - x, ny - y) <= snap:
+                            return nid
+            nid = len(node_coords)
+            node_coords.append((layer, x, y))
+            layer_buckets[(layer, gx, gy)].append(nid)
+            return nid
+
+        # Union-find to merge coincident nodes through vias or same pad
+        parent: list[int] = []
+
+        def ensure_uf() -> None:
+            while len(parent) < len(node_coords):
+                parent.append(len(parent))
+
+        def find(a: int) -> int:
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+
+        def union(a: int, b: int) -> None:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        raw_edges: list[tuple[int, int, Segment]] = []
+        for s in net_segs:
+            u = get_node(s.layer, s.sx, s.sy)
+            v = get_node(s.layer, s.ex, s.ey)
+            if u != v:
+                raw_edges.append((u, v, s))
+        ensure_uf()
+
+        # Connect nodes across layers at via locations
+        net_vias = vias_by_net.get(net, [])
+        for via in net_vias:
+            via_tol = max(snap * 2.0, via.diameter * 0.5)
+            matched: list[int] = []
+            for nid, (_, nx, ny) in enumerate(node_coords):
+                if math.hypot(nx - via.x, ny - via.y) <= via_tol:
+                    matched.append(nid)
+            for other in matched[1:]:
+                union(matched[0], other)
+
+        # Connect nodes landing on the same pad (catches pad-bridged loops)
+        net_pads = pads_by_net.get(net, [])
+        for pad in net_pads:
+            rx = max(pad.width * 0.5, 0.15) + snap
+            ry = max(pad.height * 0.5, 0.15) + snap
+            matched = []
+            for nid, (nlayer, nx, ny) in enumerate(node_coords):
+                if not pad.is_through_hole and nlayer != pad.layer:
+                    continue
+                if abs(nx - pad.x) <= rx and abs(ny - pad.y) <= ry:
+                    matched.append(nid)
+            for other in matched[1:]:
+                union(matched[0], other)
+
+        # Build merged multigraph (each segment is one edge)
+        adj: dict[int, list[tuple[int, int, Segment]]] = defaultdict(list)
+        edges_list: list[tuple[int, int, Segment]] = []
+        for u, v, s in raw_edges:
+            ru, rv = find(u), find(v)
+            if ru == rv:
+                # Single segment starting & ending on same merged pad/via: ignore
+                continue
+            eid = len(edges_list)
+            edges_list.append((ru, rv, s))
+            adj[ru].append((rv, eid, s))
+            adj[rv].append((ru, eid, s))
+
+        # Extract fundamental cycles using BFS spanning tree
+        visited: set[int] = set()
+        tree_parent: dict[int, tuple[int | None, int | None]] = {}
+        depth: dict[int, int] = {}
+        tree_edges: set[int] = set()
+
+        for start in list(adj.keys()):
+            if start in visited:
+                continue
+            queue = [start]
+            visited.add(start)
+            tree_parent[start] = (None, None)
+            depth[start] = 0
+            qi = 0
+            while qi < len(queue):
+                cur = queue[qi]
+                qi += 1
+                for nxt, eid, _ in adj[cur]:
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        tree_parent[nxt] = (cur, eid)
+                        depth[nxt] = depth[cur] + 1
+                        tree_edges.add(eid)
+                        queue.append(nxt)
+
+        for eid, (u, v, seg) in enumerate(edges_list):
+            if eid in tree_edges:
+                continue
+            # Reconstruct path from u to v in spanning tree
+            path_u: list[tuple[int, int]] = []
+            path_v: list[tuple[int, int]] = []
+            a, b = u, v
+            while depth[a] > depth[b]:
+                pa, peid = tree_parent[a]
+                assert pa is not None and peid is not None
+                path_u.append((a, peid))
+                a = pa
+            while depth[b] > depth[a]:
+                pb, peid = tree_parent[b]
+                assert pb is not None and peid is not None
+                path_v.append((b, peid))
+                b = pb
+            while a != b:
+                pa, peid_a = tree_parent[a]
+                pb, peid_b = tree_parent[b]
+                assert pa is not None and peid_a is not None
+                assert pb is not None and peid_b is not None
+                path_u.append((a, peid_a))
+                path_v.append((b, peid_b))
+                a, b = pa, pb
+
+            cycle_eids = [eid] + [e for _, e in path_u] + [e for _, e in reversed(path_v)]
+            cycle_segs = [edges_list[e][2] for e in cycle_eids]
+            perimeter = sum(cs.length for cs in cycle_segs)
+            if perimeter < config.min_loop_perimeter_mm:
+                continue
+
+            cycle_layers = sorted({cs.layer for cs in cycle_segs})
+            cycle_nodes = [u] + [n for n, _ in path_u] + [a] + [n for n, _ in reversed(path_v)]
+            coords = [_round_pt(node_coords[n][1], node_coords[n][2]) for n in cycle_nodes]
+            findings.append(
+                Finding(
+                    check="closed_loop",
+                    severity="ERROR",
+                    net=net,
+                    layer=",".join(cycle_layers),
+                    message=(
+                        f"Closed routing loop on net {net} ({len(cycle_segs)} segments, "
+                        f"perimeter {perimeter:.2f} mm, layers {','.join(cycle_layers)})"
+                    ),
+                    coords_mm=coords[:12],
+                    details={
+                        "segment_count": len(cycle_segs),
+                        "perimeter_mm": round(perimeter, 3),
+                        "layers": cycle_layers,
+                        "segment_ids": [cs.seg_id for cs in cycle_segs[:12]],
+                    },
+                )
+            )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 2: 90-degree / acute / non-45-degree bends
+# ---------------------------------------------------------------------------
+
+def check_bad_angles(
+    segments_by_net: dict[str, list[Segment]],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+    tol = config.angle_tol_deg
+
+    for net, raw_segs in sorted(segments_by_net.items()):
+        is_critical = is_high_speed_or_rf(net, diff_net_set)
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in raw_segs:
+            if s.length >= config.min_angle_seg_mm:
+                segs_by_layer[s.layer].append(s)
+
+        for layer, segs in sorted(segs_by_layer.items()):
+            # Group endpoints into vertices
+            nodes: list[tuple[float, float]] = []
+            node_vecs: list[list[tuple[float, float, Segment]]] = []
+            buckets: dict[tuple[int, int], list[int]] = defaultdict(list)
+
+            def add_endpoint(x: float, y: float, vx: float, vy: float, seg: Segment) -> None:
+                gx = int(round(x / snap))
+                gy = int(round(y / snap))
+                target = -1
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for nid in buckets.get((gx + dx, gy + dy), ()):
+                            nx, ny = nodes[nid]
+                            if math.hypot(nx - x, ny - y) <= snap:
+                                target = nid
+                                break
+                        if target >= 0:
+                            break
+                    if target >= 0:
+                        break
+                if target < 0:
+                    target = len(nodes)
+                    nodes.append((x, y))
+                    node_vecs.append([])
+                    buckets[(gx, gy)].append(target)
+                mag = math.hypot(vx, vy)
+                if mag > 1e-9:
+                    node_vecs[target].append((vx / mag, vy / mag, seg))
+
+            for s in segs:
+                add_endpoint(s.sx, s.sy, s.ex - s.sx, s.ey - s.sy, s)
+                add_endpoint(s.ex, s.ey, s.sx - s.ex, s.sy - s.ey, s)
+
+            for nid, vecs in enumerate(node_vecs):
+                if len(vecs) < 2:
+                    continue
+                nx, ny = nodes[nid]
+
+                if len(vecs) == 2:
+                    (u1x, u1y, s1), (u2x, u2y, s2) = vecs
+                    dot = max(-1.0, min(1.0, u1x * u2x + u1y * u2y))
+                    angle = math.degrees(math.acos(dot))
+                    if abs(angle - 180.0) <= tol or abs(angle - 135.0) <= tol:
+                        continue
+                    if angle < 90.0 - tol:
+                        kind = "acute_angle"
+                        sev = "ERROR"
+                    elif abs(angle - 90.0) <= tol:
+                        kind = "right_angle_90"
+                        sev = "ERROR" if (is_critical or config.strict_angles) else "WARN"
+                    else:
+                        kind = "non_45_bend"
+                        sev = "ERROR" if (is_critical or config.strict_angles) else "WARN"
+                    findings.append(
+                        Finding(
+                            check="bad_angle",
+                            severity=sev,
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"{kind} ({angle:.1f} deg) on net {net} layer {layer} "
+                                f"at ({nx:.2f}, {ny:.2f}) mm"
+                            ),
+                            coords_mm=[_round_pt(nx, ny)],
+                            details={
+                                "angle_deg": round(angle, 2),
+                                "kind": kind,
+                                "is_critical_net": is_critical,
+                                "segment_ids": [s1.seg_id, s2.seg_id],
+                            },
+                        )
+                    )
+                else:
+                    # Multi-way junction (T-junction or star): check cyclic adjacent pairs.
+                    # Allow clean 90-degree T-taps when a collinear 180-deg trunk exists.
+                    ordered = sorted(vecs, key=lambda item: math.atan2(item[1], item[0]))
+                    has_collinear = False
+                    for i in range(len(ordered)):
+                        for j in range(i + 1, len(ordered)):
+                            d = max(-1.0, min(1.0, ordered[i][0] * ordered[j][0] + ordered[i][1] * ordered[j][1]))
+                            if abs(math.degrees(math.acos(d)) - 180.0) <= tol:
+                                has_collinear = True
+                                break
+                        if has_collinear:
+                            break
+                    for i in range(len(ordered)):
+                        u1x, u1y, s1 = ordered[i]
+                        u2x, u2y, s2 = ordered[(i + 1) % len(ordered)]
+                        a1 = math.atan2(u1y, u1x)
+                        a2 = math.atan2(u2y, u2x)
+                        diff = math.degrees((a2 - a1) % (2.0 * math.pi))
+                        if diff < 90.0 - tol and diff > 1.0:
+                            findings.append(
+                                Finding(
+                                    check="bad_angle",
+                                    severity="ERROR",
+                                    net=net,
+                                    layer=layer,
+                                    message=(
+                                        f"acute_junction ({diff:.1f} deg) on net {net} "
+                                        f"layer {layer} at ({nx:.2f}, {ny:.2f}) mm"
+                                    ),
+                                    coords_mm=[_round_pt(nx, ny)],
+                                    details={
+                                        "angle_deg": round(diff, 2),
+                                        "kind": "acute_junction",
+                                        "is_critical_net": is_critical,
+                                        "has_collinear_trunk": has_collinear,
+                                        "segment_ids": [s1.seg_id, s2.seg_id],
+                                    },
+                                )
+                            )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 3: Differential pair uncoupled / layer mismatch
+# ---------------------------------------------------------------------------
+
+def _weighted_median_width(segs: list[Segment]) -> float:
+    pairs = sorted((s.width, s.length) for s in segs if s.width > 0 and s.length > 0)
+    if not pairs:
+        return 0.15
+    total = sum(l for _, l in pairs)
+    acc = 0.0
+    for w, l in pairs:
+        acc += l
+        if acc >= total * 0.5:
+            return w
+    return pairs[-1][0]
+
+
+def check_diff_pairs(
+    segments_by_net: dict[str, list[Segment]],
+    pads_by_net: dict[str, list[Pad]],
+    diff_pairs: list[DiffPair],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    step = max(config.diff_sample_step_mm, 0.05)
+
+    for dp in diff_pairs:
+        p_segs = segments_by_net.get(dp.pos_net, [])
+        m_segs = segments_by_net.get(dp.neg_net, [])
+        if not p_segs or not m_segs:
+            continue
+
+        pair_pads = pads_by_net.get(dp.pos_net, []) + pads_by_net.get(dp.neg_net, [])
+        m_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for ms in m_segs:
+            m_by_layer[ms.layer].append(ms)
+
+        w_nom = dp.width_mm if dp.width_mm else _weighted_median_width(p_segs + m_segs)
+
+        # Sample all P segments outside pad fanout
+        samples: list[tuple[Segment, float, float, float, float, str | None]] = []
+        same_layer_dists: list[float] = []
+
+        for ps in p_segs:
+            n_steps = max(1, int(math.ceil(ps.length / step)))
+            for k in range(n_steps + 1):
+                t = k / n_steps
+                px = ps.sx + t * ps.dx
+                py = ps.sy + t * ps.dy
+                if _pt_near_pad(px, py, ps.layer, pair_pads, config.pad_fanout_mm):
+                    continue
+                same_candidates = m_by_layer.get(ps.layer, [])
+                best_same = math.inf
+                for ms in same_candidates:
+                    d2 = _pt_to_seg_dist_sq(px, py, ms)[0]
+                    if d2 < best_same:
+                        best_same = d2
+                best_same_d = math.sqrt(best_same) if math.isfinite(best_same) else math.inf
+
+                best_any = best_same
+                best_any_layer: str | None = ps.layer if math.isfinite(best_same) else None
+                for ml, ms_list in m_by_layer.items():
+                    if ml == ps.layer:
+                        continue
+                    for ms in ms_list:
+                        d2 = _pt_to_seg_dist_sq(px, py, ms)[0]
+                        if d2 < best_any:
+                            best_any = d2
+                            best_any_layer = ml
+                best_any_d = math.sqrt(best_any) if math.isfinite(best_any) else math.inf
+
+                samples.append((ps, px, py, best_same_d, best_any_d, best_any_layer))
+                if math.isfinite(best_same_d):
+                    same_layer_dists.append(best_same_d)
+
+        if not samples:
+            continue
+
+        # Determine center-to-center threshold = 2 * (W + S)
+        if config.diff_max_dist_mm is not None:
+            max_dist = config.diff_max_dist_mm
+            nom_pitch = max_dist * 0.5
+        elif config.diff_spacing_mm is not None:
+            nom_pitch = w_nom + config.diff_spacing_mm
+            max_dist = 2.0 * nom_pitch
+        elif dp.spacing_mm is not None:
+            nom_pitch = w_nom + dp.spacing_mm
+            max_dist = 2.0 * nom_pitch
+        elif same_layer_dists:
+            sorted_d = sorted(same_layer_dists)
+            # Use 25th percentile as nominal coupled pitch so partial uncoupling doesn't inflate threshold
+            p25 = sorted_d[int(len(sorted_d) * 0.25)]
+            nom_pitch = max(w_nom * 1.2, min(p25, w_nom * 4.5))
+            max_dist = 2.0 * nom_pitch
+        else:
+            nom_pitch = 2.0 * w_nom
+            max_dist = 2.0 * nom_pitch
+
+        # Group contiguous failing samples per segment/run
+        runs: list[dict[str, Any]] = []
+        current_run: dict[str, Any] | None = None
+
+        for ps, px, py, same_d, any_d, any_layer in samples:
+            if same_d <= max_dist:
+                if current_run is not None:
+                    runs.append(current_run)
+                    current_run = None
+                continue
+
+            if any_layer is not None and any_layer != ps.layer and any_d <= max_dist * 1.5:
+                kind = "layer_mismatch"
+                other_layer = any_layer
+            else:
+                kind = "uncoupled_spacing"
+                other_layer = ps.layer if math.isfinite(same_d) else (any_layer or "NONE")
+
+            if (
+                current_run is not None
+                and current_run["layer"] == ps.layer
+                and current_run["kind"] == kind
+                and math.hypot(px - current_run["end"][0], py - current_run["end"][1]) <= step * 2.5
+            ):
+                current_run["end"] = (px, py)
+                current_run["length"] += math.hypot(
+                    px - current_run["prev"][0], py - current_run["prev"][1]
+                )
+                current_run["prev"] = (px, py)
+                current_run["dists"].append(same_d if math.isfinite(same_d) else any_d)
+                current_run["other_layers"].add(other_layer)
+            else:
+                if current_run is not None:
+                    runs.append(current_run)
+                current_run = {
+                    "layer": ps.layer,
+                    "kind": kind,
+                    "start": (px, py),
+                    "end": (px, py),
+                    "prev": (px, py),
+                    "length": step,
+                    "dists": [same_d if math.isfinite(same_d) else any_d],
+                    "other_layers": {other_layer},
+                }
+
+        if current_run is not None:
+            runs.append(current_run)
+
+        for run in runs:
+            if run["length"] < step * 1.5:
+                continue
+            max_d = max(run["dists"])
+            mean_d = sum(run["dists"]) / len(run["dists"])
+            other_ls = sorted(run["other_layers"])
+            findings.append(
+                Finding(
+                    check="diff_pair_uncoupled",
+                    severity="ERROR",
+                    net=f"{dp.name} ({dp.pos_net}/{dp.neg_net})",
+                    layer=run["layer"],
+                    message=(
+                        f"Diff pair {dp.name} {run['kind']} on layer {run['layer']} "
+                        f"(M on {','.join(other_ls)}): length {run['length']:.2f} mm, "
+                        f"max dist {max_d:.2f} mm > limit {max_dist:.2f} mm"
+                    ),
+                    coords_mm=[_round_pt(*run["start"]), _round_pt(*run["end"])],
+                    details={
+                        "pair_name": dp.name,
+                        "pos_net": dp.pos_net,
+                        "neg_net": dp.neg_net,
+                        "kind": run["kind"],
+                        "p_layer": run["layer"],
+                        "m_layers": other_ls,
+                        "run_length_mm": round(run["length"], 3),
+                        "max_dist_mm": round(max_d, 3),
+                        "mean_dist_mm": round(mean_d, 3),
+                        "threshold_mm": round(max_dist, 3),
+                        "nominal_pitch_mm": round(nom_pitch, 3),
+                    },
+                )
+            )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 4: Narrow serpentine / same-net self-coupling (< 3W edge-to-edge)
+# ---------------------------------------------------------------------------
+
+def check_narrow_serpentine(
+    segments_by_net: dict[str, list[Segment]],
+    pads_by_net: dict[str, list[Pad]],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    cos_limit = math.cos(math.radians(config.serpentine_parallel_deg))
+    snap = config.snap_tol_mm
+
+    for net, raw_segs in sorted(segments_by_net.items()):
+        if is_gnd_net(net) or is_power_net(net, config.power_net_patterns):
+            continue
+        is_critical = is_high_speed_or_rf(net, diff_net_set)
+        net_pads = pads_by_net.get(net, [])
+
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in raw_segs:
+            if s.length >= 0.15:
+                segs_by_layer[s.layer].append(s)
+
+        for layer, segs in sorted(segs_by_layer.items()):
+            if len(segs) < 2:
+                continue
+            # Build simple adjacency (segments sharing an endpoint)
+            adj_pairs: set[tuple[int, int]] = set()
+            for i in range(len(segs)):
+                si = segs[i]
+                for j in range(i + 1, len(segs)):
+                    sj = segs[j]
+                    if (
+                        math.hypot(si.sx - sj.sx, si.sy - sj.sy) <= snap
+                        or math.hypot(si.sx - sj.ex, si.sy - sj.ey) <= snap
+                        or math.hypot(si.ex - sj.sx, si.ey - sj.sy) <= snap
+                        or math.hypot(si.ex - sj.ex, si.ey - sj.ey) <= snap
+                    ):
+                        adj_pairs.add((i, j))
+
+            for i in range(len(segs)):
+                si = segs[i]
+                li = si.length
+                uix, uiy = si.dx / li, si.dy / li
+                for j in range(i + 1, len(segs)):
+                    if (i, j) in adj_pairs:
+                        continue
+                    sj = segs[j]
+                    lj = sj.length
+                    ujx, ujy = sj.dx / lj, sj.dy / lj
+                    # Parallel or anti-parallel check
+                    if abs(uix * ujx + uiy * ujy) < cos_limit:
+                        continue
+
+                    w_avg = 0.5 * (si.width + sj.width) if (si.width > 0 and sj.width > 0) else max(si.width, sj.width, 0.12)
+                    max_center = (config.serpentine_min_gap_w + 1.0) * w_avg
+
+                    # Quick bounding-box reject
+                    if (
+                        max(si.sx, si.ex) + max_center < min(sj.sx, sj.ex)
+                        or max(sj.sx, sj.ex) + max_center < min(si.sx, si.ex)
+                        or max(si.sy, si.ey) + max_center < min(sj.sy, sj.ey)
+                        or max(sj.sy, sj.ey) + max_center < min(si.sy, si.ey)
+                    ):
+                        continue
+
+                    # Compute longitudinal overlap along si direction
+                    p1 = (sj.sx - si.sx) * uix + (sj.sy - si.sy) * uiy
+                    p2 = (sj.ex - si.sx) * uix + (sj.ey - si.sy) * uiy
+                    ov_lo = max(0.0, min(p1, p2))
+                    ov_hi = min(li, max(p1, p2))
+                    overlap = ov_hi - ov_lo
+                    if overlap < max(0.25, 1.5 * w_avg):
+                        continue
+
+                    center_dist = _seg_to_seg_dist(si, sj)
+                    edge_gap = center_dist - w_avg
+                    min_gap_mm = config.serpentine_min_gap_w * w_avg
+                    if edge_gap >= min_gap_mm:
+                        continue
+
+                    # Skip if both segments are entirely inside pad fanout zone
+                    mid_ix, mid_iy = 0.5 * (si.sx + si.ex), 0.5 * (si.sy + si.ey)
+                    mid_jx, mid_jy = 0.5 * (sj.sx + sj.ex), 0.5 * (sj.sy + sj.ey)
+                    if _pt_near_pad(mid_ix, mid_iy, layer, net_pads, config.pad_fanout_mm) and _pt_near_pad(
+                        mid_jx, mid_jy, layer, net_pads, config.pad_fanout_mm
+                    ):
+                        continue
+
+                    sev = "ERROR" if is_critical else "WARN"
+                    findings.append(
+                        Finding(
+                            check="narrow_serpentine",
+                            severity=sev,
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"Tight same-net parallel/serpentine coupling on net {net} layer {layer}: "
+                                f"edge gap {edge_gap:.3f} mm (< {config.serpentine_min_gap_w:g}W = {min_gap_mm:.3f} mm, "
+                                f"overlap {overlap:.2f} mm)"
+                            ),
+                            coords_mm=[_round_pt(mid_ix, mid_iy), _round_pt(mid_jx, mid_jy)],
+                            details={
+                                "edge_gap_mm": round(edge_gap, 4),
+                                "center_dist_mm": round(center_dist, 4),
+                                "trace_width_mm": round(w_avg, 4),
+                                "min_gap_mm": round(min_gap_mm, 4),
+                                "overlap_mm": round(overlap, 3),
+                                "segment_ids": [si.seg_id, sj.seg_id],
+                            },
+                        )
+                    )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 5: Trace width uniformity across ALL nets
+# ---------------------------------------------------------------------------
+
+def _is_pad_neckdown_run(
+    run_segs: list[Segment],
+    layer: str,
+    net_pads: list[Pad],
+    max_len_mm: float,
+    snap: float,
+) -> bool:
+    total_len = sum(s.length for s in run_segs)
+    if total_len > max_len_mm:
+        return False
+    for s in run_segs:
+        if _pt_near_pad(s.sx, s.sy, layer, net_pads, snap * 4.0) or _pt_near_pad(
+            s.ex, s.ey, layer, net_pads, snap * 4.0
+        ):
+            return True
+    return False
+
+
+def _group_connected_segments(segs: list[Segment], snap: float) -> list[list[Segment]]:
+    if not segs:
+        return []
+    n = len(segs)
+    visited = [False] * n
+    groups: list[list[Segment]] = []
+    for i in range(n):
+        if visited[i]:
+            continue
+        comp = [segs[i]]
+        visited[i] = True
+        queue = [i]
+        qi = 0
+        while qi < len(queue):
+            cur = segs[queue[qi]]
+            qi += 1
+            for j in range(n):
+                if visited[j]:
+                    continue
+                nxt = segs[j]
+                if (
+                    math.hypot(cur.sx - nxt.sx, cur.sy - nxt.sy) <= snap
+                    or math.hypot(cur.sx - nxt.ex, cur.sy - nxt.ey) <= snap
+                    or math.hypot(cur.ex - nxt.sx, cur.ey - nxt.sy) <= snap
+                    or math.hypot(cur.ex - nxt.ex, cur.ey - nxt.ey) <= snap
+                ):
+                    visited[j] = True
+                    queue.append(j)
+                    comp.append(nxt)
+        groups.append(comp)
+    return groups
+
+
+def check_trace_width_uniformity(
+    segments_by_net: dict[str, list[Segment]],
+    pads_by_net: dict[str, list[Pad]],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+    wtol = config.width_tol_mm
+
+    for net, net_segs in sorted(segments_by_net.items()):
+        valid_segs = [s for s in net_segs if s.width > 0]
+        if not valid_segs:
+            continue
+
+        net_pads = pads_by_net.get(net, [])
+        is_pwr = is_power_net(net, config.power_net_patterns) or is_gnd_net(net)
+        is_hs = is_high_speed_or_rf(net, diff_net_set)
+        is_critical = is_pwr or is_hs
+
+        # Determine explicit minimum width rule if any
+        explicit_min_w: float | None = None
+        for pat, min_w in config.min_width_rules:
+            if fnmatch.fnmatchcase(net.upper(), pat.upper()):
+                explicit_min_w = max(explicit_min_w or 0.0, min_w)
+
+        # Decide whether to evaluate per-layer or whole-net
+        per_layer = (
+            config.allow_power_layer_width_change
+            if is_pwr
+            else config.allow_layer_width_change
+        )
+
+        scopes: list[tuple[str, list[Segment]]] = []
+        if per_layer:
+            by_l: dict[str, list[Segment]] = defaultdict(list)
+            for s in valid_segs:
+                by_l[s.layer].append(s)
+            scopes = sorted(by_l.items())
+        else:
+            scopes = [("ALL", valid_segs)]
+
+        for scope_label, scope_segs in scopes:
+            # Compute length-weighted dominant width (buckets of wtol)
+            width_bins: dict[int, list[Segment]] = defaultdict(list)
+            for s in scope_segs:
+                b = int(round(s.width / max(wtol, 0.005)))
+                width_bins[b].append(s)
+
+            # Pick dominant width by total length
+            dom_bin = max(
+                width_bins.items(),
+                key=lambda kv: sum(seg.length for seg in kv[1]),
+            )[0]
+            dom_segs = width_bins[dom_bin]
+            nominal_w = sum(s.width * s.length for s in dom_segs) / max(
+                sum(s.length for s in dom_segs), 1e-9
+            )
+
+            # Check explicit min-width rule against dominant width & segments
+            # Collect anomalous segments (deviating from nominal_w or below explicit_min_w)
+            anomalies_by_layer_and_width: dict[tuple[str, float], list[Segment]] = defaultdict(list)
+            for s in scope_segs:
+                below_min = explicit_min_w is not None and (s.width + wtol < explicit_min_w)
+                differs_nom = abs(s.width - nominal_w) > wtol
+                if below_min or differs_nom:
+                    anomalies_by_layer_and_width[(s.layer, round(s.width, 3))].append(s)
+
+            for (layer, w_val), anom_segs in sorted(anomalies_by_layer_and_width.items()):
+                # Group connected anomalous segments so a multi-segment neck-down is measured as one run
+                for run in _group_connected_segments(anom_segs, snap):
+                    run_len = sum(s.length for s in run)
+                    is_neckdown = (
+                        w_val < nominal_w
+                        and _is_pad_neckdown_run(
+                            run, layer, net_pads, config.neckdown_max_len_mm, snap
+                        )
+                    )
+                    below_min = explicit_min_w is not None and (w_val + wtol < explicit_min_w)
+
+                    if is_neckdown and not below_min:
+                        if config.report_info:
+                            findings.append(
+                                Finding(
+                                    check="trace_width_uniformity",
+                                    severity="INFO",
+                                    net=net,
+                                    layer=layer,
+                                    message=(
+                                        f"Exempt pad neck-down on net {net} layer {layer}: "
+                                        f"{w_val:.3f} mm vs nominal {nominal_w:.3f} mm (len {run_len:.2f} mm)"
+                                    ),
+                                    coords_mm=[_round_pt(run[0].sx, run[0].sy), _round_pt(run[-1].ex, run[-1].ey)],
+                                    details={
+                                        "nominal_width_mm": round(nominal_w, 4),
+                                        "segment_width_mm": round(w_val, 4),
+                                        "run_length_mm": round(run_len, 3),
+                                        "exempt_reason": "pad_neckdown",
+                                    },
+                                )
+                            )
+                        continue
+
+                    if below_min:
+                        sev = "ERROR"
+                        reason = f"below min-width rule {explicit_min_w:.3f} mm"
+                    elif is_critical or config.strict_width:
+                        sev = "ERROR"
+                        reason = "width drop" if w_val < nominal_w else "width step"
+                    else:
+                        sev = "WARN"
+                        reason = "width drop" if w_val < nominal_w else "width step"
+
+                    findings.append(
+                        Finding(
+                            check="trace_width_uniformity",
+                            severity=sev,
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"Trace {reason} on net {net} layer {layer}: "
+                                f"{w_val:.3f} mm vs nominal {nominal_w:.3f} mm "
+                                f"(run length {run_len:.2f} mm, {len(run)} segs)"
+                            ),
+                            coords_mm=[
+                                _round_pt(run[0].sx, run[0].sy),
+                                _round_pt(run[-1].ex, run[-1].ey),
+                            ],
+                            details={
+                                "net_class": "power" if is_pwr else ("high_speed" if is_hs else "signal"),
+                                "scope": scope_label,
+                                "nominal_width_mm": round(nominal_w, 4),
+                                "segment_width_mm": round(w_val, 4),
+                                "delta_mm": round(w_val - nominal_w, 4),
+                                "run_length_mm": round(run_len, 3),
+                                "segment_count": len(run),
+                                "segment_ids": [s.seg_id for s in run[:12]],
+                                "explicit_min_width_mm": explicit_min_w,
+                            },
+                        )
+                    )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 6: Same-net close / redundant vias
+# ---------------------------------------------------------------------------
+
+def _via_on_thermal_pad(via: Via, pads: list[Pad], min_dim_mm: float) -> bool:
+    for p in pads:
+        if max(p.width, p.height) < min_dim_mm and (p.width * p.height) < (min_dim_mm * min_dim_mm):
+            continue
+        rx = p.width * 0.5 + 0.2
+        ry = p.height * 0.5 + 0.2
+        if abs(via.x - p.x) <= rx and abs(via.y - p.y) <= ry:
+            return True
+    return False
+
+
+def check_close_redundant_vias(
+    vias_by_net: dict[str, list[Via]],
+    pads_by_net: dict[str, list[Pad]],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    thresh = config.via_dup_dist_mm
+
+    for net, vias in sorted(vias_by_net.items()):
+        if len(vias) < 2:
+            continue
+
+        is_gnd = is_gnd_net(net)
+        is_pwr = is_power_net(net, config.power_net_patterns)
+        is_allowed_multi = any(
+            fnmatch.fnmatchcase(net.upper(), pat.upper())
+            for pat in config.allow_multi_via_patterns
+        )
+        is_critical = is_high_speed_or_rf(net, diff_net_set)
+        net_pads = pads_by_net.get(net, [])
+
+        for i in range(len(vias)):
+            v1 = vias[i]
+            for j in range(i + 1, len(vias)):
+                v2 = vias[j]
+                dist = math.hypot(v1.x - v2.x, v1.y - v2.y)
+                if dist >= thresh:
+                    continue
+
+                exempt_reason: str | None = None
+                if is_gnd:
+                    exempt_reason = "gnd_stitching"
+                elif is_pwr or is_allowed_multi:
+                    exempt_reason = "power_via_array"
+                elif _via_on_thermal_pad(v1, net_pads, config.thermal_pad_min_dim_mm) or _via_on_thermal_pad(
+                    v2, net_pads, config.thermal_pad_min_dim_mm
+                ):
+                    exempt_reason = "thermal_pad_via_array"
+
+                if exempt_reason is not None:
+                    if config.report_info:
+                        findings.append(
+                            Finding(
+                                check="close_redundant_via",
+                                severity="INFO",
+                                net=net,
+                                layer=f"{v1.layer_span}|{v2.layer_span}",
+                                message=(
+                                    f"Intentional multi-via ({exempt_reason}) on net {net}: "
+                                    f"dist {dist:.3f} mm"
+                                ),
+                                coords_mm=[_round_pt(v1.x, v1.y), _round_pt(v2.x, v2.y)],
+                                details={
+                                    "distance_mm": round(dist, 4),
+                                    "via_ids": [v1.via_id, v2.via_id],
+                                    "exempt_reason": exempt_reason,
+                                },
+                            )
+                        )
+                    continue
+
+                same_span = v1.layer_span == v2.layer_span
+                if is_critical or dist < 0.8:
+                    sev = "ERROR"
+                else:
+                    sev = "WARN"
+
+                findings.append(
+                    Finding(
+                        check="close_redundant_via",
+                        severity=sev,
+                        net=net,
+                        layer=v1.layer_span if same_span else f"{v1.layer_span}|{v2.layer_span}",
+                        message=(
+                            f"Close/redundant same-net vias on net {net}: "
+                            f"dist {dist:.3f} mm (< {thresh:.2f} mm), "
+                            f"spans ({v1.layer_span}, {v2.layer_span}) "
+                            f"at ({v1.x:.2f}, {v1.y:.2f}) & ({v2.x:.2f}, {v2.y:.2f}) mm"
+                        ),
+                        coords_mm=[_round_pt(v1.x, v1.y), _round_pt(v2.x, v2.y)],
+                        details={
+                            "distance_mm": round(dist, 4),
+                            "threshold_mm": thresh,
+                            "same_layer_span": same_span,
+                            "layer_spans": [v1.layer_span, v2.layer_span],
+                            "via_ids": [v1.via_id, v2.via_id],
+                            "is_critical_net": is_critical,
+                        },
+                    )
+                )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Orchestration & CLI
+# ---------------------------------------------------------------------------
+
+def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[str, Any]:
+    cfg = config or CheckConfig()
+    segments, vias, pads, diff_pairs, units = parse_board(raw, cfg)
+
+    segments_by_net: dict[str, list[Segment]] = defaultdict(list)
+    for s in segments:
+        segments_by_net[s.net].append(s)
+
+    vias_by_net: dict[str, list[Via]] = defaultdict(list)
+    for v in vias:
+        vias_by_net[v.net].append(v)
+
+    pads_by_net: dict[str, list[Pad]] = defaultdict(list)
+    for p in pads:
+        pads_by_net[p.net].append(p)
+
+    diff_net_set: set[str] = set()
+    for dp in diff_pairs:
+        diff_net_set.add(dp.pos_net)
+        diff_net_set.add(dp.neg_net)
+
+    findings: list[Finding] = []
+    enabled = set(cfg.enabled_checks)
+
+    if "closed_loop" in enabled:
+        findings.extend(check_closed_loops(segments_by_net, vias_by_net, pads_by_net, cfg))
+    if "bad_angle" in enabled:
+        findings.extend(check_bad_angles(segments_by_net, diff_net_set, cfg))
+    if "diff_pair_uncoupled" in enabled:
+        findings.extend(check_diff_pairs(segments_by_net, pads_by_net, diff_pairs, cfg))
+    if "narrow_serpentine" in enabled:
+        findings.extend(check_narrow_serpentine(segments_by_net, pads_by_net, diff_net_set, cfg))
+    if "trace_width_uniformity" in enabled:
+        findings.extend(check_trace_width_uniformity(segments_by_net, pads_by_net, diff_net_set, cfg))
+    if "close_redundant_via" in enabled:
+        findings.extend(check_close_redundant_vias(vias_by_net, pads_by_net, diff_net_set, cfg))
+
+    by_check: dict[str, dict[str, int]] = {
+        c: {"ERROR": 0, "WARN": 0, "INFO": 0} for c in ALL_CHECKS
+    }
+    totals = {"ERROR": 0, "WARN": 0, "INFO": 0}
+    for f in findings:
+        by_check.setdefault(f.check, {"ERROR": 0, "WARN": 0, "INFO": 0})[f.severity] += 1
+        totals[f.severity] += 1
+
+    return {
+        "units_detected": units,
+        "stats": {
+            "tracks": len(segments),
+            "vias": len(vias),
+            "pads": len(pads),
+            "diff_pairs": len(diff_pairs),
+            "nets": len(segments_by_net),
+        },
+        "summary": {
+            "totals": totals,
+            "by_check": by_check,
+            "passed": totals["ERROR"] == 0,
+        },
+        "findings": [asdict(f) for f in findings],
+    }
+
+
+def _parse_min_width_rule(raw_rule: str) -> tuple[str, float]:
+    if "=" not in raw_rule:
+        raise argparse.ArgumentTypeError(f"Expected PATTERN=WIDTH_MM, got: {raw_rule}")
+    pat, val = raw_rule.split("=", 1)
+    width = float(val)
+    if width <= 0:
+        raise argparse.ArgumentTypeError("Min width must be positive")
+    return pat.strip(), width
+
+
+def _parse_diff_pair_spec(raw_spec: str) -> tuple[str, str, str]:
+    parts = [p.strip() for p in raw_spec.split(":")]
+    if len(parts) != 3 or not all(parts):
+        raise argparse.ArgumentTypeError(f"Expected NAME:POS_NET:NEG_NET, got: {raw_spec}")
+    return parts[0], parts[1], parts[2]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="EDA-agnostic PCB trace geometry and topology audit tool."
+    )
+    p.add_argument("input", help="Path to PCB export JSON file (or '-' for stdin)")
+    p.add_argument("--units", choices=("auto", "mm", "mil"), default="auto")
+    p.add_argument("--json", action="store_true", help="Output machine-readable JSON report")
+    p.add_argument("--fail-on-warn", action="store_true", help="Exit non-zero on WARN as well as ERROR")
+    p.add_argument("--report-info", action="store_true", help="Include INFO/exempt items in report")
+    p.add_argument("--checks", default=",".join(ALL_CHECKS), help="Comma-separated checks to run")
+    p.add_argument("--angle-tol-deg", type=float, default=2.0)
+    p.add_argument("--strict-angles", action="store_true")
+    p.add_argument("--pad-fanout-mm", type=float, default=1.5)
+    p.add_argument("--diff-sample-step-mm", type=float, default=0.2)
+    p.add_argument("--diff-spacing-mm", type=float, default=None)
+    p.add_argument("--diff-max-dist-mm", type=float, default=None)
+    p.add_argument("--diff-pairs", action="append", default=[], type=_parse_diff_pair_spec)
+    p.add_argument("--serpentine-min-gap-w", type=float, default=3.0)
+    p.add_argument("--neckdown-max-len-mm", type=float, default=1.5)
+    p.add_argument("--width-tol-mm", type=float, default=0.02)
+    p.add_argument("--strict-width", action="store_true")
+    p.add_argument("--no-layer-width-change", action="store_true", help="Disallow width changes across layers on signal nets")
+    p.add_argument("--allow-power-layer-width-change", action="store_true")
+    p.add_argument("--power-nets", default="", help="Comma-separated extra power net glob patterns")
+    p.add_argument("--min-width-mm", action="append", default=[], type=_parse_min_width_rule)
+    p.add_argument("--via-dup-dist-mm", type=float, default=1.5)
+    p.add_argument("--allow-multi-via-nets", default="", help="Comma-separated net glob patterns allowed close multi-vias")
+    p.add_argument("--include-power-loops", action="store_true")
+    p.add_argument("--max-print", type=int, default=50, help="Max findings printed in text mode (0 = all)")
+    return p
+
+
+def format_text_report(report: dict[str, Any], max_print: int = 50) -> str:
+    stats = report["stats"]
+    totals = report["summary"]["totals"]
+    lines = [
+        f"PCB Geometry & Topology Audit (units={report['units_detected']})",
+        f"Stats: tracks={stats['tracks']}, vias={stats['vias']}, pads={stats['pads']}, "
+        f"diff_pairs={stats['diff_pairs']}, nets={stats['nets']}",
+        f"Summary: ERROR={totals['ERROR']}, WARN={totals['WARN']}, INFO={totals['INFO']} "
+        f"[{'PASS' if report['summary']['passed'] else 'FAIL'}]",
+        "",
+        "By check:",
+    ]
+    for cname, counts in report["summary"]["by_check"].items():
+        lines.append(
+            f"  - {cname:<24} ERROR={counts['ERROR']:<4} WARN={counts['WARN']:<4} INFO={counts['INFO']}"
+        )
+
+    findings = report["findings"]
+    if findings:
+        lines.append("")
+        shown = findings if max_print <= 0 else findings[:max_print]
+        lines.append(f"Findings ({len(shown)}/{len(findings)} shown):")
+        for f in shown:
+            lines.append(f"  [{f['severity']}] [{f['check']}] {f['message']}")
+        if max_print > 0 and len(findings) > max_print:
+            lines.append(f"  ... ({len(findings) - max_print} more findings; pass --max-print 0 or --json)")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.input == "-":
+        raw = json.load(sys.stdin)
+    else:
+        raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
+
+    enabled = tuple(c.strip() for c in args.checks.split(",") if c.strip())
+    unknown = [c for c in enabled if c not in ALL_CHECKS]
+    if unknown:
+        print(f"Unknown check(s): {', '.join(unknown)}", file=sys.stderr)
+        return 2
+
+    cfg = CheckConfig(
+        units=args.units,
+        angle_tol_deg=args.angle_tol_deg,
+        strict_angles=args.strict_angles,
+        pad_fanout_mm=args.pad_fanout_mm,
+        diff_sample_step_mm=args.diff_sample_step_mm,
+        diff_spacing_mm=args.diff_spacing_mm,
+        diff_max_dist_mm=args.diff_max_dist_mm,
+        extra_diff_pairs=args.diff_pairs,
+        serpentine_min_gap_w=args.serpentine_min_gap_w,
+        neckdown_max_len_mm=args.neckdown_max_len_mm,
+        width_tol_mm=args.width_tol_mm,
+        strict_width=args.strict_width,
+        allow_layer_width_change=not args.no_layer_width_change,
+        allow_power_layer_width_change=args.allow_power_layer_width_change,
+        power_net_patterns=[x.strip() for x in args.power_nets.split(",") if x.strip()],
+        min_width_rules=args.min_width_mm,
+        via_dup_dist_mm=args.via_dup_dist_mm,
+        allow_multi_via_patterns=[
+            x.strip() for x in args.allow_multi_via_nets.split(",") if x.strip()
+        ],
+        report_info=args.report_info,
+        enabled_checks=enabled,
+        include_power_loops=args.include_power_loops,
+    )
+
+    report = run_audit(raw, cfg)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(format_text_report(report, max_print=args.max_print))
+
+    if report["summary"]["totals"]["ERROR"] > 0:
+        return 1
+    if args.fail_on_warn and report["summary"]["totals"]["WARN"] > 0:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

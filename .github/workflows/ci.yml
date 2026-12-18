@@ -15,6 +15,8 @@ jobs:
           python-version: "3.11"
       - name: Run pcb_calc unit tests
         run: python3 tests/pcb_calc_tests.py
+      - name: Run pcb_geom_check unit tests
+        run: python3 tests/pcb_geom_check_tests.py
       - name: Verify zero EDA tool lock-in in skill
         run: |
           if grep -riE 'easyeda|lceda|bridge-server|49620' skills/pcb-design/; then
