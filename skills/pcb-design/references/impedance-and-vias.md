@@ -58,7 +58,7 @@ Propagation delay is estimated from effective dielectric constant:
 
 `delay ≈ sqrt(effective_Dk) / c`
 
-Use the same delay model for both pair members. Length matching cannot repair a large impedance or return-path discontinuity. Place phase-tuning meanders only in open, well-referenced straight runs with `>= 3W` segment spacing and smooth/135-degree bends—never coil tight self-coupled meanders under connector pads or over-tune skew to `0.000 mm` at the expense of differential coupling and impedance continuity.
+Use the same delay model for both pair members, and establish uniform impedance with an unbroken return path before tuning delay. Place phase-tuning meanders in open, well-referenced straight runs close to the skew source using smooth arcs or 135-degree bends with `>= 3W` spacing between adjacent turns, targeting the interface's engineering skew window (e.g., `<= ±0.125 mm / 5 mil` for USB 3.x intra-pair skew) to preserve differential coupling and impedance continuity.
 
 ## Via estimates
 
