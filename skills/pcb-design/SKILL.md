@@ -1,17 +1,29 @@
 ---
 name: pcb-design
 description: >
-  EDA-agnostic PCB engineering skill covering schematic architecture, stackup planning,
-  placement, power & mixed-signal layout, high-speed SI/impedance/differential routing,
-  BGA/HDI fanout, crystal/clock loops, onboard RF antennas, PDN/EMC, and DFM/DFA checks
-  with a bundled zero-dependency Python PCB calculator. Use for designing, reviewing,
-  auditing, or troubleshooting schematics and PCBs in any EDA tool (KiCad, Altium,
-  Allegro, OrCAD, or any other CAD suite).
+  EDA-agnostic PCB engineering skill for designing, reviewing, auditing, or troubleshooting
+  schematics and PCBs in any CAD tool or EDA automation API/script (KiCad, Altium, Allegro,
+  OrCAD, or any other EDA suite). Covers schematic architecture, stackup planning, placement,
+  power & mixed-signal layout, high-speed SI/impedance/differential routing, BGA/HDI fanout,
+  crystal/clock loops, onboard RF antennas, PDN/EMC, DFM/DFA checks, and a bundled
+  zero-dependency Python PCB calculator. Trigger on ANY hardware circuit or board task—
+  including Chinese requests such as 画板、画原理图、PCB布局、布线、铺铜、封装、叠层、阻抗、
+  DRC、打样、审板、改板—even when the task looks like a small trace edit, footprint check,
+  visual QA, or EDA API/script automation.
 ---
 
 # PCB Design Skill (EDA-Agnostic)
 
 Use this skill for hardware architecture, schematic review, PCB stackup and constraint planning, placement/routing guidance, signal/power integrity audits, and DFM/DFA release checks—independent of any specific EDA tool or fabrication house.
+
+## 0. Mandatory Pre-Flight Knowledge & Calculation Gate
+**Do NOT rely on memory alone or jump straight into editing/scripting.** Before placing components, routing traces, modifying schematic/PCB parameters via GUI or EDA APIs, or signing off a review, complete this gate:
+
+1. **Consult Bundled References**: Load the exact `references/*.md` files matching the board's active subsystems from Section 4 (e.g., `stackup-planning.md`, `layout-rules.md`, `power-layout.md`, `protocol-profiles.md`, `impedance-and-vias.md`, `crystal-clock.md`, `onboard-antenna.md`, `bga-hdi.md`, `pdn-emc.md`).
+2. **Query Connected Knowledge Bases**: If a PCB knowledge base is available in the environment (such as a connected NotebookLM / Gemini Notebook, project docs, or vendor datasheets & fabricator capability sheets), proactively query it for the relevant subsystems (stackup/impedance, fab DFM limits, switching power, high-speed interfaces, ESD/EMC, RF/antenna, BGA/QFN, thermal) before making engineering decisions.
+3. **Run Quantitative Screening**: Use `scripts/pcb_calc.py` to compute first-pass impedance, trace DC resistance/voltage drop, via inductance/stub resonance, and edge-rate electrical length instead of guessing numbers.
+4. **State Grounded Rule Basis Before Acting**: Briefly record the board Complexity Tier, the exact references/knowledge-base sources consulted, and the calculated target geometry (trace widths, clearances, impedance, via counts) before committing edits or issuing a sign-off.
+5. **Subagent Propagation**: When delegating any PCB subtask to a subagent, explicitly forward this skill and include the consulted rule summary and knowledge-base query targets in the subagent's prompt.
 
 ## 1. Classify Board Complexity Tier First
 Determine the highest applicable tier before setting stackup, rules, or review depth (tiers are cumulative):
@@ -38,7 +50,7 @@ python3 skills/pcb-design/scripts/pcb_calc.py --help
 Use it for IPC-2152 trace width/current/temperature rise, microstrip/stripline single-ended & differential impedance screening, via current/inductance, voltage drop, and decoupling/RC estimates (`references/screening-calculations.md`). Treat analytical formulas as first-pass screening; confirm final controlled-impedance widths with the fabricator's stackup table or a 2D field solver.
 
 ## 4. Reference Routing Map
-Load only the reference files relevant to the current board:
+Load the reference files relevant to the current board during the Section 0 Pre-Flight Gate:
 
 - **Stackup & Layer Assignment**: `references/stackup-planning.md`
 - **General Placement, Routing, Clearances & DFM/DFA**: `references/layout-rules.md`
