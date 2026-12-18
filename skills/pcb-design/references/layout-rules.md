@@ -146,7 +146,12 @@ assembly, or rework constraints.
   makes it impractical. Treat this mainly as a routing-quality, inspection, and
   consistency rule; its electrical consequence depends on edge rate and geometry.
 - Do not leave arbitrary slopes created by dragging endpoints.
-- Keep widths stable; neck down only where pads or verified constraints require it.
+- Keep widths stable across every net; **never introduce mid-run neck-downs on main power trunks** (e.g., VBUS, 5V, 3.3V, battery, or switching rails). A single narrow segment bottlenecks the entire rail's ampacity, voltage drop, and thermal margin. Neck-down is permitted only at the immediate fine-pitch pad entry (`<= 1–2 mm` fanout/teardrop transition), and high-current pins should drop immediately via a multi-via array to an internal power plane or full-width trunk rather than running thin across an outer layer.
+- **Differential-pair coupling & length-matching discipline**:
+  - Route high-speed differential pairs (`P`/`N`) as tightly coupled, parallel paths throughout the channel; do not split pair members around distant obstacles to route independently.
+  - Perform intra-pair length matching (phase tuning) only in **open, straight sections over an unbroken reference plane**, close to the source of skew—**never** pack tight serpentine loops, spirals, or zigzag "mazes" underneath connector pads, inside pin/via fields, or across reference splits.
+  - Enforce meander geometry: keep spacing between adjacent meander segments **`>= 3W`** (at least 3× trace width, ideally 3×–5×) using smooth arcs or 135-degree obtuse bends so high-frequency energy does not self-couple across tight turns and collapse impedance.
+  - Respect the interface's engineering skew tolerance (e.g., `<= ±0.125 mm / 5 mil` for USB 3.x intra-pair skew, or the protocol-specified limit). **Do not over-optimize skew to `0.000 mm`** by inserting dense self-coupled meanders or breaking tight pair coupling.
 - Avoid dead ends, branches, and unnecessary layer changes.
 - For every ordinary via, use the recorded standard outer diameter and hole
   diameter, then keep its copper edge at least the recorded via-to-pad copper
@@ -255,7 +260,8 @@ assembly, or rework constraints.
   body/lead tolerances, solder fillets, and package-pair spacing from the
   assembler; consult your chosen assembly house's current package-to-package spacing
   table rather than one global value.
-- Check silkscreen clipping, reference/polarity visibility, and 3D body overlap.
+- Check silkscreen clipping, reference/polarity visibility, and **zero 3D body / mechanical-envelope overlap**. Never rely on 2D copper-only DRC to catch component collisions: if a part lacks a bound 3D model, verify its datasheet maximum mechanical dimensions (`L × W × H`, including plastic housings, header shrouds, and mating clearance) and enforce an explicit courtyard/keepout polygon before closing placement. Maintain adequate assembly and rework spacing between adjacent component bodies (typically `>= 0.3 mm` body-to-body for standard SMT passives, and larger margins around connectors, headers, and tall parts).
+- **DRC integrity (zero rule-gaming)**: Respect DRC findings as genuine physical or electrical constraints. Never silence DRC errors by loosening fabricator rules, shrinking via drills/annular rings/trace widths below the target standard manufacturing capability, deleting or trimming component courtyards, disabling checks, or squeezing parts into physically overlapping gaps that only pass copper-to-copper spacing. When an area is too congested to pass both standard-tier DRC and courtyard/3D clearance simultaneously, fix the floorplan (rearrange placement, reclaim space, or adjust package/mechanical constraints) rather than forcing a hacky zero-DRC pass.
 - Group same-function operator controls only when the recorded interaction
   decision calls for it. A separated control requires a mechanical/functional
   rationale; a grouped control requires a sourced access and spacing envelope.
