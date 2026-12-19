@@ -311,6 +311,14 @@ class CheckConfig:
     serpentine_parallel_deg: float = 15.0
     neckdown_max_len_mm: float = 1.5
     power_neckdown_max_len_mm: float = 0.8
+    via_neckdown_max_len_mm: float = 1.5
+    power_via_neckdown_max_len_mm: float = 0.0
+    hs_via_neckdown_max_len_mm: float = 0.0
+    via_fanout_pad_radius_mm: float = 2.0
+    via_fanout_crowd_radius_mm: float = 1.5
+    via_fanout_min_neighbors: int = 2
+    via_neckdown_min_ratio: float = 0.75
+    teardrop_max_len_mm: float = 0.8
     overlap_angle_deg: float = 5.0
     width_tol_mm: float = 0.02
     strict_width: bool = False
@@ -1838,15 +1846,219 @@ def _group_connected_segments(segs: list[Segment], snap: float) -> list[list[Seg
     return groups
 
 
+def _pt_near_via(x: float, y: float, via: Via, snap: float) -> bool:
+    tol = max(snap, (via.diameter / 2.0 if via.diameter > 0 else 0.0) + snap)
+    return math.hypot(x - via.x, y - via.y) <= tol
+
+
+def _quantize_pt(x: float, y: float, snap: float) -> tuple[int, int]:
+    scale = max(snap, 1e-4)
+    return (round(x / scale), round(y / scale))
+
+
+def _run_terminal_endpoints(
+    run_segs: list[Segment],
+    snap: float,
+) -> list[tuple[float, float]]:
+    if not run_segs:
+        return []
+    counts: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    for s in run_segs:
+        for pt in ((s.sx, s.sy), (s.ex, s.ey)):
+            key = _quantize_pt(pt[0], pt[1], snap)
+            counts.setdefault(key, []).append(pt)
+    terminals = [pts[0] for pts in counts.values() if len(pts) == 1]
+    if terminals:
+        return terminals
+    return [(run_segs[0].sx, run_segs[0].sy), (run_segs[-1].ex, run_segs[-1].ey)]
+
+
+def _via_near_any_pad(via: Via, net_pads: list[Pad], pad_radius_mm: float) -> bool:
+    if pad_radius_mm <= 0 or not net_pads:
+        return False
+    for p in net_pads:
+        if math.hypot(via.x - p.x, via.y - p.y) <= pad_radius_mm:
+            return True
+    return False
+
+
+def _is_fanout_via(
+    via: Via,
+    net_pads: list[Pad],
+    all_vias: list[Via],
+    config: CheckConfig,
+) -> bool:
+    if _via_near_any_pad(via, net_pads, config.via_fanout_pad_radius_mm):
+        return True
+    crowd_r = config.via_fanout_crowd_radius_mm
+    min_neighbors = config.via_fanout_min_neighbors
+    if crowd_r > 0 and min_neighbors > 0 and all_vias:
+        neighbors = 0
+        for other in all_vias:
+            if other is via:
+                continue
+            dist = math.hypot(other.x - via.x, other.y - via.y)
+            if dist <= 1e-9:
+                continue
+            if dist <= crowd_r:
+                neighbors += 1
+                if neighbors >= min_neighbors:
+                    return True
+    return False
+
+
+def _is_teardrop_step_run(
+    run_segs: list[Segment],
+    layer: str,
+    net_pads: list[Pad],
+    net_vias: list[Via],
+    max_len_mm: float,
+    snap: float,
+) -> bool:
+    if max_len_mm <= 0 or not run_segs:
+        return False
+    if sum(s.length for s in run_segs) > max_len_mm:
+        return False
+    for x, y in _run_terminal_endpoints(run_segs, snap):
+        if _pt_near_pad(x, y, layer, net_pads, snap * 4.0):
+            return True
+        if any(_pt_near_via(x, y, v, snap * 4.0) for v in net_vias):
+            return True
+    return False
+
+
+def _is_via_fanout_neckdown_run(
+    run_segs: list[Segment],
+    w_val: float,
+    nominal_w: float,
+    layer_nominal_w: dict[str, float],
+    net_segs: list[Segment],
+    net_pads: list[Pad],
+    net_vias: list[Via],
+    all_vias: list[Via],
+    max_via_len_mm: float,
+    config: CheckConfig,
+    snap: float,
+) -> bool:
+    if max_via_len_mm <= 0 or not run_segs or not net_vias or nominal_w <= 0:
+        return False
+    if config.via_neckdown_min_ratio > 0 and w_val < nominal_w * config.via_neckdown_min_ratio - 1e-9:
+        return False
+    if sum(s.length for s in run_segs) > max_via_len_mm:
+        return False
+
+    terminals = _run_terminal_endpoints(run_segs, snap)
+    touching_via_indices: list[int] = []
+    for idx, v in enumerate(net_vias):
+        if any(_pt_near_via(x, y, v, snap * 4.0) for x, y in terminals):
+            if _is_fanout_via(v, net_pads, all_vias, config):
+                touching_via_indices.append(idx)
+    if not touching_via_indices:
+        return False
+
+    wtol = config.width_tol_mm
+
+    def _eff_nom(layer: str) -> float:
+        return layer_nominal_w.get(layer, nominal_w)
+
+    def _is_narrow_seg(seg: Segment) -> bool:
+        return seg.width < _eff_nom(seg.layer) - wtol
+
+    seg_by_id: dict[int, int] = {id(s): i for i, s in enumerate(net_segs)}
+    segs_by_layer: dict[str, list[int]] = defaultdict(list)
+    for i, s in enumerate(net_segs):
+        segs_by_layer[s.layer].append(i)
+
+    visited_segs: set[int] = set()
+    visited_vias: set[int] = set()
+    seg_queue: list[int] = []
+    total_narrow_len = 0.0
+    found_anchor_pad = False
+    found_normal_trunk = False
+
+    for s in run_segs:
+        si = seg_by_id.get(id(s))
+        if si is not None and si not in visited_segs:
+            visited_segs.add(si)
+            total_narrow_len += s.length
+            seg_queue.append(si)
+    if total_narrow_len > max_via_len_mm:
+        return False
+
+    def _visit_via(v_idx: int) -> bool:
+        nonlocal total_narrow_len, found_anchor_pad, found_normal_trunk
+        if v_idx in visited_vias:
+            return True
+        visited_vias.add(v_idx)
+        v = net_vias[v_idx]
+        if _via_near_any_pad(v, net_pads, config.via_fanout_pad_radius_mm):
+            found_anchor_pad = True
+        for i, s in enumerate(net_segs):
+            if _pt_near_via(s.sx, s.sy, v, snap * 4.0) or _pt_near_via(s.ex, s.ey, v, snap * 4.0):
+                if s.width >= _eff_nom(s.layer) - wtol:
+                    found_normal_trunk = True
+                elif i not in visited_segs:
+                    visited_segs.add(i)
+                    total_narrow_len += s.length
+                    if total_narrow_len > max_via_len_mm:
+                        return False
+                    seg_queue.append(i)
+        return True
+
+    for vi in touching_via_indices:
+        if not _visit_via(vi):
+            return False
+
+    while seg_queue:
+        curr_idx = seg_queue.pop(0)
+        curr = net_segs[curr_idx]
+        for px, py in ((curr.sx, curr.sy), (curr.ex, curr.ey)):
+            for other_idx in segs_by_layer.get(curr.layer, ()):
+                if other_idx in visited_segs:
+                    continue
+                other = net_segs[other_idx]
+                if (
+                    math.hypot(px - other.sx, py - other.sy) <= snap
+                    or math.hypot(px - other.ex, py - other.ey) <= snap
+                ):
+                    if not _is_narrow_seg(other):
+                        found_normal_trunk = True
+                        continue
+                    visited_segs.add(other_idx)
+                    total_narrow_len += other.length
+                    if total_narrow_len > max_via_len_mm:
+                        return False
+                    seg_queue.append(other_idx)
+            for vi, v in enumerate(net_vias):
+                if vi in visited_vias:
+                    continue
+                if _pt_near_via(px, py, v, snap * 4.0) and not _visit_via(vi):
+                    return False
+
+    if total_narrow_len > max_via_len_mm:
+        return False
+    if not found_anchor_pad and not found_normal_trunk:
+        return False
+    return True
+
+
 def check_trace_width_uniformity(
     segments_by_net: dict[str, list[Segment]],
     pads_by_net: dict[str, list[Pad]],
     diff_net_set: set[str],
     config: CheckConfig,
+    vias_by_net: dict[str, list[Via]] | None = None,
+    all_vias: list[Via] | None = None,
 ) -> list[Finding]:
     findings: list[Finding] = []
     snap = config.snap_tol_mm
     wtol = config.width_tol_mm
+    if all_vias is None:
+        all_vias_resolved: list[Via] = (
+            [v for vs in vias_by_net.values() for v in vs] if vias_by_net else []
+        )
+    else:
+        all_vias_resolved = list(all_vias)
 
     for net, net_segs in sorted(segments_by_net.items()):
         valid_segs = [s for s in net_segs if s.width > 0]
@@ -1854,6 +2066,7 @@ def check_trace_width_uniformity(
             continue
 
         net_pads = pads_by_net.get(net, [])
+        net_vias = (vias_by_net or {}).get(net, [])
         net_classes = _manifest_net_classes(config)
         is_pwr = is_power_net(net, config.power_net_patterns, net_classes.get("signal")) or is_gnd_net(net, net_classes.get("gnd"))
         is_hs = is_high_speed_or_rf(net, diff_net_set)
@@ -1881,24 +2094,36 @@ def check_trace_width_uniformity(
         else:
             scopes = [("ALL", valid_segs)]
 
+        # Precompute per-layer nominal widths so cross-via BFS knows nominal width on other layers
+        layer_nominal_w: dict[str, float] = {}
+        scope_nominals: list[tuple[str, list[Segment], float]] = []
         for scope_label, scope_segs in scopes:
-            # Compute length-weighted dominant width (buckets of wtol)
             width_bins: dict[int, list[Segment]] = defaultdict(list)
             for s in scope_segs:
                 b = int(round(s.width / max(wtol, 0.005)))
                 width_bins[b].append(s)
-
-            # Pick dominant width by total length
             dom_bin = max(
                 width_bins.items(),
                 key=lambda kv: sum(seg.length for seg in kv[1]),
             )[0]
             dom_segs = width_bins[dom_bin]
-            nominal_w = sum(s.width * s.length for s in dom_segs) / max(
+            nom = sum(s.width * s.length for s in dom_segs) / max(
                 sum(s.length for s in dom_segs), 1e-9
             )
+            scope_nominals.append((scope_label, scope_segs, nom))
+            if per_layer:
+                layer_nominal_w[scope_label] = nom
+            else:
+                for s in scope_segs:
+                    layer_nominal_w[s.layer] = nom
 
-            # Check explicit min-width rule against dominant width & segments
+        via_max_len = (
+            config.power_via_neckdown_max_len_mm
+            if is_pwr
+            else (config.hs_via_neckdown_max_len_mm if is_hs else config.via_neckdown_max_len_mm)
+        )
+
+        for scope_label, scope_segs, nominal_w in scope_nominals:
             # Collect anomalous segments (deviating from nominal_w or below explicit_min_w)
             anomalies_by_layer_and_width: dict[tuple[str, float], list[Segment]] = defaultdict(list)
             for s in scope_segs:
@@ -1916,15 +2141,47 @@ def check_trace_width_uniformity(
                         if is_pwr
                         else config.neckdown_max_len_mm
                     )
-                    is_neckdown = (
-                        w_val < nominal_w
-                        and _is_pad_neckdown_run(
-                            run, layer, net_pads, max_neckdown_len, snap
-                        )
-                    )
                     below_min = explicit_min_w is not None and (w_val + wtol < explicit_min_w)
 
-                    if is_neckdown and not below_min:
+                    exempt_reason: str | None = None
+                    if not below_min:
+                        if w_val < nominal_w:
+                            if _is_pad_neckdown_run(run, layer, net_pads, max_neckdown_len, snap):
+                                exempt_reason = "pad_neckdown"
+                            elif (
+                                not config.strict_width
+                                and via_max_len > 0
+                                and _is_via_fanout_neckdown_run(
+                                    run_segs=run,
+                                    w_val=w_val,
+                                    nominal_w=nominal_w,
+                                    layer_nominal_w=layer_nominal_w,
+                                    net_segs=valid_segs,
+                                    net_pads=net_pads,
+                                    net_vias=net_vias,
+                                    all_vias=all_vias_resolved,
+                                    max_via_len_mm=via_max_len,
+                                    config=config,
+                                    snap=snap,
+                                )
+                            ):
+                                exempt_reason = "via_fanout_neckdown"
+                        elif w_val > nominal_w:
+                            if (
+                                not config.strict_width
+                                and config.teardrop_max_len_mm > 0
+                                and _is_teardrop_step_run(
+                                    run_segs=run,
+                                    layer=layer,
+                                    net_pads=net_pads,
+                                    net_vias=net_vias,
+                                    max_len_mm=config.teardrop_max_len_mm,
+                                    snap=snap,
+                                )
+                            ):
+                                exempt_reason = "teardrop_step"
+
+                    if exempt_reason is not None:
                         if config.report_info:
                             findings.append(
                                 Finding(
@@ -1933,7 +2190,7 @@ def check_trace_width_uniformity(
                                     net=net,
                                     layer=layer,
                                     message=(
-                                        f"Exempt pad neck-down on net {net} layer {layer}: "
+                                        f"Exempt {exempt_reason} on net {net} layer {layer}: "
                                         f"{w_val:.3f} mm vs nominal {nominal_w:.3f} mm (len {run_len:.2f} mm)"
                                     ),
                                     coords_mm=[_round_pt(run[0].sx, run[0].sy), _round_pt(run[-1].ex, run[-1].ey)],
@@ -1941,7 +2198,7 @@ def check_trace_width_uniformity(
                                         "nominal_width_mm": round(nominal_w, 4),
                                         "segment_width_mm": round(w_val, 4),
                                         "run_length_mm": round(run_len, 3),
-                                        "exempt_reason": "pad_neckdown",
+                                        "exempt_reason": exempt_reason,
                                     },
                                 )
                             )
@@ -3197,7 +3454,16 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
     if "narrow_serpentine" in enabled:
         findings.extend(check_narrow_serpentine(segments_by_net, pads_by_net, diff_net_set, cfg))
     if "trace_width_uniformity" in enabled:
-        findings.extend(check_trace_width_uniformity(segments_by_net, pads_by_net, diff_net_set, cfg))
+        findings.extend(
+            check_trace_width_uniformity(
+                segments_by_net,
+                pads_by_net,
+                diff_net_set,
+                cfg,
+                vias_by_net=vias_by_net,
+                all_vias=vias,
+            )
+        )
     if "close_redundant_via" in enabled:
         findings.extend(check_close_redundant_vias(vias_by_net, pads_by_net, diff_net_set, cfg))
     if "diff_pair_via_asymmetry" in enabled:
@@ -3309,6 +3575,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--serpentine-min-gap-w", type=float, default=3.0)
     p.add_argument("--neckdown-max-len-mm", type=float, default=1.5)
     p.add_argument("--power-neckdown-max-len-mm", type=float, default=0.8, help="Max pad neck-down length exempt on power/GND nets (default 0.8 mm / ~31 mil)")
+    p.add_argument("--via-neckdown-max-len-mm", type=float, default=1.5, help="Max cumulative fanout-via neck-down length for non-critical signals (0 disables; default 1.5 mm)")
+    p.add_argument("--power-via-neckdown-max-len-mm", type=float, default=0.0, help="Max cumulative fanout-via neck-down length for power/GND nets (default 0.0 mm, disabled)")
+    p.add_argument("--hs-via-neckdown-max-len-mm", type=float, default=0.0, help="Max cumulative fanout-via neck-down length for HS/RF/diff nets (default 0.0 mm, disabled)")
+    p.add_argument("--via-fanout-pad-radius-mm", type=float, default=2.0, help="Cross-layer same-net pad anchor radius for fanout via detection (default 2.0 mm)")
+    p.add_argument("--via-fanout-crowd-radius-mm", type=float, default=1.5, help="Radius for dense via field detection (default 1.5 mm)")
+    p.add_argument("--via-fanout-min-neighbors", type=int, default=2, help="Min other vias within crowd radius to qualify as dense via field (default 2)")
+    p.add_argument("--via-neckdown-min-ratio", type=float, default=0.75, help="Min width/nominal ratio allowed for via_fanout_neckdown exemption (default 0.75)")
+    p.add_argument("--teardrop-max-len-mm", type=float, default=0.8, help="Max short pad/via widening teardrop step length to exempt (0 disables; default 0.8 mm)")
     p.add_argument("--overlap-angle-deg", type=float, default=5.0, help="Max angle difference for same_net_overlap near-parallel detection (default 5.0 deg)")
     p.add_argument("--width-tol-mm", type=float, default=0.02)
     p.add_argument("--strict-width", action="store_true")
@@ -3480,6 +3754,14 @@ def main(argv: list[str] | None = None) -> int:
         serpentine_min_gap_w=args.serpentine_min_gap_w,
         neckdown_max_len_mm=args.neckdown_max_len_mm,
         power_neckdown_max_len_mm=args.power_neckdown_max_len_mm,
+        via_neckdown_max_len_mm=args.via_neckdown_max_len_mm,
+        power_via_neckdown_max_len_mm=args.power_via_neckdown_max_len_mm,
+        hs_via_neckdown_max_len_mm=args.hs_via_neckdown_max_len_mm,
+        via_fanout_pad_radius_mm=args.via_fanout_pad_radius_mm,
+        via_fanout_crowd_radius_mm=args.via_fanout_crowd_radius_mm,
+        via_fanout_min_neighbors=args.via_fanout_min_neighbors,
+        via_neckdown_min_ratio=args.via_neckdown_min_ratio,
+        teardrop_max_len_mm=args.teardrop_max_len_mm,
         overlap_angle_deg=args.overlap_angle_deg,
         width_tol_mm=args.width_tol_mm,
         strict_width=args.strict_width,

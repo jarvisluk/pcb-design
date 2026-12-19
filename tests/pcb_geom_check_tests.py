@@ -1072,6 +1072,123 @@ class PcbGeomCheckTests(unittest.TestCase):
         self.assertTrue(any(f["severity"] == "INFO" and f["details"].get("exempted_by") == "manifest:exemptions.rf_nets" for f in r_info["findings"]))
         self.assertTrue(any(f["severity"] == "INFO" and f["details"].get("exempted_by") == "manifest:keepout:HF_NFC_NO_POUR" for f in r_info["findings"]))
 
+    def test_via_fanout_neckdown_guardrails_and_teardrop(self):
+        # 1. BGA inner-layer fanout via in dense via field (ordinary signal) -> EXEMPT as via_fanout_neckdown
+        board_bga = {
+            "units": "mm",
+            "tracks": [
+                _seg("s1", "SIG_GPIO1", "In1.Cu", 0.0, 0.0, 0.8, 0.0, w=0.16),
+                _seg("s2", "SIG_GPIO1", "In1.Cu", 0.8, 0.0, 10.8, 0.0, w=0.20),
+            ],
+            "vias": [
+                _via("v0", "SIG_GPIO1", 0.0, 0.0, d=0.45, hole=0.25),
+                _via("v1", "OTHER1", 0.8, 0.0, d=0.45, hole=0.25),
+                _via("v2", "OTHER2", 0.0, 0.8, d=0.45, hole=0.25),
+            ],
+            "pads": [],
+        }
+        r_bga = gc.run_audit(board_bga, gc.CheckConfig(enabled_checks=("trace_width_uniformity",), report_info=True))
+        self.assertEqual(r_bga["summary"]["by_check"]["trace_width_uniformity"]["WARN"], 0)
+        self.assertEqual(r_bga["summary"]["by_check"]["trace_width_uniformity"]["ERROR"], 0)
+        self.assertTrue(any(f["severity"] == "INFO" and f["details"].get("exempt_reason") == "via_fanout_neckdown" for f in r_bga["findings"]))
+
+        # 2. Isolated mid-trunk via (no nearby pad, no dense via field) -> NOT exempted (WARN)
+        board_iso = {
+            "units": "mm",
+            "tracks": [
+                _seg("s1", "SIG_MID", "Top", 0.0, 0.0, 5.0, 0.0, w=0.20),
+                _seg("s2", "SIG_MID", "Top", 5.0, 0.0, 5.8, 0.0, w=0.16),
+                _seg("s3", "SIG_MID", "Bottom", 5.0, 0.0, 15.0, 0.0, w=0.20),
+            ],
+            "vias": [
+                _via("v0", "SIG_MID", 5.0, 0.0, d=0.45, hole=0.25),
+            ],
+            "pads": [],
+        }
+        r_iso = gc.run_audit(board_iso, gc.CheckConfig(enabled_checks=("trace_width_uniformity",)))
+        self.assertEqual(r_iso["summary"]["by_check"]["trace_width_uniformity"]["WARN"], 1)
+
+        # 3. Double-sided narrow neck across via (1.2 + 1.2 = 2.4 mm > 1.5 mm) -> NOT exempted
+        board_dbl = {
+            "units": "mm",
+            "tracks": [
+                _seg("t1", "SIG_DBL", "Top", 0.0, 0.0, 1.2, 0.0, w=0.16),
+                _seg("t2", "SIG_DBL", "Top", 1.2, 0.0, 11.2, 0.0, w=0.20),
+                _seg("b1", "SIG_DBL", "Bottom", 0.0, 0.0, -1.2, 0.0, w=0.16),
+                _seg("b2", "SIG_DBL", "Bottom", -1.2, 0.0, -11.2, 0.0, w=0.20),
+            ],
+            "vias": [
+                _via("v0", "SIG_DBL", 0.0, 0.0, d=0.45, hole=0.25),
+            ],
+            "pads": [
+                _pad("p0", "SIG_DBL", "Top", 0.5, 0.0, w=0.4, h=0.4),
+            ],
+        }
+        r_dbl = gc.run_audit(board_dbl, gc.CheckConfig(enabled_checks=("trace_width_uniformity",)))
+        # Bottom side has no pad on Bottom and cross-via cumulative length is 2.4 mm > 1.5 mm -> WARN
+        self.assertGreaterEqual(r_dbl["summary"]["by_check"]["trace_width_uniformity"]["WARN"], 1)
+
+        # 4. Power & HS nets NEVER get via_fanout_neckdown by default (both report ERROR)
+        board_crit = {
+            "units": "mm",
+            "tracks": [
+                _seg("p1", "+3V3", "In1.Cu", 0.0, 0.0, 0.6, 0.0, w=0.40),
+                _seg("p2", "+3V3", "In1.Cu", 0.6, 0.0, 10.6, 0.0, w=0.50),
+                _seg("h1", "USB_DP", "In1.Cu", 0.0, 5.0, 0.6, 5.0, w=0.16),
+                _seg("h2", "USB_DP", "In1.Cu", 0.6, 5.0, 10.6, 5.0, w=0.20),
+            ],
+            "vias": [
+                _via("vp", "+3V3", 0.0, 0.0, d=0.45, hole=0.25),
+                _via("vh", "USB_DP", 0.0, 5.0, d=0.45, hole=0.25),
+            ],
+            "pads": [
+                _pad("pp", "+3V3", "Top", 0.5, 0.0, w=0.6, h=0.6),
+                _pad("ph", "USB_DP", "Top", 0.5, 5.0, w=0.4, h=0.4),
+            ],
+        }
+        r_crit = gc.run_audit(board_crit, gc.CheckConfig(enabled_checks=("trace_width_uniformity",)))
+        self.assertEqual(r_crit["summary"]["by_check"]["trace_width_uniformity"]["ERROR"], 2)
+
+        # 5. Extreme thinning (< 0.75 * nominal) on fanout via -> NOT exempted
+        board_thin = {
+            "units": "mm",
+            "tracks": [
+                _seg("s1", "SIG_THIN", "In1.Cu", 0.0, 0.0, 0.6, 0.0, w=0.10),
+                _seg("s2", "SIG_THIN", "In1.Cu", 0.6, 0.0, 10.6, 0.0, w=0.20),
+            ],
+            "vias": [
+                _via("v0", "SIG_THIN", 0.0, 0.0, d=0.45, hole=0.25),
+            ],
+            "pads": [
+                _pad("p0", "SIG_THIN", "Top", 0.5, 0.0, w=0.4, h=0.4),
+            ],
+        }
+        r_thin = gc.run_audit(board_thin, gc.CheckConfig(enabled_checks=("trace_width_uniformity",)))
+        self.assertEqual(r_thin["summary"]["by_check"]["trace_width_uniformity"]["WARN"], 1)
+
+        # 6. Short teardrop widening step (<= 0.8 mm touching pad) -> EXEMPT as teardrop_step
+        board_td = {
+            "units": "mm",
+            "tracks": [
+                _seg("s1", "SIG_TD", "Top", 0.0, 0.0, 0.5, 0.0, w=0.30),
+                _seg("s2", "SIG_TD", "Top", 0.5, 0.0, 10.5, 0.0, w=0.20),
+            ],
+            "vias": [],
+            "pads": [
+                _pad("p0", "SIG_TD", "Top", 0.0, 0.0, w=0.6, h=0.6),
+            ],
+        }
+        r_td = gc.run_audit(board_td, gc.CheckConfig(enabled_checks=("trace_width_uniformity",), report_info=True))
+        self.assertEqual(r_td["summary"]["by_check"]["trace_width_uniformity"]["WARN"], 0)
+        self.assertTrue(any(f["severity"] == "INFO" and f["details"].get("exempt_reason") == "teardrop_step" for f in r_td["findings"]))
+
+        # 7. Below explicit min width (beyond width_tol_mm=0.02) -> ALWAYS ERROR even on fanout via
+        r_min = gc.run_audit(
+            board_bga,
+            gc.CheckConfig(enabled_checks=("trace_width_uniformity",), min_width_rules=[("SIG_*", 0.19)]),
+        )
+        self.assertEqual(r_min["summary"]["by_check"]["trace_width_uniformity"]["ERROR"], 1)
+
 import math  # noqa: E402
 
 if __name__ == "__main__":

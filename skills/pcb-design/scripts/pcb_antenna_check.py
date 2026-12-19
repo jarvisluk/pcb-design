@@ -1,0 +1,1303 @@
+#!/usr/bin/env python3
+"""Deterministic onboard antenna keepout & RF feedline checker.
+
+Zero third-party dependencies (Python 3 standard library only).
+EDA-agnostic: accepts normalized board JSON exports with common layer aliases.
+
+Standards / design references:
+  - Espressif ESP32-S3 PCB Layout Guide (edge placement, no inner-layer/via RF
+    feed, uniform trace width, GND via shielding, aggressor clearance)
+  - TI SWRA640 & AN043 / AN058 (matching network proximity, solid GND plane
+    under RF trace, zero copper beneath radiating element)
+  - Onboard antenna guidelines (all-layer copper clearance vs physical PCB
+    cutout, numbered-pad orientation vector toward nearest board edge)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import sys
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+Point = Tuple[float, float]
+Polygon = List[Point]
+BBox = Tuple[float, float, float, float]
+Segment = Tuple[Point, Point]
+
+ALL_CHECKS: Tuple[str, ...] = (
+    "antenna_copper_pour_intrusion",
+    "antenna_trace_intrusion",
+    "antenna_via_pad_intrusion",
+    "antenna_component_intrusion",
+    "antenna_edge_placement",
+    "antenna_cutout_vs_keepout",
+    "antenna_orientation_check",
+    "rf_feed_via_and_trace_check",
+)
+
+MIL_TO_MM = 0.0254
+EPS = 1e-9
+
+# Layer alias normalization (strictly EDA-agnostic)
+_TOP_ALIASES = {
+    "top", "f.cu", "1", "l1", "layer1", "layer_top", "top_layer",
+    "signal_top", "front", "component", "comp",
+}
+_BOTTOM_ALIASES = {
+    "bottom", "bot", "b.cu", "2", "l_bot", "layer_bottom", "bottom_layer",
+    "signal_bottom", "back", "solder",
+}
+_OUTLINE_ALIASES = {
+    "edge.cuts", "boardoutline", "board_outline", "outline", "profile",
+    "mechanical", "dimension", "board",
+}
+_GND_NET_NAMES = {
+    "gnd", "agnd", "dgnd", "pgnd", "gnd_rf", "rf_gnd", "ground", "vss", "gnda", "gndd",
+}
+_AGGRESSOR_NAME_TOKENS = (
+    "xtal", "crystal", "osc", "oscillator", "usb", "uart", "dcdc", "dc-dc",
+    "pmic", "buck", "boost", "smps", "ind", "inductor", "choke", "clock",
+    "clk", "ddr", "sdram", "ethernet", "phy", "can", "rs485", "rs232",
+)
+_AGGRESSOR_REF_RE = re.compile(r"^(?:Y|X|L)\d+", re.IGNORECASE)
+_AGGRESSOR_CAT_TOKENS = (
+    "crystal", "xtal", "oscillator", "inductor", "power", "dcdc", "dc-dc",
+    "pmic", "regulator", "usb", "uart", "clock", "connector_usb", "switch",
+)
+
+
+def normalize_layer(raw: Any) -> str:
+    """Normalize a copper or mechanical layer name to a canonical token."""
+    if raw is None:
+        return "ALL"
+    s = str(raw).strip()
+    if not s:
+        return "ALL"
+    low = s.lower()
+    if low in ("all", "*", "any", "all_layers", "all-layers"):
+        return "ALL"
+    if low in _TOP_ALIASES:
+        return "Top"
+    if low in _BOTTOM_ALIASES:
+        return "Bottom"
+    if low in _OUTLINE_ALIASES:
+        return "Edge.Cuts"
+    m = re.match(r"^(?:in|inner|mid|internal|layer)[_\-\s]*(\d+)(?:\.cu)?$", low)
+    if m:
+        return f"In{int(m.group(1))}.Cu"
+    m2 = re.match(r"^l(\d+)$", low)
+    if m2:
+        idx = int(m2.group(1))
+        if idx == 1:
+            return "Top"
+        return f"In{idx - 1}.Cu"
+    return s
+
+
+def is_outer_layer(layer: str) -> bool:
+    return normalize_layer(layer) in ("Top", "Bottom")
+
+
+def is_gnd_net(net: Any) -> bool:
+    if not net:
+        return False
+    s = str(net).strip().lower()
+    if s in _GND_NET_NAMES:
+        return True
+    return s.startswith("gnd") or s.endswith("_gnd") or s.endswith("gnd")
+
+
+def norm_net_set(nets: Optional[Iterable[Any]]) -> set:
+    if not nets:
+        return set()
+    return {str(n).strip().lower() for n in nets if str(n).strip()}
+
+
+def layer_matches_zone(item_layer: str, zone_layers: Sequence[str]) -> bool:
+    """Return True if item_layer falls under any restricted zone layer."""
+    if not zone_layers:
+        return True
+    norm_zone = {normalize_layer(l) for l in zone_layers}
+    if "ALL" in norm_zone:
+        return True
+    norm_item = normalize_layer(item_layer)
+    if norm_item == "ALL":
+        return True
+    return norm_item in norm_zone
+
+
+def _to_float(val: Any, default: float = 0.0) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _pt_from_any(obj: Any, factor: float) -> Optional[Point]:
+    if isinstance(obj, (list, tuple)) and len(obj) >= 2:
+        return (_to_float(obj[0]) * factor, _to_float(obj[1]) * factor)
+    if isinstance(obj, dict):
+        if "x" in obj and "y" in obj:
+            return (_to_float(obj["x"]) * factor, _to_float(obj["y"]) * factor)
+    return None
+
+
+def _bbox_to_poly(x1: float, y1: float, x2: float, y2: float) -> Polygon:
+    min_x, max_x = (x1, x2) if x1 <= x2 else (x2, x1)
+    min_y, max_y = (y1, y2) if y1 <= y2 else (y2, y1)
+    return [(min_x, min_y), (max_x, min_y), (max_x, max_y), (min_x, max_y)]
+
+
+def parse_polygon(obj: Any, factor: float) -> Optional[Polygon]:
+    """Parse polygon from list of points, dict with polygon/points/bbox/xywh."""
+    if obj is None:
+        return None
+    if isinstance(obj, list):
+        pts: Polygon = []
+        for item in obj:
+            p = _pt_from_any(item, factor)
+            if p is not None:
+                pts.append(p)
+        return pts if len(pts) >= 3 else None
+    if isinstance(obj, dict):
+        for key in ("polygon", "points", "courtyard", "outline", "vertices"):
+            if key in obj and obj[key]:
+                poly = parse_polygon(obj[key], factor)
+                if poly:
+                    return poly
+        if "bbox" in obj and obj["bbox"] is not None:
+            bb = obj["bbox"]
+            if isinstance(bb, (list, tuple)) and len(bb) >= 4:
+                return _bbox_to_poly(
+                    _to_float(bb[0]) * factor,
+                    _to_float(bb[1]) * factor,
+                    _to_float(bb[2]) * factor,
+                    _to_float(bb[3]) * factor,
+                )
+            if isinstance(bb, dict):
+                if all(k in bb for k in ("x1", "y1", "x2", "y2")):
+                    return _bbox_to_poly(
+                        _to_float(bb["x1"]) * factor,
+                        _to_float(bb["y1"]) * factor,
+                        _to_float(bb["x2"]) * factor,
+                        _to_float(bb["y2"]) * factor,
+                    )
+                if all(k in bb for k in ("min_x", "min_y", "max_x", "max_y")):
+                    return _bbox_to_poly(
+                        _to_float(bb["min_x"]) * factor,
+                        _to_float(bb["min_y"]) * factor,
+                        _to_float(bb["max_x"]) * factor,
+                        _to_float(bb["max_y"]) * factor,
+                    )
+        if all(k in obj for k in ("x", "y", "w", "h")):
+            x = _to_float(obj["x"]) * factor
+            y = _to_float(obj["y"]) * factor
+            w = _to_float(obj["w"]) * factor
+            h = _to_float(obj["h"]) * factor
+            return _bbox_to_poly(x, y, x + w, y + h)
+        if all(k in obj for k in ("x", "y", "width", "height")):
+            x = _to_float(obj["x"]) * factor
+            y = _to_float(obj["y"]) * factor
+            w = _to_float(obj["width"]) * factor
+            h = _to_float(obj["height"]) * factor
+            return _bbox_to_poly(x, y, x + w, y + h)
+        if all(k in obj for k in ("x1", "y1", "x2", "y2")):
+            return _bbox_to_poly(
+                _to_float(obj["x1"]) * factor,
+                _to_float(obj["y1"]) * factor,
+                _to_float(obj["x2"]) * factor,
+                _to_float(obj["y2"]) * factor,
+            )
+    return None
+
+
+def parse_board_outline(raw: Any, factor: float) -> Optional[Polygon]:
+    """Parse board outline as a single outer polygon."""
+    if raw is None:
+        return None
+    if isinstance(raw, list) and raw:
+        first = raw[0]
+        if isinstance(first, dict) and (
+            ("x1" in first and "y1" in first and "x2" in first and "y2" in first)
+            or ("start" in first and "end" in first)
+        ):
+            segs: List[Segment] = []
+            for s in raw:
+                if "start" in s and "end" in s:
+                    p1 = _pt_from_any(s["start"], factor)
+                    p2 = _pt_from_any(s["end"], factor)
+                else:
+                    p1 = (_to_float(s["x1"]) * factor, _to_float(s["y1"]) * factor)
+                    p2 = (_to_float(s["x2"]) * factor, _to_float(s["y2"]) * factor)
+                if p1 and p2:
+                    segs.append((p1, p2))
+            if segs:
+                return _stitch_segments(segs)
+        if isinstance(first, list) and first and isinstance(first[0], (list, tuple, dict)):
+            best: Optional[Polygon] = None
+            best_area = -1.0
+            for item in raw:
+                p = parse_polygon(item, factor)
+                if p:
+                    a = abs(signed_polygon_area(p))
+                    if a > best_area:
+                        best_area = a
+                        best = p
+            return best
+    return parse_polygon(raw, factor)
+
+
+def _stitch_segments(segs: List[Segment], tol: float = 1e-3) -> Optional[Polygon]:
+    """Attempt to chain outline segments into a closed polygon; fallback to AABB."""
+    remaining = list(segs)
+    if not remaining:
+        return None
+    chain: List[Point] = [remaining[0][0], remaining[0][1]]
+    remaining.pop(0)
+    while remaining:
+        cur = chain[-1]
+        found = -1
+        reverse = False
+        for i, (a, b) in enumerate(remaining):
+            if math.hypot(a[0] - cur[0], a[1] - cur[1]) <= tol:
+                found = i
+                reverse = False
+                break
+            if math.hypot(b[0] - cur[0], b[1] - cur[1]) <= tol:
+                found = i
+                reverse = True
+                break
+        if found < 0:
+            break
+        a, b = remaining.pop(found)
+        chain.append(a if reverse else b)
+    if len(chain) >= 4 and math.hypot(chain[0][0] - chain[-1][0], chain[0][1] - chain[-1][1]) <= tol:
+        chain.pop()
+    if len(chain) >= 3:
+        return chain
+    xs = [p[0] for seg in segs for p in seg]
+    ys = [p[1] for seg in segs for p in seg]
+    return _bbox_to_poly(min(xs), min(ys), max(xs), max(ys))
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python 2D computational geometry
+# ---------------------------------------------------------------------------
+
+def poly_aabb(poly: Polygon) -> BBox:
+    xs = [p[0] for p in poly]
+    ys = [p[1] for p in poly]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def aabb_intersects(a: BBox, b: BBox, margin: float = 0.0) -> bool:
+    return not (
+        a[2] + margin < b[0]
+        or b[2] + margin < a[0]
+        or a[3] + margin < b[1]
+        or b[3] + margin < a[1]
+    )
+
+
+def poly_edges(poly: Polygon) -> List[Segment]:
+    n = len(poly)
+    if n < 2:
+        return []
+    return [(poly[i], poly[(i + 1) % n]) for i in range(n)]
+
+
+def signed_polygon_area(poly: Polygon) -> float:
+    n = len(poly)
+    if n < 3:
+        return 0.0
+    acc = 0.0
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        acc += x1 * y2 - x2 * y1
+    return 0.5 * acc
+
+
+def ensure_ccw(poly: Polygon) -> Polygon:
+    return list(poly) if signed_polygon_area(poly) >= 0 else list(reversed(poly))
+
+
+def polygon_centroid(poly: Polygon) -> Point:
+    area = signed_polygon_area(poly)
+    if abs(area) < EPS:
+        return (
+            sum(p[0] for p in poly) / len(poly),
+            sum(p[1] for p in poly) / len(poly),
+        )
+    cx = 0.0
+    cy = 0.0
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        cross = x1 * y2 - x2 * y1
+        cx += (x1 + x2) * cross
+        cy += (y1 + y2) * cross
+    inv = 1.0 / (6.0 * area)
+    return (cx * inv, cy * inv)
+
+
+def _cross(o: Point, a: Point, b: Point) -> float:
+    return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+
+def point_on_segment(p: Point, a: Point, b: Point, eps: float = 1e-9) -> bool:
+    if abs(_cross(a, b, p)) > eps:
+        return False
+    return (
+        min(a[0], b[0]) - eps <= p[0] <= max(a[0], b[0]) + eps
+        and min(a[1], b[1]) - eps <= p[1] <= max(a[1], b[1]) + eps
+    )
+
+
+def segments_intersect(a: Point, b: Point, c: Point, d: Point) -> bool:
+    o1 = _cross(a, b, c)
+    o2 = _cross(a, b, d)
+    o3 = _cross(c, d, a)
+    o4 = _cross(c, d, b)
+    if (o1 > EPS and o2 < -EPS or o1 < -EPS and o2 > EPS) and (
+        o3 > EPS and o4 < -EPS or o3 < -EPS and o4 > EPS
+    ):
+        return True
+    if abs(o1) <= EPS and point_on_segment(c, a, b):
+        return True
+    if abs(o2) <= EPS and point_on_segment(d, a, b):
+        return True
+    if abs(o3) <= EPS and point_on_segment(a, c, d):
+        return True
+    if abs(o4) <= EPS and point_on_segment(b, c, d):
+        return True
+    return False
+
+
+def point_to_segment_dist(p: Point, a: Point, b: Point) -> float:
+    dx = b[0] - a[0]
+    dy = b[1] - a[1]
+    l2 = dx * dx + dy * dy
+    if l2 <= EPS:
+        return math.hypot(p[0] - a[0], p[1] - a[1])
+    t = max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2))
+    proj_x = a[0] + t * dx
+    proj_y = a[1] + t * dy
+    return math.hypot(p[0] - proj_x, p[1] - proj_y)
+
+
+def segment_to_segment_dist(a: Point, b: Point, c: Point, d: Point) -> float:
+    if segments_intersect(a, b, c, d):
+        return 0.0
+    return min(
+        point_to_segment_dist(a, c, d),
+        point_to_segment_dist(b, c, d),
+        point_to_segment_dist(c, a, b),
+        point_to_segment_dist(d, a, b),
+    )
+
+
+def point_in_polygon(p: Point, poly: Polygon, include_boundary: bool = True) -> bool:
+    n = len(poly)
+    if n < 3:
+        return False
+    x, y = p
+    inside = False
+    for i in range(n):
+        a = poly[i]
+        b = poly[(i + 1) % n]
+        if point_on_segment(p, a, b):
+            return include_boundary
+        x1, y1 = a
+        x2, y2 = b
+        if (y1 > y) != (y2 > y):
+            x_int = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
+            if x < x_int:
+                inside = not inside
+    return inside
+
+
+def point_in_polygon_with_holes(
+    p: Point, outer: Polygon, holes: Optional[Sequence[Polygon]] = None
+) -> bool:
+    if not point_in_polygon(p, outer, include_boundary=True):
+        return False
+    if holes:
+        for h in holes:
+            if point_in_polygon(p, h, include_boundary=False):
+                return False
+    return True
+
+
+def _polygon_fully_inside_hole(zone: Polygon, hole: Polygon) -> bool:
+    """Return True if zone lies completely inside a pour's cutout hole."""
+    if not aabb_intersects(poly_aabb(zone), poly_aabb(hole)):
+        return False
+    for p in zone:
+        if not point_in_polygon(p, hole, include_boundary=True):
+            return False
+    return True
+
+
+def polygons_intersect(
+    poly_a: Polygon,
+    poly_b: Polygon,
+    holes_a: Optional[Sequence[Polygon]] = None,
+) -> bool:
+    """Return True if polygon A (with optional void holes) overlaps polygon B."""
+    bb_a = poly_aabb(poly_a)
+    bb_b = poly_aabb(poly_b)
+    if not aabb_intersects(bb_a, bb_b):
+        return False
+
+    if holes_a:
+        for h in holes_a:
+            if _polygon_fully_inside_hole(poly_b, h):
+                return False
+
+    for p in poly_b:
+        if point_in_polygon_with_holes(p, poly_a, holes_a):
+            return True
+
+    c_b = polygon_centroid(poly_b)
+    if point_in_polygon_with_holes(c_b, poly_a, holes_a):
+        return True
+
+    for p in poly_a:
+        if point_in_polygon(p, poly_b, include_boundary=True):
+            return True
+
+    edges_a = poly_edges(poly_a)
+    edges_b = poly_edges(poly_b)
+    for ea in edges_a:
+        for eb in edges_b:
+            if segments_intersect(ea[0], ea[1], eb[0], eb[1]):
+                return True
+
+    return False
+
+
+def segment_to_polygon_dist(a: Point, b: Point, poly: Polygon) -> float:
+    if point_in_polygon(a, poly) or point_in_polygon(b, poly):
+        return 0.0
+    mid = ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5)
+    if point_in_polygon(mid, poly):
+        return 0.0
+    edges = poly_edges(poly)
+    return min(segment_to_segment_dist(a, b, e[0], e[1]) for e in edges)
+
+
+def circle_hits_polygon(center: Point, radius: float, poly: Polygon) -> bool:
+    bb = poly_aabb(poly)
+    if not aabb_intersects(bb, (center[0] - radius, center[1] - radius, center[0] + radius, center[1] + radius)):
+        return False
+    if point_in_polygon(center, poly, include_boundary=True):
+        return True
+    r_eff = max(0.0, radius)
+    for e in poly_edges(poly):
+        if point_to_segment_dist(center, e[0], e[1]) <= r_eff + EPS:
+            return True
+    return False
+
+
+def point_to_polygon_edges_min_dist(p: Point, poly: Polygon) -> float:
+    return min(point_to_segment_dist(p, e[0], e[1]) for e in poly_edges(poly))
+
+
+def polygon_to_polygon_min_dist(poly_a: Polygon, poly_b: Polygon) -> float:
+    if polygons_intersect(poly_a, poly_b):
+        return 0.0
+    edges_a = poly_edges(poly_a)
+    edges_b = poly_edges(poly_b)
+    best = float("inf")
+    for ea in edges_a:
+        for eb in edges_b:
+            d = segment_to_segment_dist(ea[0], ea[1], eb[0], eb[1])
+            if d < best:
+                best = d
+    return best
+
+
+def nearest_edge_outward_normal(p: Point, board_poly: Polygon) -> Tuple[Point, float, Segment]:
+    """Return (unit_outward_normal, distance, edge) for the nearest edge of board_poly."""
+    ccw = ensure_ccw(board_poly)
+    best_dist = float("inf")
+    best_normal: Point = (0.0, 1.0)
+    best_edge: Segment = (ccw[0], ccw[1])
+    for a, b in poly_edges(ccw):
+        d = point_to_segment_dist(p, a, b)
+        if d < best_dist:
+            best_dist = d
+            best_edge = (a, b)
+            dx = b[0] - a[0]
+            dy = b[1] - a[1]
+            length = math.hypot(dx, dy)
+            if length > EPS:
+                best_normal = (dy / length, -dx / length)
+    return best_normal, best_dist, best_edge
+
+
+def estimate_cutout_coverage(
+    zone_poly: Polygon,
+    cutouts: Sequence[Polygon],
+    board_outline: Optional[Polygon] = None,
+    grid_n: int = 36,
+) -> float:
+    """Estimate fraction of zone_poly covered by physical cutouts or board overhang."""
+    x0, y0, x1, y1 = poly_aabb(zone_poly)
+    w = x1 - x0
+    h = y1 - y0
+    if w <= EPS or h <= EPS:
+        return 0.0
+    total = 0
+    covered = 0
+    for ix in range(grid_n):
+        x = x0 + (ix + 0.5) * w / grid_n
+        for iy in range(grid_n):
+            y = y0 + (iy + 0.5) * h / grid_n
+            pt = (x, y)
+            if not point_in_polygon(pt, zone_poly, include_boundary=True):
+                continue
+            total += 1
+            is_cov = False
+            if board_outline is not None and not point_in_polygon(pt, board_outline, include_boundary=True):
+                is_cov = True
+            else:
+                for co in cutouts:
+                    if point_in_polygon(pt, co, include_boundary=True):
+                        is_cov = True
+                        break
+            if is_cov:
+                covered += 1
+    if total == 0:
+        return 0.0
+    return covered / total
+
+
+def zone_edge_inset_mm(zone_poly: Polygon, board_outline: Polygon) -> float:
+    """Compute minimum inset distance of zone_poly inside board_outline.
+
+    Returns 0.0 if the zone touches, crosses, or overhangs outside the board outline.
+    """
+    for p in zone_poly:
+        if not point_in_polygon(p, board_outline, include_boundary=False):
+            return 0.0
+    z_edges = poly_edges(zone_poly)
+    b_edges = poly_edges(board_outline)
+    best = float("inf")
+    for ez in z_edges:
+        for eb in b_edges:
+            if segments_intersect(ez[0], ez[1], eb[0], eb[1]):
+                return 0.0
+            d = segment_to_segment_dist(ez[0], ez[1], eb[0], eb[1])
+            if d < best:
+                best = d
+    return best if best != float("inf") else 0.0
+
+
+# ---------------------------------------------------------------------------
+# Classification helpers
+# ---------------------------------------------------------------------------
+
+def is_aggressor_component(comp: Dict[str, Any]) -> Tuple[bool, str]:
+    """Identify high-noise aggressor components (crystal, inductor, USB/UART, DC-DC)."""
+    ref = str(comp.get("ref") or comp.get("designator") or "").strip()
+    name = str(comp.get("name") or comp.get("value") or "").strip()
+    cat = str(comp.get("category") or comp.get("type") or "").strip()
+    low_name = name.lower()
+    low_cat = cat.lower()
+
+    if _AGGRESSOR_REF_RE.match(ref):
+        return True, f"ref={ref}"
+    for tok in _AGGRESSOR_CAT_TOKENS:
+        if tok in low_cat:
+            return True, f"category={cat}"
+    for tok in _AGGRESSOR_NAME_TOKENS:
+        if tok in low_name:
+            return True, f"name={name}"
+    return False, ""
+
+
+def _resolve_units(data: Dict[str, Any], cli_units: str) -> Tuple[str, float]:
+    if cli_units in ("mm", "mil"):
+        return cli_units, (MIL_TO_MM if cli_units == "mil" else 1.0)
+    raw = str(data.get("units") or data.get("unit") or "").strip().lower()
+    if raw in ("mil", "mils", "thou"):
+        return "mil", MIL_TO_MM
+    return "mm", 1.0
+
+
+def _round_pt(p: Point) -> List[float]:
+    return [round(p[0], 3), round(p[1], 3)]
+
+
+def _make_finding(
+    check: str,
+    severity: str,
+    zone_id: str,
+    net: Optional[str],
+    layer: Optional[str],
+    message: str,
+    coords_mm: Optional[List[float]],
+    details: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    return {
+        "check": check,
+        "severity": severity,
+        "zone_id": zone_id,
+        "net": net or "",
+        "layer": layer or "",
+        "message": message,
+        "coords_mm": coords_mm if coords_mm is not None else [],
+        "details": details or {},
+    }
+
+
+def _extract_track_segments(track: Dict[str, Any], factor: float) -> List[Segment]:
+    segs: List[Segment] = []
+    if "start" in track and "end" in track:
+        p1 = _pt_from_any(track["start"], factor)
+        p2 = _pt_from_any(track["end"], factor)
+        if p1 and p2:
+            segs.append((p1, p2))
+    elif all(k in track for k in ("x1", "y1", "x2", "y2")):
+        segs.append((
+            (_to_float(track["x1"]) * factor, _to_float(track["y1"]) * factor),
+            (_to_float(track["x2"]) * factor, _to_float(track["y2"]) * factor),
+        ))
+    elif "points" in track and isinstance(track["points"], list):
+        pts = [_pt_from_any(pt, factor) for pt in track["points"]]
+        pts_valid = [p for p in pts if p is not None]
+        for i in range(len(pts_valid) - 1):
+            segs.append((pts_valid[i], pts_valid[i + 1]))
+    return segs
+
+
+def _extract_direction_vector(zone: Dict[str, Any], factor: float) -> Tuple[Optional[Point], str]:
+    dv = zone.get("direction_vector")
+    if dv is not None:
+        if isinstance(dv, (list, tuple)) and len(dv) >= 2:
+            vx, vy = _to_float(dv[0]), _to_float(dv[1])
+            if math.hypot(vx, vy) > EPS:
+                return (vx, vy), "direction_vector"
+        elif isinstance(dv, dict):
+            vx = _to_float(dv.get("dx", dv.get("x", 0.0)))
+            vy = _to_float(dv.get("dy", dv.get("y", 0.0)))
+            if math.hypot(vx, vy) > EPS:
+                return (vx, vy), "direction_vector"
+
+    ant_pads = zone.get("antenna_side_pads")
+    ctrl_pads = zone.get("control_side_pads")
+    if ant_pads and ctrl_pads:
+        a_pts = [p for p in (_pt_from_any(x, factor) for x in ant_pads) if p is not None]
+        c_pts = [p for p in (_pt_from_any(x, factor) for x in ctrl_pads) if p is not None]
+        if a_pts and c_pts:
+            ax = sum(p[0] for p in a_pts) / len(a_pts)
+            ay = sum(p[1] for p in a_pts) / len(a_pts)
+            cx = sum(p[0] for p in c_pts) / len(c_pts)
+            cy = sum(p[1] for p in c_pts) / len(c_pts)
+            vx, vy = ax - cx, ay - cy
+            if math.hypot(vx, vy) > EPS:
+                return (vx, vy), "pads_centroid_vector"
+    return None, ""
+
+
+# ---------------------------------------------------------------------------
+# Main check engine
+# ---------------------------------------------------------------------------
+
+def run_checks(
+    data: Dict[str, Any],
+    *,
+    units: str = "auto",
+    only: Optional[Sequence[str]] = None,
+    max_per_check: int = 5,
+    strict: bool = False,
+    aggressor_clearance_mm: float = 5.0,
+    edge_max_inset_mm: float = 1.0,
+    center_buried_mm: float = 5.0,
+    cutout_min_coverage: float = 0.80,
+    rf_width_tol_mm: float = 0.02,
+    rf_gnd_via_max_dist_mm: float = 3.0,
+    orientation_warn_deg: float = 45.0,
+    orientation_error_deg: float = 90.0,
+) -> Dict[str, Any]:
+    """Run deterministic antenna keepout & RF feedline checks on board JSON."""
+    resolved_units, factor = _resolve_units(data, units)
+    enabled = set(ALL_CHECKS) if not only else {c.strip() for c in only if c.strip()}
+    unknown = enabled - set(ALL_CHECKS)
+    if unknown:
+        raise ValueError(f"Unknown check(s): {', '.join(sorted(unknown))}")
+
+    raw_zones = data.get("antenna_zones") or []
+    pours = list(data.get("pours") or []) + list(data.get("planes") or [])
+    tracks = list(data.get("tracks") or []) + list(data.get("lines") or [])
+    vias = list(data.get("vias") or [])
+    pads = list(data.get("pads") or [])
+    holes = list(data.get("holes") or [])
+    components = list(data.get("components") or []) + list(data.get("footprints") or [])
+    board_outline = parse_board_outline(data.get("board_outline"), factor)
+
+    cutout_polys: List[Polygon] = []
+    for co in data.get("cutouts") or []:
+        cp = parse_polygon(co, factor)
+        if cp:
+            cutout_polys.append(cp)
+
+    gnd_via_pts: List[Point] = []
+    for v in vias:
+        if is_gnd_net(v.get("net")):
+            pt = _pt_from_any(v.get("pos") or v.get("center") or v, factor)
+            if pt:
+                gnd_via_pts.append(pt)
+
+    all_findings: List[Dict[str, Any]] = []
+    stats: Dict[str, Any] = {
+        "exempted_rf_tracks": 0,
+        "exempted_pads": 0,
+    }
+    zones_checked = 0
+
+    for idx, z_raw in enumerate(raw_zones):
+        zone_poly = parse_polygon(z_raw, factor)
+        if not zone_poly:
+            continue
+        zones_checked += 1
+        zone_id = str(z_raw.get("id") or z_raw.get("name") or f"zone_{idx + 1}")
+        zone_name = str(z_raw.get("name") or zone_id)
+        owner_ref = str(z_raw.get("owner_ref") or "").strip()
+        raw_layers = z_raw.get("layers", "ALL")
+        if isinstance(raw_layers, str):
+            zone_layers = [raw_layers]
+        else:
+            zone_layers = [str(l) for l in raw_layers] if raw_layers else ["ALL"]
+        requires_cutout = bool(z_raw.get("requires_cutout", False))
+        rf_feed_nets = norm_net_set(z_raw.get("rf_feed_nets"))
+        exempt_nets = norm_net_set(z_raw.get("exempt_nets"))
+        exempt_all_nets = rf_feed_nets | exempt_nets
+        zone_centroid = polygon_centroid(zone_poly)
+
+        # 1. antenna_copper_pour_intrusion (ERROR)
+        if "antenna_copper_pour_intrusion" in enabled:
+            for p_idx, pour in enumerate(pours):
+                p_layer = normalize_layer(pour.get("layer", "ALL"))
+                if not layer_matches_zone(p_layer, zone_layers):
+                    continue
+                p_poly = parse_polygon(pour, factor)
+                if not p_poly:
+                    continue
+                p_holes: List[Polygon] = []
+                for h_raw in pour.get("holes") or []:
+                    hp = parse_polygon(h_raw, factor)
+                    if hp:
+                        p_holes.append(hp)
+                if polygons_intersect(p_poly, zone_poly, holes_a=p_holes or None):
+                    p_net = str(pour.get("net") or "")
+                    p_id = str(pour.get("id") or pour.get("name") or f"pour_{p_idx + 1}")
+                    all_findings.append(_make_finding(
+                        check="antenna_copper_pour_intrusion",
+                        severity="ERROR",
+                        zone_id=zone_id,
+                        net=p_net,
+                        layer=p_layer,
+                        message=f"Copper pour '{p_id}' (net='{p_net}', layer={p_layer}) intrudes into antenna keepout '{zone_name}'.",
+                        coords_mm=_round_pt(zone_centroid),
+                        details={"pour_id": p_id, "owner_ref": owner_ref},
+                    ))
+
+        # 2. antenna_trace_intrusion (ERROR)
+        if "antenna_trace_intrusion" in enabled:
+            for t_idx, tr in enumerate(tracks):
+                t_layer = normalize_layer(tr.get("layer", "ALL"))
+                if not layer_matches_zone(t_layer, zone_layers):
+                    continue
+                t_net = str(tr.get("net") or "")
+                t_net_low = t_net.strip().lower()
+                if t_net_low and t_net_low in exempt_all_nets:
+                    stats["exempted_rf_tracks"] += 1
+                    continue
+                width_mm = _to_float(tr.get("width", 0.0)) * factor
+                half_w = width_mm * 0.5
+                for seg in _extract_track_segments(tr, factor):
+                    dist = segment_to_polygon_dist(seg[0], seg[1], zone_poly)
+                    if dist <= half_w + EPS:
+                        mid = ((seg[0][0] + seg[1][0]) * 0.5, (seg[0][1] + seg[1][1]) * 0.5)
+                        all_findings.append(_make_finding(
+                            check="antenna_trace_intrusion",
+                            severity="ERROR",
+                            zone_id=zone_id,
+                            net=t_net,
+                            layer=t_layer,
+                            message=f"Trace on net '{t_net}' (width={width_mm:.3f}mm, layer={t_layer}) intrudes into antenna keepout '{zone_name}'.",
+                            coords_mm=_round_pt(mid),
+                            details={"track_index": t_idx, "width_mm": round(width_mm, 4), "dist_mm": round(dist, 4)},
+                        ))
+                        break
+
+        # 3. antenna_via_pad_intrusion (ERROR)
+        if "antenna_via_pad_intrusion" in enabled:
+            for v_idx, v in enumerate(vias):
+                pt = _pt_from_any(v.get("pos") or v.get("center") or v, factor)
+                if not pt:
+                    continue
+                v_layers = v.get("layers")
+                if v_layers and isinstance(v_layers, list):
+                    if not any(layer_matches_zone(normalize_layer(l), zone_layers) for l in v_layers):
+                        continue
+                od_mm = _to_float(v.get("od", v.get("diameter", v.get("outer_diameter", 0.0)))) * factor
+                v_net = str(v.get("net") or "")
+                if circle_hits_polygon(pt, od_mm * 0.5, zone_poly):
+                    all_findings.append(_make_finding(
+                        check="antenna_via_pad_intrusion",
+                        severity="ERROR",
+                        zone_id=zone_id,
+                        net=v_net,
+                        layer="ALL",
+                        message=f"Via (od={od_mm:.3f}mm, net='{v_net}') intrudes into antenna keepout '{zone_name}'.",
+                        coords_mm=_round_pt(pt),
+                        details={"kind": "via", "via_index": v_idx, "od_mm": round(od_mm, 4)},
+                    ))
+
+            for p_idx, pad in enumerate(pads):
+                p_ref = str(pad.get("ref") or pad.get("owner_ref") or pad.get("component") or pad.get("footprint") or "").strip()
+                p_net = str(pad.get("net") or "")
+                if owner_ref and p_ref and p_ref.lower() == owner_ref.lower():
+                    stats["exempted_pads"] += 1
+                    continue
+                if p_net and p_net.strip().lower() in exempt_all_nets:
+                    stats["exempted_pads"] += 1
+                    continue
+                p_layer = normalize_layer(pad.get("layer", "ALL"))
+                if not layer_matches_zone(p_layer, zone_layers):
+                    continue
+                pt = _pt_from_any(pad.get("pos") or pad.get("center") or pad, factor)
+                if not pt:
+                    continue
+                pw = _to_float(pad.get("w", pad.get("width", pad.get("diameter", 0.0)))) * factor
+                ph = _to_float(pad.get("h", pad.get("height", pad.get("diameter", 0.0)))) * factor
+                r_pad = max(pw, ph) * 0.5
+                if circle_hits_polygon(pt, r_pad, zone_poly):
+                    all_findings.append(_make_finding(
+                        check="antenna_via_pad_intrusion",
+                        severity="ERROR",
+                        zone_id=zone_id,
+                        net=p_net,
+                        layer=p_layer,
+                        message=f"Pad '{p_ref or p_idx + 1}' (net='{p_net}', layer={p_layer}) intrudes into antenna keepout '{zone_name}'.",
+                        coords_mm=_round_pt(pt),
+                        details={"kind": "pad", "pad_index": p_idx, "ref": p_ref},
+                    ))
+
+            for h_idx, hole in enumerate(holes):
+                pt = _pt_from_any(hole.get("pos") or hole.get("center") or hole, factor)
+                if not pt:
+                    continue
+                dia_mm = _to_float(hole.get("diameter", hole.get("drill", 0.0))) * factor
+                h_ref = str(hole.get("ref") or "")
+                h_net = str(hole.get("net") or "")
+                h_type = str(hole.get("type") or ("PTH" if hole.get("plated") else "NPTH"))
+                if circle_hits_polygon(pt, dia_mm * 0.5, zone_poly):
+                    all_findings.append(_make_finding(
+                        check="antenna_via_pad_intrusion",
+                        severity="ERROR",
+                        zone_id=zone_id,
+                        net=h_net,
+                        layer="ALL",
+                        message=f"Hole '{h_ref or h_idx + 1}' ({h_type}, d={dia_mm:.3f}mm) intrudes into antenna keepout '{zone_name}'.",
+                        coords_mm=_round_pt(pt),
+                        details={"kind": "hole", "hole_type": h_type, "diameter_mm": round(dia_mm, 4)},
+                    ))
+
+        # 4. antenna_component_intrusion (ERROR + WARN)
+        if "antenna_component_intrusion" in enabled:
+            for c_idx, comp in enumerate(components):
+                c_ref = str(comp.get("ref") or comp.get("designator") or f"COMP_{c_idx + 1}").strip()
+                if owner_ref and c_ref.lower() == owner_ref.lower():
+                    continue
+                c_layer = normalize_layer(comp.get("layer", "ALL"))
+                c_poly = parse_polygon(comp, factor)
+                c_pt = _pt_from_any(comp.get("pos") or comp.get("center") or comp, factor)
+                if c_poly:
+                    dist_mm = polygon_to_polygon_min_dist(c_poly, zone_poly)
+                    ref_pt = polygon_centroid(c_poly)
+                elif c_pt:
+                    dist_mm = 0.0 if point_in_polygon(c_pt, zone_poly) else point_to_polygon_edges_min_dist(c_pt, zone_poly)
+                    ref_pt = c_pt
+                else:
+                    continue
+
+                if dist_mm <= EPS:
+                    all_findings.append(_make_finding(
+                        check="antenna_component_intrusion",
+                        severity="ERROR",
+                        zone_id=zone_id,
+                        net="",
+                        layer=c_layer,
+                        message=f"Component '{c_ref}' ({comp.get('name', '')}) intrudes into antenna keepout '{zone_name}'.",
+                        coords_mm=_round_pt(ref_pt),
+                        details={"ref": c_ref, "name": comp.get("name", ""), "dist_mm": 0.0},
+                    ))
+                else:
+                    is_agg, reason = is_aggressor_component(comp)
+                    if is_agg and dist_mm < aggressor_clearance_mm - EPS:
+                        sev = "ERROR" if strict else "WARN"
+                        all_findings.append(_make_finding(
+                            check="antenna_component_intrusion",
+                            severity=sev,
+                            zone_id=zone_id,
+                            net="",
+                            layer=c_layer,
+                            message=(
+                                f"Aggressor component '{c_ref}' ({reason}) is {dist_mm:.2f}mm from "
+                                f"antenna keepout '{zone_name}' (recommended >= {aggressor_clearance_mm:.2f}mm)."
+                            ),
+                            coords_mm=_round_pt(ref_pt),
+                            details={
+                                "ref": c_ref,
+                                "aggressor_reason": reason,
+                                "dist_mm": round(dist_mm, 4),
+                                "min_clearance_mm": aggressor_clearance_mm,
+                            },
+                        ))
+
+        # 5. antenna_edge_placement (ERROR / WARN)
+        if "antenna_edge_placement" in enabled and board_outline is not None:
+            inset_mm = zone_edge_inset_mm(zone_poly, board_outline)
+            if inset_mm > center_buried_mm:
+                all_findings.append(_make_finding(
+                    check="antenna_edge_placement",
+                    severity="ERROR",
+                    zone_id=zone_id,
+                    net="",
+                    layer="Edge.Cuts",
+                    message=(
+                        f"Antenna keepout '{zone_name}' is buried in board interior "
+                        f"(min edge inset={inset_mm:.2f}mm > {center_buried_mm:.2f}mm). Place antenna at board edge."
+                    ),
+                    coords_mm=_round_pt(zone_centroid),
+                    details={"min_edge_inset_mm": round(inset_mm, 4), "center_buried_mm": center_buried_mm},
+                ))
+            elif inset_mm > edge_max_inset_mm:
+                cov = estimate_cutout_coverage(zone_poly, cutout_polys, board_outline) if cutout_polys else 0.0
+                if cov < cutout_min_coverage:
+                    sev = "ERROR" if strict else "WARN"
+                    all_findings.append(_make_finding(
+                        check="antenna_edge_placement",
+                        severity=sev,
+                        zone_id=zone_id,
+                        net="",
+                        layer="Edge.Cuts",
+                        message=(
+                            f"Antenna keepout '{zone_name}' is inset {inset_mm:.2f}mm from nearest board edge "
+                            f"(recommended <= {edge_max_inset_mm:.2f}mm) without a physical cutout."
+                        ),
+                        coords_mm=_round_pt(zone_centroid),
+                        details={
+                            "min_edge_inset_mm": round(inset_mm, 4),
+                            "edge_max_inset_mm": edge_max_inset_mm,
+                            "cutout_coverage": round(cov, 3),
+                        },
+                    ))
+
+        # 6. antenna_cutout_vs_keepout (ERROR / WARN)
+        if "antenna_cutout_vs_keepout" in enabled and requires_cutout:
+            cov = estimate_cutout_coverage(zone_poly, cutout_polys, board_outline)
+            if cov < cutout_min_coverage - EPS:
+                all_findings.append(_make_finding(
+                    check="antenna_cutout_vs_keepout",
+                    severity="ERROR",
+                    zone_id=zone_id,
+                    net="",
+                    layer="Edge.Cuts",
+                    message=(
+                        f"Antenna keepout '{zone_name}' requires a physical PCB cutout, "
+                        f"but cutout/overhang coverage is {cov * 100:.1f}% (required >= {cutout_min_coverage * 100:.0f}%)."
+                    ),
+                    coords_mm=_round_pt(zone_centroid),
+                    details={
+                        "requires_cutout": True,
+                        "coverage": round(cov, 4),
+                        "min_coverage": cutout_min_coverage,
+                    },
+                ))
+
+        # 7. antenna_orientation_check (ERROR / WARN)
+        if "antenna_orientation_check" in enabled and board_outline is not None:
+            dv, dv_source = _extract_direction_vector(z_raw, factor)
+            if dv is not None:
+                dlen = math.hypot(dv[0], dv[1])
+                u_dir = (dv[0] / dlen, dv[1] / dlen)
+                out_norm, edge_dist, _ = nearest_edge_outward_normal(zone_centroid, board_outline)
+                dot = max(-1.0, min(1.0, u_dir[0] * out_norm[0] + u_dir[1] * out_norm[1]))
+                angle_deg = math.degrees(math.acos(dot))
+                if dot < -EPS or angle_deg > orientation_error_deg + EPS:
+                    all_findings.append(_make_finding(
+                        check="antenna_orientation_check",
+                        severity="ERROR",
+                        zone_id=zone_id,
+                        net="",
+                        layer="Edge.Cuts",
+                        message=(
+                            f"ORIENTATION_VIOLATION: Antenna '{zone_name}' faces inward "
+                            f"(angle={angle_deg:.1f}° from outward normal, dot={dot:.3f})."
+                        ),
+                        coords_mm=_round_pt(zone_centroid),
+                        details={
+                            "code": "ORIENTATION_VIOLATION",
+                            "vector_source": dv_source,
+                            "direction_unit": [round(u_dir[0], 4), round(u_dir[1], 4)],
+                            "outward_normal": [round(out_norm[0], 4), round(out_norm[1], 4)],
+                            "dot": round(dot, 4),
+                            "angle_deg": round(angle_deg, 2),
+                            "nearest_edge_dist_mm": round(edge_dist, 4),
+                        },
+                    ))
+                elif angle_deg > orientation_warn_deg + EPS:
+                    sev = "ERROR" if strict else "WARN"
+                    all_findings.append(_make_finding(
+                        check="antenna_orientation_check",
+                        severity=sev,
+                        zone_id=zone_id,
+                        net="",
+                        layer="Edge.Cuts",
+                        message=(
+                            f"Antenna '{zone_name}' orientation is skewed "
+                            f"{angle_deg:.1f}° from nearest board edge outward normal (recommended <= {orientation_warn_deg:.0f}°)."
+                        ),
+                        coords_mm=_round_pt(zone_centroid),
+                        details={
+                            "vector_source": dv_source,
+                            "direction_unit": [round(u_dir[0], 4), round(u_dir[1], 4)],
+                            "outward_normal": [round(out_norm[0], 4), round(out_norm[1], 4)],
+                            "dot": round(dot, 4),
+                            "angle_deg": round(angle_deg, 2),
+                        },
+                    ))
+
+        # 8. rf_feed_via_and_trace_check (ERROR / WARN)
+        if "rf_feed_via_and_trace_check" in enabled and rf_feed_nets:
+            for rf_net in sorted(rf_feed_nets):
+                for v_idx, v in enumerate(vias):
+                    if str(v.get("net") or "").strip().lower() == rf_net:
+                        pt = _pt_from_any(v.get("pos") or v.get("center") or v, factor) or zone_centroid
+                        all_findings.append(_make_finding(
+                            check="rf_feed_via_and_trace_check",
+                            severity="ERROR",
+                            zone_id=zone_id,
+                            net=rf_net,
+                            layer="ALL",
+                            message=f"RF feed net '{rf_net}' contains a layer-transition via. Keep RF feedline on a single outer layer.",
+                            coords_mm=_round_pt(pt),
+                            details={"reason": "rf_feed_via", "via_index": v_idx},
+                        ))
+
+                rf_tracks = [
+                    tr for tr in tracks
+                    if str(tr.get("net") or "").strip().lower() == rf_net
+                ]
+                widths: List[float] = []
+                for tr in rf_tracks:
+                    t_layer = normalize_layer(tr.get("layer", "Top"))
+                    w_mm = _to_float(tr.get("width", 0.0)) * factor
+                    if w_mm > 0:
+                        widths.append(w_mm)
+                    segs = _extract_track_segments(tr, factor)
+                    ref_pt = segs[0][0] if segs else zone_centroid
+
+                    if not is_outer_layer(t_layer):
+                        sev = "ERROR" if strict else "WARN"
+                        all_findings.append(_make_finding(
+                            check="rf_feed_via_and_trace_check",
+                            severity=sev,
+                            zone_id=zone_id,
+                            net=rf_net,
+                            layer=t_layer,
+                            message=f"RF feed net '{rf_net}' is routed on inner layer '{t_layer}'. Route RF traces on Top/Bottom outer layers.",
+                            coords_mm=_round_pt(ref_pt),
+                            details={"reason": "rf_feed_inner_layer", "layer": t_layer},
+                        ))
+
+                    if gnd_via_pts and segs:
+                        min_gnd_dist = float("inf")
+                        far_pt = segs[0][0]
+                        for seg in segs:
+                            for gp in gnd_via_pts:
+                                d = point_to_segment_dist(gp, seg[0], seg[1])
+                                if d < min_gnd_dist:
+                                    min_gnd_dist = d
+                                    far_pt = ((seg[0][0] + seg[1][0]) * 0.5, (seg[0][1] + seg[1][1]) * 0.5)
+                        if min_gnd_dist > rf_gnd_via_max_dist_mm + EPS:
+                            all_findings.append(_make_finding(
+                                check="rf_feed_via_and_trace_check",
+                                severity="WARN",
+                                zone_id=zone_id,
+                                net=rf_net,
+                                layer=t_layer,
+                                message=(
+                                    f"RF feed net '{rf_net}' lacks nearby GND shielding vias "
+                                    f"(nearest GND via={min_gnd_dist:.2f}mm > {rf_gnd_via_max_dist_mm:.2f}mm)."
+                                ),
+                                coords_mm=_round_pt(far_pt),
+                                details={
+                                    "reason": "rf_gnd_via_shielding",
+                                    "nearest_gnd_via_mm": round(min_gnd_dist, 4),
+                                    "max_dist_mm": rf_gnd_via_max_dist_mm,
+                                },
+                            ))
+
+                if len(widths) >= 2:
+                    min_w, max_w = min(widths), max(widths)
+                    if (max_w - min_w) > rf_width_tol_mm + EPS:
+                        all_findings.append(_make_finding(
+                            check="rf_feed_via_and_trace_check",
+                            severity="ERROR",
+                            zone_id=zone_id,
+                            net=rf_net,
+                            layer="",
+                            message=(
+                                f"RF feed net '{rf_net}' has trace width discontinuity "
+                                f"(min={min_w:.3f}mm, max={max_w:.3f}mm, delta={max_w - min_w:.3f}mm > tol={rf_width_tol_mm:.3f}mm)."
+                            ),
+                            coords_mm=_round_pt(zone_centroid),
+                            details={
+                                "reason": "rf_width_discontinuity",
+                                "min_width_mm": round(min_w, 4),
+                                "max_width_mm": round(max_w, 4),
+                                "delta_mm": round(max_w - min_w, 4),
+                                "width_tol_mm": rf_width_tol_mm,
+                            },
+                        ))
+
+    by_check_total: Dict[str, int] = {}
+    sev_counts = {"ERROR": 0, "WARN": 0, "INFO": 0}
+    for f in all_findings:
+        c = f["check"]
+        by_check_total[c] = by_check_total.get(c, 0) + 1
+        s = f["severity"]
+        if s in sev_counts:
+            sev_counts[s] += 1
+
+    if max_per_check and max_per_check > 0:
+        kept: List[Dict[str, Any]] = []
+        seen_per_check: Dict[str, int] = {}
+        for f in all_findings:
+            c = f["check"]
+            cnt = seen_per_check.get(c, 0)
+            if cnt < max_per_check:
+                kept.append(f)
+                seen_per_check[c] = cnt + 1
+        emitted_findings = kept
+    else:
+        emitted_findings = all_findings
+
+    return {
+        "summary": {
+            "total_findings": len(all_findings),
+            "ERROR": sev_counts["ERROR"],
+            "WARN": sev_counts["WARN"],
+            "INFO": sev_counts["INFO"],
+            "by_check": by_check_total,
+            "units": resolved_units,
+            "antenna_zones_checked": zones_checked,
+            "strict": strict,
+            "stats": stats,
+        },
+        "findings": emitted_findings,
+    }
+
+
+def _format_text_report(report: Dict[str, Any]) -> str:
+    s = report["summary"]
+    lines = [
+        f"Antenna Check Summary: {s['total_findings']} findings "
+        f"(ERROR={s['ERROR']}, WARN={s['WARN']}, INFO={s['INFO']}) "
+        f"| zones={s['antenna_zones_checked']} | units={s['units']}"
+    ]
+    for f in report["findings"]:
+        coords = f" @ {f['coords_mm']}" if f.get("coords_mm") else ""
+        lines.append(f"[{f['severity']}] {f['check']} ({f['zone_id']}): {f['message']}{coords}")
+    return "\n".join(lines)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="EDA-agnostic onboard antenna keepout & RF feedline checker (stdlib only)."
+    )
+    p.add_argument("input_json", help="Path to normalized PCB board JSON file.")
+    p.add_argument("--units", choices=("auto", "mm", "mil"), default="auto",
+                   help="Coordinate units (default: auto).")
+    p.add_argument("--json", action="store_true", dest="as_json",
+                   help="Emit JSON report to stdout.")
+    p.add_argument("--out-json", default=None,
+                   help="Write JSON report to the specified file path.")
+    p.add_argument("--only", default=None,
+                   help=f"Comma-separated subset of checks: {','.join(ALL_CHECKS)}")
+    p.add_argument("--max-per-check", type=int, default=5,
+                   help="Maximum findings emitted per check (0 = unlimited, default: 5).")
+    p.add_argument("--strict", action="store_true",
+                   help="Upgrade key WARN findings to ERROR.")
+    p.add_argument("--aggressor-clearance-mm", type=float, default=5.0,
+                   help="Clearance moat in mm for high-noise aggressor components (default: 5.0).")
+    p.add_argument("--edge-max-inset-mm", type=float, default=1.0,
+                   help="Maximum acceptable inset from board edge in mm (default: 1.0).")
+    p.add_argument("--center-buried-mm", type=float, default=5.0,
+                   help="Inset threshold beyond which antenna is considered buried in board center (default: 5.0).")
+    p.add_argument("--cutout-min-coverage", type=float, default=0.80,
+                   help="Minimum cutout/overhang coverage fraction when requires_cutout=true (default: 0.80).")
+    p.add_argument("--rf-width-tol-mm", type=float, default=0.02,
+                   help="Allowed RF feedline trace width variation in mm (default: 0.02).")
+    p.add_argument("--rf-gnd-via-max-dist-mm", type=float, default=3.0,
+                   help="Max distance in mm from RF feedline to nearest GND shielding via (default: 3.0).")
+    p.add_argument("--orientation-warn-deg", type=float, default=45.0,
+                   help="Angle threshold in degrees for skewed orientation warning (default: 45.0).")
+    p.add_argument("--orientation-error-deg", type=float, default=90.0,
+                   help="Angle threshold in degrees for inward orientation error (default: 90.0).")
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    input_path = Path(args.input_json)
+    with input_path.open("r", encoding="utf-8") as fh:
+        data = json.load(fh)
+
+    only_checks = [c.strip() for c in args.only.split(",") if c.strip()] if args.only else None
+    report = run_checks(
+        data,
+        units=args.units,
+        only=only_checks,
+        max_per_check=args.max_per_check,
+        strict=args.strict,
+        aggressor_clearance_mm=args.aggressor_clearance_mm,
+        edge_max_inset_mm=args.edge_max_inset_mm,
+        center_buried_mm=args.center_buried_mm,
+        cutout_min_coverage=args.cutout_min_coverage,
+        rf_width_tol_mm=args.rf_width_tol_mm,
+        rf_gnd_via_max_dist_mm=args.rf_gnd_via_max_dist_mm,
+        orientation_warn_deg=args.orientation_warn_deg,
+        orientation_error_deg=args.orientation_error_deg,
+    )
+
+    if args.out_json:
+        out_path = Path(args.out_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2, ensure_ascii=False)
+
+    if args.as_json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(_format_text_report(report))
+
+    return 1 if report["summary"]["ERROR"] > 0 else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
