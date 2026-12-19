@@ -2,15 +2,20 @@
 """EDA-agnostic PCB trace geometry and topology audit script.
 
 Zero third-party dependencies (Python 3 standard library only). Reads an
-EDA-exported PCB JSON snapshot (tracks/lines, vias, pads, diffPairs) and runs
-six deterministic geometry/topology checks:
+EDA-exported PCB JSON snapshot (tracks/lines, vias, pads, diffPairs, optional
+pours/planes) and runs eleven deterministic geometry and topology checks:
 
-1. closed_loop            -- Closed loops / redundant parallel branches (same-layer trace-only on ALL nets incl. GND/power; multi-layer via/pad loops on signal/diff-pair nets)
-2. bad_angle              -- 90-degree, acute (<90 deg), and non-45-degree trace bends
-3. diff_pair_uncoupled    -- Differential-pair uncoupled segments (> 2*(W+S)) and layer mismatches
-4. narrow_serpentine      -- Tight same-net parallel/serpentine self-coupling (< 3W edge gap)
-5. trace_width_uniformity -- Mid-run trace width jumps / mixed widths across ALL nets
-6. close_redundant_via    -- Same-net close or redundant vias on signal/diff-pair nets
+1. closed_loop               -- Closed loops / redundant parallel branches (same-layer trace-only on ALL nets incl. GND/power; multi-layer via/pad loops on signal/diff-pair nets)
+2. bad_angle                 -- 90-degree, acute (<90 deg), and non-45-degree trace bends
+3. diff_pair_uncoupled       -- Differential-pair uncoupled segments (> 2*(W+S)) and layer mismatches
+4. narrow_serpentine         -- Tight same-net parallel/serpentine self-coupling (< 3W edge gap)
+5. trace_width_uniformity    -- Mid-run trace width jumps / mixed widths across ALL nets
+6. close_redundant_via       -- Same-net close or redundant vias on signal/diff-pair nets
+7. diff_pair_via_asymmetry   -- Differential-pair P vs N via count mismatch, spacing asymmetry, and layer-transition mismatch
+8. signal_via_count_limit    -- Per-net signal via count limits by protocol/net-name rules (e.g. USB 3.x <= 2, USB 2.0 <= 4)
+9. gnd_stitching_via_distance -- Distance from signal/high-speed/diff-pair vias to nearest GND return via (ERROR > 200 mil, WARN > 100 mil on HS/diff)
+10. single_layer_via_stub    -- Signal vias touching tracks on only one copper layer without an opposite-side pad
+11. power_plane_via_transition -- Optional (when pours/planes present): warn when diff-pair/high-speed vias transition onto a non-GND/mixed power layer
 """
 
 from __future__ import annotations
@@ -37,6 +42,31 @@ ALL_CHECKS = (
     "narrow_serpentine",
     "trace_width_uniformity",
     "close_redundant_via",
+    "diff_pair_via_asymmetry",
+    "signal_via_count_limit",
+    "gnd_stitching_via_distance",
+    "single_layer_via_stub",
+    "power_plane_via_transition",
+)
+
+# Default protocol-aligned via count limits (TI SPRAAR7 / references/protocol-profiles.md)
+DEFAULT_VIA_COUNT_RULES: tuple[tuple[str, re.Pattern[str], int], ...] = (
+    (
+        "usb3_pcie_hdmi_mipi",
+        re.compile(
+            r"(?:^|[_-])(?:SSTX|SSRX|TX[12]|RX[12]|PCIE|HDMI|TMDS|MIPI|USB3)(?:$|[_-]|[PMN]|[0-9])",
+            re.IGNORECASE,
+        ),
+        2,
+    ),
+    (
+        "usb2",
+        re.compile(
+            r"(?:^|[_-])(?:USB2|D_P|D_N|DP|DM)(?:$|[_-]|[0-9])",
+            re.IGNORECASE,
+        ),
+        4,
+    ),
 )
 
 GND_NET_RE = re.compile(
@@ -109,6 +139,14 @@ class Pad:
 
 
 @dataclass(frozen=True)
+class Pour:
+    pour_id: str
+    net: str
+    layer: str
+    name: str = ""
+
+
+@dataclass(frozen=True)
 class DiffPair:
     name: str
     pos_net: str
@@ -155,6 +193,11 @@ class CheckConfig:
     via_dup_dist_mm: float = 1.5
     thermal_pad_min_dim_mm: float = 1.5
     allow_multi_via_patterns: list[str] = field(default_factory=list)
+    diff_via_pair_max_dist_mm: float = 2.0
+    via_count_limits: list[tuple[str, int]] = field(default_factory=list)
+    gnd_stitch_error_mm: float = 5.08  # 200 mil baseline (TI SPRAAR7)
+    gnd_stitch_hs_warn_mm: float = 2.54  # 100 mil HS/diff target
+    gnd_stitch_exempt_patterns: list[str] = field(default_factory=list)
     report_info: bool = False
     enabled_checks: tuple[str, ...] = ALL_CHECKS
 
@@ -1609,13 +1652,477 @@ def check_close_redundant_vias(
     return findings
 
 
+def parse_pours(raw: dict[str, Any]) -> list[Pour]:
+    """Parse optional pours/planes entries from an exported PCB JSON snapshot."""
+    raw_pours = raw.get("pours")
+    if raw_pours is None:
+        raw_pours = raw.get("planes") or []
+    if isinstance(raw_pours, dict) and isinstance(raw_pours.get("result"), list):
+        raw_pours = raw_pours["result"]
+    pours: list[Pour] = []
+    for idx, pr in enumerate(raw_pours if isinstance(raw_pours, list) else []):
+        if not isinstance(pr, dict):
+            continue
+        net = str(pr.get("net") or "").strip()
+        if not net:
+            continue
+        pours.append(
+            Pour(
+                pour_id=str(pr.get("id") or f"pour_{idx}"),
+                net=net,
+                layer=_norm_layer(pr.get("layer")),
+                name=str(pr.get("name") or ""),
+            )
+        )
+    return pours
+
+
+def _via_connected_track_layers(
+    via: Via,
+    net_segs: list[Segment],
+    snap: float,
+) -> set[str]:
+    """Return copper layers where same-net tracks touch or pass through via center."""
+    tol = max(snap * 2.0, via.diameter * 0.5 + 0.05)
+    tol2 = tol * tol
+    layers: set[str] = set()
+    for s in net_segs:
+        d2, _, _, _ = _pt_to_seg_dist_sq(via.x, via.y, s)
+        if d2 <= tol2:
+            layers.add(s.layer)
+    return layers
+
+
+def _via_connected_pads(
+    via: Via,
+    net_pads: list[Pad],
+    snap: float,
+) -> list[Pad]:
+    """Return same-net pads overlapping or touching via center."""
+    margin = max(snap * 2.0, via.diameter * 0.5 + 0.05)
+    matched: list[Pad] = []
+    for p in net_pads:
+        rx = max(p.width * 0.5, 0.15) + margin
+        ry = max(p.height * 0.5, 0.15) + margin
+        if abs(via.x - p.x) <= rx and abs(via.y - p.y) <= ry:
+            matched.append(p)
+    return matched
+
+
+# ---------------------------------------------------------------------------
+# Check 7: Differential-pair via asymmetry (count, spacing, layer transition)
+# ---------------------------------------------------------------------------
+
+def check_diff_pair_via_asymmetry(
+    segments_by_net: dict[str, list[Segment]],
+    vias_by_net: dict[str, list[Via]],
+    diff_pairs: list[DiffPair],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    max_dist = config.diff_via_pair_max_dist_mm
+    snap = config.snap_tol_mm
+
+    for dp in diff_pairs:
+        p_vias = vias_by_net.get(dp.pos_net, [])
+        n_vias = vias_by_net.get(dp.neg_net, [])
+        if not p_vias and not n_vias:
+            continue
+
+        # 1. Via count mismatch
+        if len(p_vias) != len(n_vias):
+            all_coords = [_round_pt(v.x, v.y) for v in (p_vias + n_vias)[:12]]
+            findings.append(
+                Finding(
+                    check="diff_pair_via_asymmetry",
+                    severity="ERROR",
+                    net=f"{dp.name} ({dp.pos_net}/{dp.neg_net})",
+                    layer="ALL",
+                    message=(
+                        f"Diff pair {dp.name} via count mismatch: "
+                        f"{dp.pos_net}={len(p_vias)}, {dp.neg_net}={len(n_vias)}"
+                    ),
+                    coords_mm=all_coords,
+                    details={
+                        "kind": "via_count_mismatch",
+                        "pair_name": dp.name,
+                        "pos_net": dp.pos_net,
+                        "neg_net": dp.neg_net,
+                        "pos_via_count": len(p_vias),
+                        "neg_via_count": len(n_vias),
+                        "pos_via_ids": [v.via_id for v in p_vias],
+                        "neg_via_ids": [v.via_id for v in n_vias],
+                    },
+                )
+            )
+
+        if not p_vias or not n_vias:
+            continue
+
+        # 2. Greedy nearest-neighbor pairing by Euclidean distance
+        candidates: list[tuple[float, int, int]] = []
+        for i, vp in enumerate(p_vias):
+            for j, vn in enumerate(n_vias):
+                candidates.append((math.hypot(vp.x - vn.x, vp.y - vn.y), i, j))
+        candidates.sort(key=lambda item: item[0])
+
+        used_p: set[int] = set()
+        used_n: set[int] = set()
+        p_segs = segments_by_net.get(dp.pos_net, [])
+        n_segs = segments_by_net.get(dp.neg_net, [])
+
+        for dist, i, j in candidates:
+            if i in used_p or j in used_n:
+                continue
+            used_p.add(i)
+            used_n.add(j)
+            vp = p_vias[i]
+            vn = n_vias[j]
+
+            if dist > max_dist:
+                findings.append(
+                    Finding(
+                        check="diff_pair_via_asymmetry",
+                        severity="ERROR",
+                        net=f"{dp.name} ({dp.pos_net}/{dp.neg_net})",
+                        layer=vp.layer_span if vp.layer_span == vn.layer_span else f"{vp.layer_span}|{vn.layer_span}",
+                        message=(
+                            f"Diff pair {dp.name} unmatched/asymmetric vias: "
+                            f"{dp.pos_net} ({vp.via_id}) and {dp.neg_net} ({vn.via_id}) "
+                            f"are {dist:.2f} mm ({dist / MIL_TO_MM:.1f} mil) apart "
+                            f"(> {max_dist:.2f} mm limit)"
+                        ),
+                        coords_mm=[_round_pt(vp.x, vp.y), _round_pt(vn.x, vn.y)],
+                        details={
+                            "kind": "unmatched_via_distance",
+                            "pair_name": dp.name,
+                            "pos_net": dp.pos_net,
+                            "neg_net": dp.neg_net,
+                            "distance_mm": round(dist, 4),
+                            "distance_mil": round(dist / MIL_TO_MM, 2),
+                            "threshold_mm": max_dist,
+                            "pos_via_id": vp.via_id,
+                            "neg_via_id": vn.via_id,
+                        },
+                    )
+                )
+            else:
+                # Check paired layer transition parity
+                p_layers = sorted(_via_connected_track_layers(vp, p_segs, snap))
+                n_layers = sorted(_via_connected_track_layers(vn, n_segs, snap))
+                span_mismatch = vp.layer_span != vn.layer_span
+                track_layer_mismatch = bool(p_layers and n_layers and p_layers != n_layers)
+                if span_mismatch or track_layer_mismatch:
+                    findings.append(
+                        Finding(
+                            check="diff_pair_via_asymmetry",
+                            severity="ERROR",
+                            net=f"{dp.name} ({dp.pos_net}/{dp.neg_net})",
+                            layer=f"{','.join(p_layers) or vp.layer_span}|{','.join(n_layers) or vn.layer_span}",
+                            message=(
+                                f"Diff pair {dp.name} paired via layer transition mismatch: "
+                                f"{dp.pos_net} ({vp.via_id}: span={vp.layer_span}, layers={p_layers}) vs "
+                                f"{dp.neg_net} ({vn.via_id}: span={vn.layer_span}, layers={n_layers})"
+                            ),
+                            coords_mm=[_round_pt(vp.x, vp.y), _round_pt(vn.x, vn.y)],
+                            details={
+                                "kind": "layer_transition_mismatch",
+                                "pair_name": dp.name,
+                                "pos_net": dp.pos_net,
+                                "neg_net": dp.neg_net,
+                                "distance_mm": round(dist, 4),
+                                "pos_layer_span": vp.layer_span,
+                                "neg_layer_span": vn.layer_span,
+                                "pos_track_layers": p_layers,
+                                "neg_track_layers": n_layers,
+                                "pos_via_id": vp.via_id,
+                                "neg_via_id": vn.via_id,
+                            },
+                        )
+                    )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 8: Signal via count limits (protocol / net-name rules)
+# ---------------------------------------------------------------------------
+
+def _match_via_count_limit(net: str, config: CheckConfig) -> tuple[int | None, str | None]:
+    """Return (max_vias, matched_rule_name) for net, with user overrides taking precedence."""
+    for pat, max_vias in config.via_count_limits:
+        if fnmatch.fnmatchcase(net.upper(), pat.upper()):
+            return max_vias, f"override:{pat}"
+    for rule_name, pattern, max_vias in DEFAULT_VIA_COUNT_RULES:
+        if pattern.search(net):
+            return max_vias, rule_name
+    return None, None
+
+
+def check_signal_via_count_limit(
+    vias_by_net: dict[str, list[Via]],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for net, vias in sorted(vias_by_net.items()):
+        if not vias or is_gnd_net(net) or is_power_net(net, config.power_net_patterns):
+            continue
+        limit, rule_name = _match_via_count_limit(net, config)
+        if limit is None:
+            continue
+        if len(vias) > limit:
+            findings.append(
+                Finding(
+                    check="signal_via_count_limit",
+                    severity="ERROR",
+                    net=net,
+                    layer="ALL",
+                    message=(
+                        f"Net {net} has {len(vias)} vias, exceeding limit of {limit} "
+                        f"(rule={rule_name})"
+                    ),
+                    coords_mm=[_round_pt(v.x, v.y) for v in vias[:12]],
+                    details={
+                        "via_count": len(vias),
+                        "max_vias": limit,
+                        "rule": rule_name,
+                        "via_ids": [v.via_id for v in vias],
+                    },
+                )
+            )
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 9: GND stitching/return via distance from signal vias
+# ---------------------------------------------------------------------------
+
+def check_gnd_stitching_via_distance(
+    vias: list[Via],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    gnd_vias = [v for v in vias if is_gnd_net(v.net)]
+    if not gnd_vias:
+        if config.report_info and vias:
+            findings.append(
+                Finding(
+                    check="gnd_stitching_via_distance",
+                    severity="INFO",
+                    net="ALL",
+                    layer="ALL",
+                    message="Skipped gnd_stitching_via_distance: no GND vias present in board export",
+                )
+            )
+        return findings
+
+    err_mm = config.gnd_stitch_error_mm
+    warn_mm = config.gnd_stitch_hs_warn_mm
+
+    for v in sorted(vias, key=lambda item: (item.net, item.via_id)):
+        if is_gnd_net(v.net) or is_power_net(v.net, config.power_net_patterns):
+            continue
+        if any(
+            fnmatch.fnmatchcase(v.net.upper(), pat.upper())
+            for pat in config.gnd_stitch_exempt_patterns
+        ):
+            continue
+
+        nearest_gnd = min(gnd_vias, key=lambda gv: math.hypot(v.x - gv.x, v.y - gv.y))
+        dist_mm = math.hypot(v.x - nearest_gnd.x, v.y - nearest_gnd.y)
+        dist_mil = dist_mm / MIL_TO_MM
+        is_hs = is_high_speed_or_rf(v.net, diff_net_set)
+
+        if dist_mm > err_mm:
+            sev = "ERROR"
+            limit_mm = err_mm
+        elif is_hs and dist_mm > warn_mm:
+            sev = "WARN"
+            limit_mm = warn_mm
+        else:
+            continue
+
+        findings.append(
+            Finding(
+                check="gnd_stitching_via_distance",
+                severity=sev,
+                net=v.net,
+                layer=v.layer_span,
+                message=(
+                    f"Signal via {v.via_id} on net {v.net} is {dist_mm:.2f} mm "
+                    f"({dist_mil:.1f} mil) from nearest GND via {nearest_gnd.via_id} "
+                    f"(> {limit_mm:.2f} mm / {limit_mm / MIL_TO_MM:.1f} mil"
+                    f"{', high-speed/diff-pair' if is_hs else ''})"
+                ),
+                coords_mm=[_round_pt(v.x, v.y), _round_pt(nearest_gnd.x, nearest_gnd.y)],
+                details={
+                    "via_id": v.via_id,
+                    "nearest_gnd_via_id": nearest_gnd.via_id,
+                    "nearest_gnd_net": nearest_gnd.net,
+                    "distance_mm": round(dist_mm, 4),
+                    "distance_mil": round(dist_mil, 2),
+                    "threshold_mm": limit_mm,
+                    "threshold_mil": round(limit_mm / MIL_TO_MM, 1),
+                    "is_high_speed_or_diff": is_hs,
+                },
+            )
+        )
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 10: Single-layer via stub / unrouted transition
+# ---------------------------------------------------------------------------
+
+def check_single_layer_via_stub(
+    segments_by_net: dict[str, list[Segment]],
+    vias_by_net: dict[str, list[Via]],
+    pads_by_net: dict[str, list[Pad]],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+
+    for net, net_vias in sorted(vias_by_net.items()):
+        if not net_vias or is_gnd_net(net) or is_power_net(net, config.power_net_patterns):
+            continue
+        net_segs = segments_by_net.get(net, [])
+        net_pads = pads_by_net.get(net, [])
+        is_hs = is_high_speed_or_rf(net, diff_net_set)
+
+        for v in net_vias:
+            track_layers = _via_connected_track_layers(v, net_segs, snap)
+            if len(track_layers) != 1:
+                continue
+            only_layer = next(iter(track_layers))
+            touching_pads = _via_connected_pads(v, net_pads, snap)
+            # Exempt if clearly connected to an opposite/different-layer pad or through-hole pad
+            if any(p.is_through_hole or p.layer != only_layer for p in touching_pads):
+                continue
+            findings.append(
+                Finding(
+                    check="single_layer_via_stub",
+                    severity="WARN",
+                    net=net,
+                    layer=only_layer,
+                    message=(
+                        f"Suspected stub/unrouted via {v.via_id} on net {net}: "
+                        f"touches tracks on only layer {only_layer} with no opposite-side pad "
+                        f"at ({v.x:.2f}, {v.y:.2f}) mm"
+                    ),
+                    coords_mm=[_round_pt(v.x, v.y)],
+                    details={
+                        "via_id": v.via_id,
+                        "layer": only_layer,
+                        "layer_span": v.layer_span,
+                        "is_high_speed_or_diff": is_hs,
+                        "same_layer_pad_ids": [p.pad_id for p in touching_pads],
+                    },
+                )
+            )
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 11 (optional): Power-plane / mixed-layer via transition
+# ---------------------------------------------------------------------------
+
+def check_power_plane_via_transition(
+    segments_by_net: dict[str, list[Segment]],
+    vias_by_net: dict[str, list[Via]],
+    pads_by_net: dict[str, list[Pad]],
+    pours: list[Pour],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    if not pours:
+        return []
+
+    non_gnd_pours_by_layer: dict[str, set[str]] = defaultdict(set)
+    for pr in pours:
+        if not is_gnd_net(pr.net):
+            non_gnd_pours_by_layer[pr.layer].add(pr.net)
+    if not non_gnd_pours_by_layer:
+        return []
+
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+
+    for net, net_vias in sorted(vias_by_net.items()):
+        if not net_vias or is_gnd_net(net) or is_power_net(net, config.power_net_patterns):
+            continue
+        if not is_high_speed_or_rf(net, diff_net_set):
+            continue
+        net_segs = segments_by_net.get(net, [])
+        net_pads = pads_by_net.get(net, [])
+        for v in net_vias:
+            connected_layers = _via_connected_track_layers(v, net_segs, snap)
+            for p in _via_connected_pads(v, net_pads, snap):
+                if not p.is_through_hole:
+                    connected_layers.add(p.layer)
+            hit_layers = sorted(l for l in connected_layers if l in non_gnd_pours_by_layer)
+            if not hit_layers:
+                continue
+            pour_nets = sorted({pn for l in hit_layers for pn in non_gnd_pours_by_layer[l]})
+            findings.append(
+                Finding(
+                    check="power_plane_via_transition",
+                    severity="WARN",
+                    net=net,
+                    layer=",".join(hit_layers),
+                    message=(
+                        f"High-speed/diff-pair via {v.via_id} on net {net} transitions onto "
+                        f"non-GND/mixed power layer(s) {','.join(hit_layers)} "
+                        f"(pours: {','.join(pour_nets)})"
+                    ),
+                    coords_mm=[_round_pt(v.x, v.y)],
+                    details={
+                        "via_id": v.via_id,
+                        "layers": hit_layers,
+                        "power_pour_nets": pour_nets,
+                    },
+                )
+            )
+    return findings
+
+
 # ---------------------------------------------------------------------------
 # Orchestration & CLI
 # ---------------------------------------------------------------------------
 
+def _parse_via_count_limits_json(raw: dict[str, Any]) -> list[tuple[str, int]]:
+    obj = raw.get("via_count_limits")
+    if obj is None:
+        obj = raw.get("viaCountLimits")
+    if not isinstance(obj, dict):
+        return []
+    out: list[tuple[str, int]] = []
+    for pat, val in obj.items():
+        try:
+            limit = int(val)
+        except (TypeError, ValueError):
+            continue
+        if limit >= 0:
+            out.append((str(pat).strip(), limit))
+    return out
+
+
 def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[str, Any]:
     cfg = config or CheckConfig()
     segments, vias, pads, diff_pairs, units = parse_board(raw, cfg)
+    pours = parse_pours(raw)
+
+    # Merge JSON via_count_limits (CLI overrides take precedence over JSON)
+    json_limits = _parse_via_count_limits_json(raw)
+    if json_limits:
+        cfg = CheckConfig(
+            **{
+                **{f: getattr(cfg, f) for f in cfg.__dataclass_fields__},
+                "via_count_limits": list(cfg.via_count_limits) + json_limits,
+            }
+        )
 
     segments_by_net: dict[str, list[Segment]] = defaultdict(list)
     for s in segments:
@@ -1649,6 +2156,18 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
         findings.extend(check_trace_width_uniformity(segments_by_net, pads_by_net, diff_net_set, cfg))
     if "close_redundant_via" in enabled:
         findings.extend(check_close_redundant_vias(vias_by_net, pads_by_net, diff_net_set, cfg))
+    if "diff_pair_via_asymmetry" in enabled:
+        findings.extend(check_diff_pair_via_asymmetry(segments_by_net, vias_by_net, diff_pairs, cfg))
+    if "signal_via_count_limit" in enabled:
+        findings.extend(check_signal_via_count_limit(vias_by_net, cfg))
+    if "gnd_stitching_via_distance" in enabled:
+        findings.extend(check_gnd_stitching_via_distance(vias, diff_net_set, cfg))
+    if "single_layer_via_stub" in enabled:
+        findings.extend(check_single_layer_via_stub(segments_by_net, vias_by_net, pads_by_net, diff_net_set, cfg))
+    if "power_plane_via_transition" in enabled:
+        findings.extend(
+            check_power_plane_via_transition(segments_by_net, vias_by_net, pads_by_net, pours, diff_net_set, cfg)
+        )
 
     by_check: dict[str, dict[str, int]] = {
         c: {"ERROR": 0, "WARN": 0, "INFO": 0} for c in ALL_CHECKS
@@ -1666,6 +2185,7 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
             "pads": len(pads),
             "diff_pairs": len(diff_pairs),
             "nets": len(segments_by_net),
+            "pours": len(pours),
         },
         "summary": {
             "totals": totals,
@@ -1684,6 +2204,16 @@ def _parse_min_width_rule(raw_rule: str) -> tuple[str, float]:
     if width <= 0:
         raise argparse.ArgumentTypeError("Min width must be positive")
     return pat.strip(), width
+
+
+def _parse_via_count_limit_rule(raw_rule: str) -> tuple[str, int]:
+    if "=" not in raw_rule:
+        raise argparse.ArgumentTypeError(f"Expected PATTERN=MAX_VIAS, got: {raw_rule}")
+    pat, val = raw_rule.split("=", 1)
+    limit = int(val)
+    if limit < 0:
+        raise argparse.ArgumentTypeError("Max via count must be non-negative")
+    return pat.strip(), limit
 
 
 def _parse_diff_pair_spec(raw_spec: str) -> tuple[str, str, str]:
@@ -1720,6 +2250,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-width-mm", action="append", default=[], type=_parse_min_width_rule)
     p.add_argument("--via-dup-dist-mm", type=float, default=1.5)
     p.add_argument("--allow-multi-via-nets", default="", help="Comma-separated net glob patterns allowed close multi-vias")
+    p.add_argument("--diff-via-pair-max-dist-mm", type=float, default=2.0, help="Max center-to-center distance between paired P/N diff-pair vias")
+    p.add_argument("--via-count-limit", action="append", default=[], type=_parse_via_count_limit_rule, help="Override max via count as PATTERN=MAX_VIAS")
+    p.add_argument("--gnd-stitch-error-mm", type=float, default=5.08, help="Max distance from signal via to nearest GND via before ERROR (default 5.08 mm / 200 mil)")
+    p.add_argument("--gnd-stitch-hs-warn-mm", type=float, default=2.54, help="Max distance from HS/diff-pair via to nearest GND via before WARN (default 2.54 mm / 100 mil)")
+    p.add_argument("--gnd-stitch-exempt-nets", default="", help="Comma-separated net glob patterns exempt from GND stitching via distance check")
     p.add_argument("--include-power-loops", action="store_true", help="Also check multi-layer via/pad-bridged loops on power nets")
     p.add_argument("--strict-power-loops", action="store_true", help="Promote GND/power same-layer trace-only loops from WARN to ERROR")
     p.add_argument("--max-print", type=int, default=50, help="Max findings printed in text mode (0 = all)")
@@ -1740,7 +2275,7 @@ def format_text_report(report: dict[str, Any], max_print: int = 50) -> str:
     ]
     for cname, counts in report["summary"]["by_check"].items():
         lines.append(
-            f"  - {cname:<24} ERROR={counts['ERROR']:<4} WARN={counts['WARN']:<4} INFO={counts['INFO']}"
+            f"  - {cname:<28} ERROR={counts['ERROR']:<4} WARN={counts['WARN']:<4} INFO={counts['INFO']}"
         )
 
     findings = report["findings"]
@@ -1788,6 +2323,13 @@ def main(argv: list[str] | None = None) -> int:
         via_dup_dist_mm=args.via_dup_dist_mm,
         allow_multi_via_patterns=[
             x.strip() for x in args.allow_multi_via_nets.split(",") if x.strip()
+        ],
+        diff_via_pair_max_dist_mm=args.diff_via_pair_max_dist_mm,
+        via_count_limits=args.via_count_limit,
+        gnd_stitch_error_mm=args.gnd_stitch_error_mm,
+        gnd_stitch_hs_warn_mm=args.gnd_stitch_hs_warn_mm,
+        gnd_stitch_exempt_patterns=[
+            x.strip() for x in args.gnd_stitch_exempt_nets.split(",") if x.strip()
         ],
         report_info=args.report_info,
         enabled_checks=enabled,

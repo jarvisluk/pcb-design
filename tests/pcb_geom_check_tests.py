@@ -405,6 +405,170 @@ class PcbGeomCheckTests(unittest.TestCase):
             self.assertEqual(out["units_detected"], "mil")
             self.assertGreaterEqual(out["summary"]["by_check"]["bad_angle"]["ERROR"], 2)
 
+    # ------------------------------------------------------------------
+    # 9. Diff-pair via asymmetry (count, distance, layer transition)
+    # ------------------------------------------------------------------
+    def test_diff_pair_via_asymmetry_count_distance_layer_and_clean(self):
+        board = {
+            "units": "mm",
+            "diffPairs": [
+                {"name": "UP_RX2", "positiveNet": "UP_RX2P", "negativeNet": "UP_RX2M"},
+                {"name": "DP_FAR", "positiveNet": "FAR_P", "negativeNet": "FAR_N"},
+                {"name": "DP_LAYER", "positiveNet": "LAY_P", "negativeNet": "LAY_N"},
+                {"name": "DP_OK", "positiveNet": "OK_P", "negativeNet": "OK_N"},
+            ],
+            "tracks": [
+                _seg("lp1", "LAY_P", 1, 0, 20, 5, 20),
+                _seg("lp2", "LAY_P", 2, 5, 20, 10, 20),
+                _seg("ln1", "LAY_N", 1, 0, 20.5, 5, 20.5),
+                _seg("ln2", "LAY_N", 3, 5, 20.5, 10, 20.5),
+                _seg("op1", "OK_P", 1, 0, 30, 5, 30),
+                _seg("op2", "OK_P", 2, 5, 30, 10, 30),
+                _seg("on1", "OK_N", 1, 0, 30.5, 5, 30.5),
+                _seg("on2", "OK_N", 2, 5, 30.5, 10, 30.5),
+            ],
+            "vias": [
+                # Count mismatch: 0 vs 2
+                _via("rxm1", "UP_RX2M", 0, 0),
+                _via("rxm2", "UP_RX2M", 5, 0),
+                # Unmatched distance: 4.0 mm (> 2.0 mm default)
+                _via("fp1", "FAR_P", 0, 10),
+                _via("fn1", "FAR_N", 4.0, 10),
+                # Layer transition mismatch: P=1->2, N=1->3
+                _via("lvp", "LAY_P", 5, 20),
+                _via("lvn", "LAY_N", 5, 20.5),
+                # Clean symmetric pair: 0.5 mm apart, both L1->L2
+                _via("ovp", "OK_P", 5, 30),
+                _via("ovn", "OK_N", 5, 30.5),
+            ],
+        }
+        report = gc.run_audit(board, gc.CheckConfig(enabled_checks=("diff_pair_via_asymmetry",)))
+        by_pair = {}
+        for f in report["findings"]:
+            by_pair.setdefault(f["details"]["pair_name"], []).append(f["details"]["kind"])
+        self.assertEqual(by_pair.get("UP_RX2"), ["via_count_mismatch"])
+        self.assertEqual(by_pair.get("DP_FAR"), ["unmatched_via_distance"])
+        self.assertEqual(by_pair.get("DP_LAYER"), ["layer_transition_mismatch"])
+        self.assertNotIn("DP_OK", by_pair)
+        self.assertEqual(report["summary"]["by_check"]["diff_pair_via_asymmetry"]["ERROR"], 3)
+
+    # ------------------------------------------------------------------
+    # 10. Signal via count limit (defaults + CLI/JSON overrides)
+    # ------------------------------------------------------------------
+    def test_signal_via_count_limit_defaults_and_overrides(self):
+        board = {
+            "units": "mm",
+            "viaCountLimits": {"SPI_CLK": 1},
+            "vias": [
+                # USB 3.x: 4 vias > 2 -> ERROR
+                *[_via(f"r{i}", "DN4_RX1P", i * 3, 0) for i in range(4)],
+                # USB 3.x: 2 vias <= 2 -> PASS
+                _via("t0", "UP_TX1P", 0, 5),
+                _via("t1", "UP_TX1P", 3, 5),
+                # USB 2.0: 5 vias > 4 -> ERROR
+                *[_via(f"u{i}", "DN1_DP", i * 3, 10) for i in range(5)],
+                # USB 2.0: 4 vias <= 4 -> PASS
+                *[_via(f"ok{i}", "UP_DM", i * 3, 15) for i in range(4)],
+                # JSON override: SPI_CLK has 2 vias > 1 -> ERROR
+                _via("s0", "SPI_CLK", 0, 20),
+                _via("s1", "SPI_CLK", 3, 20),
+            ],
+        }
+        report = gc.run_audit(board, gc.CheckConfig(enabled_checks=("signal_via_count_limit",)))
+        flagged = {f["net"]: (f["details"]["via_count"], f["details"]["max_vias"]) for f in report["findings"]}
+        self.assertEqual(flagged, {"DN4_RX1P": (4, 2), "DN1_DP": (5, 4), "SPI_CLK": (2, 1)})
+
+    # ------------------------------------------------------------------
+    # 11. GND stitching via distance (ERROR > 200 mil, WARN > 100 mil HS)
+    # ------------------------------------------------------------------
+    def test_gnd_stitching_via_distance_thresholds_and_skip_without_gnd(self):
+        # Without any GND vias, skip cleanly
+        no_gnd_board = {"units": "mm", "vias": [_via("v1", "SIG_A", 0, 0)]}
+        r_skip = gc.run_audit(no_gnd_board, gc.CheckConfig(enabled_checks=("gnd_stitching_via_distance",)))
+        self.assertEqual(r_skip["findings"], [])
+
+        # In mil: baseline ERROR > 200 mil, HS/diff WARN > 100 mil
+        board = {
+            "units": "mil",
+            "diffPairs": [{"name": "HS", "positiveNet": "HS_P", "negativeNet": "HS_N"}],
+            "vias": [
+                _via("g0", "GND", 0, 0, d=20, hole=12),
+                _via("far_sig", "SPI_NSS", 210, 0, d=20, hole=12),   # > 200 mil -> ERROR
+                _via("mid_hs", "HS_P", 140, 0, d=20, hole=12),       # 100-200 mil HS -> WARN
+                _via("mid_ls", "LED_CTRL", 140, 50, d=20, hole=12),  # 100-200 mil non-HS -> PASS
+                _via("near_hs", "HS_N", 60, 0, d=20, hole=12),       # <= 100 mil -> PASS
+            ],
+        }
+        report = gc.run_audit(board, gc.CheckConfig(enabled_checks=("gnd_stitching_via_distance",)))
+        self.assertEqual(report["units_detected"], "mil")
+        by_net = {f["net"]: f["severity"] for f in report["findings"]}
+        self.assertEqual(by_net, {"SPI_NSS": "ERROR", "HS_P": "WARN"})
+
+    # ------------------------------------------------------------------
+    # 12. Single-layer via stub / unrouted transition
+    # ------------------------------------------------------------------
+    def test_single_layer_via_stub_and_pad_exemptions(self):
+        board = {
+            "units": "mm",
+            "tracks": [
+                _seg("s1", "STUB_NET", 1, 0, 0, 5, 0),
+                _seg("p1", "OPP_PAD_NET", 1, 0, 5, 5, 5),
+                _seg("th1", "TH_PAD_NET", 1, 0, 10, 5, 10),
+                _seg("ok1", "TWO_LAYER", 1, 0, 15, 5, 15),
+                _seg("ok2", "TWO_LAYER", 2, 5, 15, 10, 15),
+            ],
+            "pads": [
+                # Opposite-side SMD pad at (5,5) on layer 2 -> exempt
+                _pad("opp", "OPP_PAD_NET", 2, 5, 5),
+                # Through-hole pad at (5,10) -> exempt
+                _pad("thp", "TH_PAD_NET", 12, 5, 10, th=True),
+            ],
+            "vias": [
+                _via("v_stub", "STUB_NET", 5, 0),
+                _via("v_opp", "OPP_PAD_NET", 5, 5),
+                _via("v_th", "TH_PAD_NET", 5, 10),
+                _via("v_ok", "TWO_LAYER", 5, 15),
+            ],
+        }
+        report = gc.run_audit(board, gc.CheckConfig(enabled_checks=("single_layer_via_stub",)))
+        self.assertEqual(len(report["findings"]), 1)
+        self.assertEqual(report["findings"][0]["net"], "STUB_NET")
+        self.assertEqual(report["findings"][0]["severity"], "WARN")
+
+    # ------------------------------------------------------------------
+    # 13. Optional power-plane / mixed-layer via transition
+    # ------------------------------------------------------------------
+    def test_power_plane_via_transition_optional_pours(self):
+        base_board = {
+            "units": "mm",
+            "diffPairs": [{"name": "USB", "positiveNet": "USB_DP", "negativeNet": "USB_DM"}],
+            "tracks": [
+                _seg("t1", "USB_DP", 1, 0, 0, 5, 0),
+                _seg("t2", "USB_DP", 16, 5, 0, 10, 0),
+                _seg("g1", "GPIO_1", 1, 0, 5, 5, 5),
+                _seg("g2", "GPIO_1", 16, 5, 5, 10, 5),
+            ],
+            "vias": [
+                _via("v_usb", "USB_DP", 5, 0),
+                _via("v_gpio", "GPIO_1", 5, 5),
+            ],
+        }
+        # No pours present -> no warnings
+        r_no_pour = gc.run_audit(base_board, gc.CheckConfig(enabled_checks=("power_plane_via_transition",)))
+        self.assertEqual(r_no_pour["findings"], [])
+
+        # Mixed power layer on 16 -> warns only on HS/diff-pair net
+        board_with_pours = dict(base_board)
+        board_with_pours["pours"] = [
+            {"id": "p1", "net": "GND", "layer": 2},
+            {"id": "p2", "net": "+5V_SYS", "layer": 16},
+        ]
+        r_pour = gc.run_audit(board_with_pours, gc.CheckConfig(enabled_checks=("power_plane_via_transition",)))
+        self.assertEqual(len(r_pour["findings"]), 1)
+        self.assertEqual(r_pour["findings"][0]["net"], "USB_DP")
+        self.assertEqual(r_pour["findings"][0]["severity"], "WARN")
+        self.assertIn("+5V_SYS", r_pour["findings"][0]["details"]["power_pour_nets"])
+
 
 import math  # noqa: E402
 

@@ -75,6 +75,7 @@ Interpret these as screening values. Pad, antipad, plane sequence, backdrilling,
 - **Stub length**: Keep unused via stubs **`< 15 mil` (`0.38 mm`)** on multi-gigabit differential pairs; longer stubs require back-drilling or blind/buried vias.
 - **Antipad & non-functional pads**: Use **`>= 30 mil` (`0.76 mm`)** antipad diameter on all reference layers and remove all non-functional/unconnected inner pads on high-speed vias to minimize parasitic capacitance.
 - **Symmetric GND return vias**: Equalize via count and spacing on both legs of a differential pair, and place symmetric GND stitching vias within **`<= 200 mil` (`5.08 mm`)** center-to-center (ideally `<= 50–100 mil`) of signal transition vias whenever changing ground reference layers.
+- **Automated via-topology checks**: Audit these rules post-DRC with `scripts/pcb_geom_check.py` (`diff_pair_via_asymmetry`, `signal_via_count_limit`, `gnd_stitching_via_distance`, `single_layer_via_stub`, and optional `power_plane_via_transition` when `pours`/`planes` are exported).
 - **Fiberglass weave skew mitigation**: E-glass ($\varepsilon_r \approx 6$) vs. epoxy resin ($\varepsilon_r \approx 3$) creates intra-pair skew when one leg runs over glass and the other over resin. Mitigate by preferring tighter weaves (`7628` best, `2116` better, `1080` worst), routing pairs at `10°–35°` (or zig-zag), or rotating the PCB panel image `10°–35°`.
 
 Select the via screening frequency from the recorded edge spectrum or formal
