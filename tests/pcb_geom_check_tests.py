@@ -1189,6 +1189,95 @@ class PcbGeomCheckTests(unittest.TestCase):
         )
         self.assertEqual(r_min["summary"]["by_check"]["trace_width_uniformity"]["ERROR"], 1)
 
+    def test_mounting_hole_screw_head_pad_trace_and_washer(self):
+        # M3 mounting hole (drill=3.2 mm -> ISO pan-head Ø6.0 mm, R=3.0 mm; flat washer Ø7.0 mm, R=3.5 mm)
+        board = {
+            "units": "mm",
+            "mounting_holes": [
+                {"id": "MH1", "x": 10.0, "y": 10.0, "drill_mm": 3.2, "net": "GND", "plated": True},
+            ],
+            "pads": [
+                # Collides with pan head (edge at 12.7 vs head edge 13.0 -> clearance -0.3 mm) -> ERROR
+                {**_pad("p_hit", "3V3", "Top", 13.2, 10.0, w=1.0, h=1.0), "comp": "R1", "num": "1"},
+                # Foreign net too close (edge at 13.3 vs head edge 13.0 -> clearance 0.3 mm < 0.5) -> ERROR
+                {**_pad("p_tight", "SIG_A", "Top", 13.8, 10.0, w=1.0, h=1.0), "comp": "R2", "num": "1"},
+                # Same-net GND pad from another comp within 0.5 mm (torque crack risk) -> WARN
+                {**_pad("p_gnd", "GND", "Top", 10.0, 13.8, w=1.0, h=1.0), "comp": "C1", "num": "1"},
+                # Safe for bare pan head (edge at 13.7 -> clearance 0.7 mm), but too close for Ø7.0 mm washer (0.2 mm)!
+                {**_pad("p_washer_edge", "SIG_B", "Top", 14.2, 10.0, w=1.0, h=1.0), "comp": "R3", "num": "1"},
+            ],
+            "tracks": [
+                # Outer-layer foreign trace running under screw head -> ERROR
+                _seg("t_top", "SPI_CLK", "Top", 5.0, 12.5, 15.0, 12.5, w=0.2),
+                # Inner-layer trace under screw head -> NOT flagged for mechanical head crush
+                _seg("t_in", "SPI_MOSI", "In1.Cu", 5.0, 12.5, 15.0, 12.5, w=0.2),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("mounting_hole_screw_head_clearance",)))
+        self.assertEqual(r["stats"]["mounting_holes"], 1)
+        by_kind = {f["details"]["kind"]: f for f in r["findings"]}
+        self.assertEqual(by_kind["screw_head_pad_collision"]["severity"], "ERROR")
+        self.assertEqual(by_kind["screw_head_pad_clearance"]["severity"], "ERROR")
+        self.assertEqual(by_kind["screw_head_same_net_pad_tight"]["severity"], "WARN")
+        self.assertEqual(by_kind["screw_head_trace_under_head"]["severity"], "ERROR")
+        # p_washer_edge and inner-layer trace must NOT be flagged in default pan-head mode
+        flagged_pads = {f["details"].get("pad_id") for f in r["findings"]}
+        flagged_segs = {f["details"].get("segment_id") for f in r["findings"]}
+        self.assertNotIn("p_washer_edge", flagged_pads)
+        self.assertNotIn("t_in", flagged_segs)
+
+        # With --screw-include-washer (M3 washer Ø7.0 mm, R=3.5 mm), p_washer_edge is now caught as ERROR!
+        r_w = gc.run_audit(
+            board,
+            gc.CheckConfig(
+                enabled_checks=("mounting_hole_screw_head_clearance",),
+                screw_include_washer=True,
+            ),
+        )
+        flagged_pads_w = {f["details"].get("pad_id") for f in r_w["findings"]}
+        self.assertIn("p_washer_edge", flagged_pads_w)
+
+    def test_mounting_hole_auto_detect_npth_and_connector_tab_exempt(self):
+        board = {
+            "units": "mm",
+            "pads": [
+                # NPTH mounting hole with empty net in pads[] -> MUST be auto-detected
+                {"id": "h1_pad", "net": "", "layer": "Multi", "x": 20.0, "y": 20.0, "w": 3.2, "h": 3.2, "hole": 3.2, "comp": "H1", "num": "1"},
+                # Signal pad colliding with H1's M3 screw head (R=3.0 mm)
+                {**_pad("p_u1", "UART_TX", "Top", 22.5, 20.0, w=0.8, h=0.8), "comp": "U1", "num": "1"},
+                # Multi-pin connector J1 shield leg (drill=2.0 mm, 3 pads on J1) -> MUST NOT trigger false mounting hole
+                {"id": "j1_sh1", "net": "GND", "layer": "Multi", "x": 50.0, "y": 20.0, "w": 2.6, "h": 2.6, "hole": 2.0, "comp": "J1", "num": "S1"},
+                {**_pad("j1_p1", "VBUS", "Top", 52.0, 20.0, w=0.6, h=0.6), "comp": "J1", "num": "1"},
+                {**_pad("j1_p2", "USB_DP", "Top", 52.8, 20.0, w=0.6, h=0.6), "comp": "J1", "num": "2"},
+            ],
+            "tracks": [],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("mounting_hole_screw_head_clearance",)))
+        self.assertEqual(r["stats"]["mounting_holes"], 1)
+        self.assertEqual(r["summary"]["by_check"]["mounting_hole_screw_head_clearance"]["ERROR"], 1)
+        self.assertEqual(r["findings"][0]["details"]["pad_id"], "p_u1")
+
+    def test_mounting_hole_single_side_and_component_body(self):
+        board = {
+            "units": "mm",
+            "mounting_holes": [
+                {"id": "MH_TOP", "x": 10.0, "y": 10.0, "drill_mm": 2.2, "screw_size": "M2", "sides": "top"},
+            ],
+            "pads": [
+                # Bottom-side SMD pad under top-only screw head -> NOT flagged
+                {**_pad("p_bot", "SIG_BOT", "Bottom", 11.5, 10.0, w=0.8, h=0.8), "comp": "R9", "num": "1"},
+            ],
+            "components": [
+                # Top-side tall cap body overlapping M2 head (Ø4.0 mm, R=2.0 mm) -> ERROR
+                {"ref": "C_BULK", "layer": "Top", "x": 13.0, "y": 10.0, "width": 3.0, "height": 3.0},
+            ],
+            "tracks": [],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("mounting_hole_screw_head_clearance",)))
+        self.assertEqual(r["summary"]["by_check"]["mounting_hole_screw_head_clearance"]["ERROR"], 1)
+        self.assertEqual(r["findings"][0]["details"]["kind"], "screw_head_component_collision")
+        self.assertEqual(r["findings"][0]["details"]["component"], "C_BULK")
+
 import math  # noqa: E402
 
 if __name__ == "__main__":
