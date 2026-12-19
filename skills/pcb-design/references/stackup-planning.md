@@ -17,9 +17,8 @@
 
 ## Required inputs
 
-Plan the stackup before ordinary placement, but treat both stackup and outline
-as provisional until the joint outline/stackup/floorplan gate in
-[constraint-planning.md](constraint-planning.md) closes. Record:
+Plan the stackup before ordinary placement, and keep both stackup and outline
+provisional until the joint outline/stackup/floorplan review closes. Record:
 
 - board outline, thickness, copper weight, finish, layer-count/cost targets,
   mechanical stiffness, warpage, thermal, isolation, and reliability needs;
@@ -40,8 +39,7 @@ interface generation or edge rate, isolation, current, or fabricator process
 could change the layer count, report a provisional range and the exact missing
 input instead of one numeric recommendation.
 
-Freeze the selected result with
-[stackup-decision-record.md](stackup-decision-record.md).
+Record the selected result directly in your project's layer-count decision block (below).
 
 ## Run the layer-count decision
 

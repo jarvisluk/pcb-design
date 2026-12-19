@@ -3,7 +3,7 @@
 
 Zero third-party dependencies (Python 3 standard library only). Reads an
 EDA-exported PCB JSON snapshot (tracks/lines, vias, pads, diffPairs, optional
-pours/planes) and runs eleven deterministic geometry and topology checks:
+pours/planes) and runs eighteen deterministic geometry and topology checks:
 
 1. closed_loop               -- Closed loops / redundant parallel branches (same-layer trace-only on ALL nets incl. GND/power; multi-layer via/pad loops on signal/diff-pair nets)
 2. bad_angle                 -- 90-degree, acute (<90 deg), and non-45-degree trace bends
@@ -16,6 +16,13 @@ pours/planes) and runs eleven deterministic geometry and topology checks:
 9. gnd_stitching_via_distance -- Distance from signal/high-speed/diff-pair vias to nearest GND return via (ERROR > 200 mil, WARN > 100 mil on HS/diff)
 10. single_layer_via_stub    -- Signal vias touching tracks on only one copper layer without an opposite-side pad
 11. power_plane_via_transition -- Optional (when pours/planes present): warn when diff-pair/high-speed vias transition onto a non-GND/mixed power layer
+12. micro_segment_staircase  -- Consecutive micro-segments (< max(1.5*W, 0.35 mm)) outside pad/via fanout
+13. diff_pair_skew           -- Physical P vs N length mismatch against protocol skew limits
+14. diff_pair_length_limit   -- Diff-pair leg total length against protocol max length limits
+15. via_pad_clearance        -- Ordinary signal via copper-to-pad clearance and unintentional via-in-pad
+16. via_dfm_limits           -- Via drill, outer diameter, annular ring, and thermal via drill DFM limits
+17. crystal_layout_check     -- Passive crystal/oscillator nets: 0 vias and short routed length
+18. sw_bst_via_check         -- Switching-power SW/BST nets: single-layer and 0 vias
 """
 
 from __future__ import annotations
@@ -47,6 +54,44 @@ ALL_CHECKS = (
     "gnd_stitching_via_distance",
     "single_layer_via_stub",
     "power_plane_via_transition",
+    "micro_segment_staircase",
+    "diff_pair_skew",
+    "diff_pair_length_limit",
+    "via_pad_clearance",
+    "via_dfm_limits",
+    "crystal_layout_check",
+    "sw_bst_via_check",
+)
+
+# Default protocol-aligned diff-pair skew & length limits (references/protocol-profiles.md)
+DEFAULT_DIFF_SKEW_RULES: tuple[tuple[str, re.Pattern[str], float], ...] = (
+    (
+        "usb3_pcie_sata_hdmi",
+        re.compile(r"(?:^|[_-])(?:SSTX|SSRX|TX[12]|RX[12]|PCIE|SATA|HDMI|TMDS|USB3)(?:$|[_-]|[PMN0-9])", re.IGNORECASE),
+        0.127,  # 5 mil
+    ),
+    (
+        "usb2",
+        re.compile(r"(?:^|[_-])(?:USB2|D_P|D_N|DP|DM)(?:$|[_-]|[0-9])", re.IGNORECASE),
+        1.27,  # 50 mil
+    ),
+)
+
+DEFAULT_DIFF_LENGTH_RULES: tuple[tuple[str, re.Pattern[str], float], ...] = (
+    ("hdmi", re.compile(r"(?:HDMI|TMDS)", re.IGNORECASE), 101.6),  # 4000 mil
+    ("usb3_pcie_sata", re.compile(r"(?:USB3|SSTX|SSRX|PCIE|SATA)", re.IGNORECASE), 139.7),  # 5500 mil
+    ("mipi", re.compile(r"(?:MIPI|CSI|DSI)", re.IGNORECASE), 254.0),  # 10 in
+    ("usb2", re.compile(r"(?:USB2|D_P|D_N|DP|DM)", re.IGNORECASE), 304.8),  # 12000 mil
+)
+
+CRYSTAL_NET_RE = re.compile(
+    r"(?:^|[_-])(?:XTAL|OSC|HSE|LSE|XIN|XOUT|X_IN|X_OUT)(?:$|[_-]|[0-9]|IN|OUT)",
+    re.IGNORECASE,
+)
+
+SW_BST_NET_RE = re.compile(
+    r"^(?:SW|LX|PHASE|BST|BOOT|BUCK_SW)\d*(?:[_-].*)?$",
+    re.IGNORECASE,
 )
 
 # Default protocol-aligned via count limits (TI SPRAAR7 / references/protocol-profiles.md)
@@ -198,6 +243,17 @@ class CheckConfig:
     gnd_stitch_error_mm: float = 5.08  # 200 mil baseline (TI SPRAAR7)
     gnd_stitch_hs_warn_mm: float = 2.54  # 100 mil HS/diff target
     gnd_stitch_exempt_patterns: list[str] = field(default_factory=list)
+    micro_seg_min_mm: float = 0.35
+    micro_seg_w_mult: float = 1.5
+    micro_seg_run_len: int = 2
+    diff_skew_max_mm: float | None = None
+    diff_length_max_mm: float | None = None
+    via_pad_clearance_mm: float = 0.15
+    min_via_drill_mm: float = 0.15
+    min_via_pad_mm: float = 0.25
+    min_annular_ring_mm: float = 0.10
+    max_thermal_via_drill_mm: float = 0.30
+    crystal_max_len_mm: float = 8.0
     report_info: bool = False
     enabled_checks: tuple[str, ...] = ALL_CHECKS
 
@@ -2089,6 +2145,440 @@ def check_power_plane_via_transition(
 
 
 # ---------------------------------------------------------------------------
+# Check 12: Consecutive micro-segments / staircase routing
+# ---------------------------------------------------------------------------
+
+def _pt_near_any_via(x: float, y: float, vias: list[Via], margin: float) -> bool:
+    for v in vias:
+        if math.hypot(x - v.x, y - v.y) <= v.diameter * 0.5 + margin:
+            return True
+    return False
+
+
+def check_micro_segment_staircase(
+    segments_by_net: dict[str, list[Segment]],
+    vias_by_net: dict[str, list[Via]],
+    pads_by_net: dict[str, list[Pad]],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+    min_run = max(2, config.micro_seg_run_len)
+
+    for net, net_segs in sorted(segments_by_net.items()):
+        if is_gnd_net(net):
+            continue
+        is_critical = is_high_speed_or_rf(net, diff_net_set)
+        net_pads = pads_by_net.get(net, [])
+        net_vias = vias_by_net.get(net, [])
+
+        by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in net_segs:
+            by_layer[s.layer].append(s)
+
+        for layer, layer_segs in sorted(by_layer.items()):
+            micros: list[Segment] = []
+            for s in layer_segs:
+                thresh = max(config.micro_seg_min_mm, config.micro_seg_w_mult * s.width)
+                if s.length >= thresh:
+                    continue
+                mx, my = 0.5 * (s.sx + s.ex), 0.5 * (s.sy + s.ey)
+                if _pt_near_pad(mx, my, layer, net_pads, config.pad_fanout_mm):
+                    continue
+                if _pt_near_any_via(mx, my, net_vias, config.pad_fanout_mm * 0.5):
+                    continue
+                micros.append(s)
+
+            if len(micros) < min_run:
+                continue
+
+            for group in _group_connected_segments(micros, snap):
+                if len(group) < min_run:
+                    continue
+                total_len = sum(s.length for s in group)
+                sev = "ERROR" if is_critical else "WARN"
+                findings.append(
+                    Finding(
+                        check="micro_segment_staircase",
+                        severity=sev,
+                        net=net,
+                        layer=layer,
+                        message=(
+                            f"Staircase/micro-segment run on net {net} layer {layer}: "
+                            f"{len(group)} consecutive segments (total {total_len:.2f} mm)"
+                        ),
+                        coords_mm=[
+                            _round_pt(group[0].sx, group[0].sy),
+                            _round_pt(group[-1].ex, group[-1].ey),
+                        ],
+                        details={
+                            "segment_count": len(group),
+                            "total_length_mm": round(total_len, 3),
+                            "segment_lengths_mm": [round(s.length, 3) for s in group[:12]],
+                            "segment_ids": [s.seg_id for s in group[:12]],
+                            "is_critical_net": is_critical,
+                        },
+                    )
+                )
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 13: Differential-pair physical length skew
+# ---------------------------------------------------------------------------
+
+def _match_diff_rule(name: str, rules: tuple[tuple[str, re.Pattern[str], float], ...]) -> tuple[float | None, str | None]:
+    for rule_name, pat, val in rules:
+        if pat.search(name):
+            return val, rule_name
+    return None, None
+
+
+def check_diff_pair_skew(
+    segments_by_net: dict[str, list[Segment]],
+    diff_pairs: list[DiffPair],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for dp in diff_pairs:
+        p_segs = segments_by_net.get(dp.pos_net, [])
+        n_segs = segments_by_net.get(dp.neg_net, [])
+        if not p_segs or not n_segs:
+            continue
+        p_len = sum(s.length for s in p_segs)
+        n_len = sum(s.length for s in n_segs)
+        skew = abs(p_len - n_len)
+
+        if config.diff_skew_max_mm is not None:
+            limit_mm, rule_name = config.diff_skew_max_mm, "cli_override"
+        else:
+            probe = f"{dp.name} {dp.pos_net} {dp.neg_net}"
+            limit_mm, rule_name = _match_diff_rule(probe, DEFAULT_DIFF_SKEW_RULES)
+            if limit_mm is None:
+                limit_mm, rule_name = 1.27, "default_50mil"
+
+        if skew > limit_mm + EPS:
+            findings.append(
+                Finding(
+                    check="diff_pair_skew",
+                    severity="ERROR",
+                    net=f"{dp.name} ({dp.pos_net}/{dp.neg_net})",
+                    layer="ALL",
+                    message=(
+                        f"Diff pair {dp.name} length skew {skew:.3f} mm ({skew / MIL_TO_MM:.1f} mil) "
+                        f"exceeds limit {limit_mm:.3f} mm ({limit_mm / MIL_TO_MM:.1f} mil, rule={rule_name}): "
+                        f"{dp.pos_net}={p_len:.2f} mm vs {dp.neg_net}={n_len:.2f} mm"
+                    ),
+                    details={
+                        "pair_name": dp.name,
+                        "pos_net": dp.pos_net,
+                        "neg_net": dp.neg_net,
+                        "pos_length_mm": round(p_len, 3),
+                        "neg_length_mm": round(n_len, 3),
+                        "skew_mm": round(skew, 4),
+                        "skew_mil": round(skew / MIL_TO_MM, 2),
+                        "limit_mm": limit_mm,
+                        "rule": rule_name,
+                    },
+                )
+            )
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 14: Differential-pair max routed length
+# ---------------------------------------------------------------------------
+
+def check_diff_pair_length_limit(
+    segments_by_net: dict[str, list[Segment]],
+    diff_pairs: list[DiffPair],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for dp in diff_pairs:
+        p_segs = segments_by_net.get(dp.pos_net, [])
+        n_segs = segments_by_net.get(dp.neg_net, [])
+        if not p_segs and not n_segs:
+            continue
+        p_len = sum(s.length for s in p_segs)
+        n_len = sum(s.length for s in n_segs)
+        max_len = max(p_len, n_len)
+
+        if config.diff_length_max_mm is not None:
+            limit_mm, rule_name = config.diff_length_max_mm, "cli_override"
+        else:
+            probe = f"{dp.name} {dp.pos_net} {dp.neg_net}"
+            limit_mm, rule_name = _match_diff_rule(probe, DEFAULT_DIFF_LENGTH_RULES)
+            if limit_mm is None:
+                continue
+
+        if max_len > limit_mm + EPS:
+            findings.append(
+                Finding(
+                    check="diff_pair_length_limit",
+                    severity="WARN",
+                    net=f"{dp.name} ({dp.pos_net}/{dp.neg_net})",
+                    layer="ALL",
+                    message=(
+                        f"Diff pair {dp.name} max leg length {max_len:.2f} mm ({max_len / MIL_TO_MM:.0f} mil) "
+                        f"exceeds protocol limit {limit_mm:.2f} mm ({limit_mm / MIL_TO_MM:.0f} mil, rule={rule_name})"
+                    ),
+                    details={
+                        "pair_name": dp.name,
+                        "pos_length_mm": round(p_len, 3),
+                        "neg_length_mm": round(n_len, 3),
+                        "max_length_mm": round(max_len, 3),
+                        "limit_mm": limit_mm,
+                        "rule": rule_name,
+                    },
+                )
+            )
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 15: Ordinary via copper-to-pad clearance & unintentional via-in-pad
+# ---------------------------------------------------------------------------
+
+def _circle_to_rect_edge_dist(cx: float, cy: float, r: float, px: float, py: float, pw: float, ph: float) -> float:
+    dx = max(abs(cx - px) - pw * 0.5, 0.0)
+    dy = max(abs(cy - py) - ph * 0.5, 0.0)
+    return math.hypot(dx, dy) - r
+
+
+def check_via_pad_clearance(
+    vias: list[Via],
+    pads: list[Pad],
+    config: CheckConfig,
+) -> list[Finding]:
+    if not vias or not pads:
+        return []
+    findings: list[Finding] = []
+    clr = config.via_pad_clearance_mm
+
+    for v in vias:
+        if is_gnd_net(v.net) or is_power_net(v.net, config.power_net_patterns):
+            continue
+        vr = v.diameter * 0.5
+        hr = v.hole * 0.5
+        for p in pads:
+            # Quick bbox reject
+            if (
+                abs(v.x - p.x) > p.width * 0.5 + vr + clr
+                or abs(v.y - p.y) > p.height * 0.5 + vr + clr
+            ):
+                continue
+            # Exempt intentional thermal-pad via arrays on same net
+            if (
+                v.net == p.net
+                and max(p.width, p.height) >= config.thermal_pad_min_dim_mm
+                and (p.width * p.height) >= (config.thermal_pad_min_dim_mm ** 2)
+            ):
+                continue
+            copper_gap = _circle_to_rect_edge_dist(v.x, v.y, vr, p.x, p.y, p.width, p.height)
+            if copper_gap >= clr - EPS:
+                continue
+            drill_gap = _circle_to_rect_edge_dist(v.x, v.y, hr, p.x, p.y, p.width, p.height)
+            same_net = v.net == p.net
+            pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else p.pad_id
+            if drill_gap < 0.0:
+                sev = "ERROR"
+                kind = "drill_in_pad" if same_net else "drill_intrusion_foreign_pad"
+            else:
+                sev = "WARN"
+                kind = "same_net_via_in_pad" if same_net else "via_to_pad_clearance"
+            findings.append(
+                Finding(
+                    check="via_pad_clearance",
+                    severity=sev,
+                    net=v.net,
+                    layer=p.layer,
+                    message=(
+                        f"{kind} for via {v.via_id} (net {v.net}) vs pad {pad_label} (net {p.net}): "
+                        f"copper gap {copper_gap:.3f} mm (< {clr:.2f} mm), drill gap {drill_gap:.3f} mm"
+                    ),
+                    coords_mm=[_round_pt(v.x, v.y), _round_pt(p.x, p.y)],
+                    details={
+                        "kind": kind,
+                        "via_id": v.via_id,
+                        "pad_id": p.pad_id,
+                        "pad_net": p.net,
+                        "same_net": same_net,
+                        "copper_gap_mm": round(copper_gap, 4),
+                        "drill_gap_mm": round(drill_gap, 4),
+                        "threshold_mm": clr,
+                    },
+                )
+            )
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 16: Via DFM limits (drill, pad, annular ring, thermal via drill)
+# ---------------------------------------------------------------------------
+
+def check_via_dfm_limits(
+    vias: list[Via],
+    pads_by_net: dict[str, list[Pad]],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for v in vias:
+        if v.hole > 0 and v.hole + EPS < config.min_via_drill_mm:
+            findings.append(
+                Finding(
+                    check="via_dfm_limits",
+                    severity="ERROR",
+                    net=v.net,
+                    layer=v.layer_span,
+                    message=(
+                        f"Via {v.via_id} drill {v.hole:.3f} mm < min {config.min_via_drill_mm:.2f} mm"
+                    ),
+                    coords_mm=[_round_pt(v.x, v.y)],
+                    details={"metric": "drill", "via_id": v.via_id, "value_mm": round(v.hole, 4), "min_mm": config.min_via_drill_mm},
+                )
+            )
+        if v.diameter > 0 and v.diameter + EPS < config.min_via_pad_mm:
+            findings.append(
+                Finding(
+                    check="via_dfm_limits",
+                    severity="ERROR",
+                    net=v.net,
+                    layer=v.layer_span,
+                    message=(
+                        f"Via {v.via_id} outer pad {v.diameter:.3f} mm < min {config.min_via_pad_mm:.2f} mm"
+                    ),
+                    coords_mm=[_round_pt(v.x, v.y)],
+                    details={"metric": "outer_diameter", "via_id": v.via_id, "value_mm": round(v.diameter, 4), "min_mm": config.min_via_pad_mm},
+                )
+            )
+        annular = 0.5 * (v.diameter - v.hole)
+        if v.diameter > 0 and v.hole > 0 and annular + EPS < config.min_annular_ring_mm:
+            findings.append(
+                Finding(
+                    check="via_dfm_limits",
+                    severity="ERROR",
+                    net=v.net,
+                    layer=v.layer_span,
+                    message=(
+                        f"Via {v.via_id} annular ring {annular:.3f} mm < min {config.min_annular_ring_mm:.2f} mm"
+                    ),
+                    coords_mm=[_round_pt(v.x, v.y)],
+                    details={"metric": "annular_ring", "via_id": v.via_id, "value_mm": round(annular, 4), "min_mm": config.min_annular_ring_mm},
+                )
+            )
+        if (
+            v.hole > config.max_thermal_via_drill_mm + EPS
+            and _via_on_thermal_pad(v, pads_by_net.get(v.net, []), config.thermal_pad_min_dim_mm)
+        ):
+            findings.append(
+                Finding(
+                    check="via_dfm_limits",
+                    severity="WARN",
+                    net=v.net,
+                    layer=v.layer_span,
+                    message=(
+                        f"Thermal-pad via {v.via_id} drill {v.hole:.3f} mm > {config.max_thermal_via_drill_mm:.2f} mm "
+                        f"(solder-wicking risk unless POFV filled/capped)"
+                    ),
+                    coords_mm=[_round_pt(v.x, v.y)],
+                    details={"metric": "thermal_via_drill", "via_id": v.via_id, "value_mm": round(v.hole, 4), "max_mm": config.max_thermal_via_drill_mm},
+                )
+            )
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 17: Passive crystal / oscillator layout (0 vias, short length)
+# ---------------------------------------------------------------------------
+
+def check_crystal_layout(
+    segments_by_net: dict[str, list[Segment]],
+    vias_by_net: dict[str, list[Via]],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    all_nets = sorted(set(segments_by_net.keys()) | set(vias_by_net.keys()))
+    for net in all_nets:
+        if is_gnd_net(net) or is_power_net(net, config.power_net_patterns):
+            continue
+        if not CRYSTAL_NET_RE.search(net):
+            continue
+        net_vias = vias_by_net.get(net, [])
+        if net_vias:
+            findings.append(
+                Finding(
+                    check="crystal_layout_check",
+                    severity="ERROR",
+                    net=net,
+                    layer="ALL",
+                    message=f"Crystal/oscillator net {net} has {len(net_vias)} via(s) (must be 0 vias)",
+                    coords_mm=[_round_pt(v.x, v.y) for v in net_vias[:12]],
+                    details={"kind": "crystal_via", "via_count": len(net_vias), "via_ids": [v.via_id for v in net_vias]},
+                )
+            )
+        net_segs = segments_by_net.get(net, [])
+        total_len = sum(s.length for s in net_segs)
+        if total_len > config.crystal_max_len_mm + EPS:
+            findings.append(
+                Finding(
+                    check="crystal_layout_check",
+                    severity="WARN",
+                    net=net,
+                    layer="ALL",
+                    message=(
+                        f"Crystal/oscillator net {net} total length {total_len:.2f} mm "
+                        f"> {config.crystal_max_len_mm:.2f} mm limit"
+                    ),
+                    details={"kind": "crystal_length", "total_length_mm": round(total_len, 3), "limit_mm": config.crystal_max_len_mm},
+                )
+            )
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 18: Switching-power SW / BST single-layer & zero-via check
+# ---------------------------------------------------------------------------
+
+def check_sw_bst_vias(
+    segments_by_net: dict[str, list[Segment]],
+    vias_by_net: dict[str, list[Via]],
+) -> list[Finding]:
+    findings: list[Finding] = []
+    all_nets = sorted(set(segments_by_net.keys()) | set(vias_by_net.keys()))
+    for net in all_nets:
+        if not SW_BST_NET_RE.match(net.strip()):
+            continue
+        net_vias = vias_by_net.get(net, [])
+        if net_vias:
+            findings.append(
+                Finding(
+                    check="sw_bst_via_check",
+                    severity="WARN",
+                    net=net,
+                    layer="ALL",
+                    message=f"Switching node/bootstrap net {net} has {len(net_vias)} via(s) (keep single-layer, 0 vias)",
+                    coords_mm=[_round_pt(v.x, v.y) for v in net_vias[:12]],
+                    details={"kind": "sw_bst_via", "via_count": len(net_vias), "via_ids": [v.via_id for v in net_vias]},
+                )
+            )
+        layers = sorted({s.layer for s in segments_by_net.get(net, [])})
+        if len(layers) > 1:
+            findings.append(
+                Finding(
+                    check="sw_bst_via_check",
+                    severity="WARN",
+                    net=net,
+                    layer=",".join(layers),
+                    message=f"Switching node/bootstrap net {net} spans multiple layers: {','.join(layers)}",
+                    details={"kind": "sw_bst_multilayer", "layers": layers},
+                )
+            )
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Orchestration & CLI
 # ---------------------------------------------------------------------------
 
@@ -2168,6 +2658,20 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
         findings.extend(
             check_power_plane_via_transition(segments_by_net, vias_by_net, pads_by_net, pours, diff_net_set, cfg)
         )
+    if "micro_segment_staircase" in enabled:
+        findings.extend(check_micro_segment_staircase(segments_by_net, vias_by_net, pads_by_net, diff_net_set, cfg))
+    if "diff_pair_skew" in enabled:
+        findings.extend(check_diff_pair_skew(segments_by_net, diff_pairs, cfg))
+    if "diff_pair_length_limit" in enabled:
+        findings.extend(check_diff_pair_length_limit(segments_by_net, diff_pairs, cfg))
+    if "via_pad_clearance" in enabled:
+        findings.extend(check_via_pad_clearance(vias, pads, cfg))
+    if "via_dfm_limits" in enabled:
+        findings.extend(check_via_dfm_limits(vias, pads_by_net, cfg))
+    if "crystal_layout_check" in enabled:
+        findings.extend(check_crystal_layout(segments_by_net, vias_by_net, cfg))
+    if "sw_bst_via_check" in enabled:
+        findings.extend(check_sw_bst_vias(segments_by_net, vias_by_net))
 
     by_check: dict[str, dict[str, int]] = {
         c: {"ERROR": 0, "WARN": 0, "INFO": 0} for c in ALL_CHECKS
@@ -2255,6 +2759,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gnd-stitch-error-mm", type=float, default=5.08, help="Max distance from signal via to nearest GND via before ERROR (default 5.08 mm / 200 mil)")
     p.add_argument("--gnd-stitch-hs-warn-mm", type=float, default=2.54, help="Max distance from HS/diff-pair via to nearest GND via before WARN (default 2.54 mm / 100 mil)")
     p.add_argument("--gnd-stitch-exempt-nets", default="", help="Comma-separated net glob patterns exempt from GND stitching via distance check")
+    p.add_argument("--micro-seg-min-mm", type=float, default=0.35, help="Min segment length floor for micro-segment staircase check (default 0.35 mm)")
+    p.add_argument("--micro-seg-w-mult", type=float, default=1.5, help="Width multiplier for micro-segment staircase check (default 1.5x W)")
+    p.add_argument("--micro-seg-run-len", type=int, default=2, help="Consecutive micro-segments before flagging (default 2)")
+    p.add_argument("--diff-skew-max-mm", type=float, default=None, help="Override max diff-pair P/N length skew in mm")
+    p.add_argument("--diff-length-max-mm", type=float, default=None, help="Override max diff-pair leg length in mm")
+    p.add_argument("--via-pad-clearance-mm", type=float, default=0.15, help="Min ordinary via copper-to-pad clearance in mm (default 0.15 mm)")
+    p.add_argument("--min-via-drill-mm", type=float, default=0.15, help="Min via finished drill in mm (default 0.15 mm)")
+    p.add_argument("--min-via-pad-mm", type=float, default=0.25, help="Min via outer pad diameter in mm (default 0.25 mm)")
+    p.add_argument("--min-annular-ring-mm", type=float, default=0.10, help="Min via annular ring in mm (default 0.10 mm)")
+    p.add_argument("--max-thermal-via-drill-mm", type=float, default=0.30, help="Max thermal-pad via drill before WARN (default 0.30 mm)")
+    p.add_argument("--crystal-max-len-mm", type=float, default=8.0, help="Max passive crystal net length before WARN (default 8.0 mm)")
     p.add_argument("--include-power-loops", action="store_true", help="Also check multi-layer via/pad-bridged loops on power nets")
     p.add_argument("--strict-power-loops", action="store_true", help="Promote GND/power same-layer trace-only loops from WARN to ERROR")
     p.add_argument("--max-print", type=int, default=50, help="Max findings printed in text mode (0 = all)")
@@ -2331,6 +2846,17 @@ def main(argv: list[str] | None = None) -> int:
         gnd_stitch_exempt_patterns=[
             x.strip() for x in args.gnd_stitch_exempt_nets.split(",") if x.strip()
         ],
+        micro_seg_min_mm=args.micro_seg_min_mm,
+        micro_seg_w_mult=args.micro_seg_w_mult,
+        micro_seg_run_len=args.micro_seg_run_len,
+        diff_skew_max_mm=args.diff_skew_max_mm,
+        diff_length_max_mm=args.diff_length_max_mm,
+        via_pad_clearance_mm=args.via_pad_clearance_mm,
+        min_via_drill_mm=args.min_via_drill_mm,
+        min_via_pad_mm=args.min_via_pad_mm,
+        min_annular_ring_mm=args.min_annular_ring_mm,
+        max_thermal_via_drill_mm=args.max_thermal_via_drill_mm,
+        crystal_max_len_mm=args.crystal_max_len_mm,
         report_info=args.report_info,
         enabled_checks=enabled,
         include_power_loops=args.include_power_loops,

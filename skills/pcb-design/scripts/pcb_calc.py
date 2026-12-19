@@ -362,6 +362,266 @@ def skin_depth(frequency_ghz: float, conductivity_s_per_m: float = 58e6) -> dict
     }
 
 
+def ipc2152_trace(
+    current_a: float | None = None,
+    width_mm: float | None = None,
+    temp_rise_c: float = 10.0,
+    thickness_mm: float = 0.035,
+    layer: str = "external",
+    adjacent_plane: bool = False,
+) -> dict:
+    """IPC-2221 baseline trace ampacity / width screening with IPC-2152 plane adjustment."""
+    if (current_a is None) == (width_mm is None):
+        raise ValueError("provide exactly one of current_a or width_mm")
+    if temp_rise_c <= 0 or thickness_mm <= 0:
+        raise ValueError("temp_rise_c and thickness_mm must be positive")
+    if layer not in ("external", "internal"):
+        raise ValueError("layer must be 'external' or 'internal'")
+
+    k = 0.048 if layer == "external" else 0.024
+    # IPC-2152: adjacent solid plane boosts external ampacity ~30-40% (use conservative 1.30x).
+    plane_factor = 1.30 if (adjacent_plane and layer == "external") else (1.15 if adjacent_plane else 1.0)
+    thickness_mil = thickness_mm / 0.0254
+
+    if current_a is not None:
+        if current_a <= 0:
+            raise ValueError("current_a must be positive")
+        effective_i = current_a / plane_factor
+        area_mil2 = (effective_i / (k * (temp_rise_c ** 0.44))) ** (1.0 / 0.725)
+        solved_w_mil = area_mil2 / thickness_mil
+        solved_w_mm = solved_w_mil * 0.0254
+        return {
+            "model": "ipc2221_with_ipc2152_plane_screening",
+            "evidence": "ANALYTICAL_ESTIMATE",
+            "mode": "solve_width",
+            "layer": layer,
+            "adjacent_plane": adjacent_plane,
+            "plane_factor": plane_factor,
+            "current_a": current_a,
+            "temp_rise_c": temp_rise_c,
+            "thickness_mm": thickness_mm,
+            "required_area_mil2": area_mil2,
+            "required_width_mm": solved_w_mm,
+            "required_width_mil": solved_w_mil,
+            "ti_rule_of_thumb_width_mm": current_a * 0.381,
+            "assumptions": [
+                "uses IPC-2221 k=0.048 (external) / 0.024 (internal) screening equation",
+                "IPC-2152 adjacent-plane multiplier is a conservative estimate (1.30x ext / 1.15x int)",
+                "add 15-20% design margin and verify against thermal simulation for high currents",
+            ],
+        }
+
+    assert width_mm is not None
+    if width_mm <= 0:
+        raise ValueError("width_mm must be positive")
+    width_mil = width_mm / 0.0254
+    area_mil2 = width_mil * thickness_mil
+    max_i = plane_factor * k * (temp_rise_c ** 0.44) * (area_mil2 ** 0.725)
+    return {
+        "model": "ipc2221_with_ipc2152_plane_screening",
+        "evidence": "ANALYTICAL_ESTIMATE",
+        "mode": "solve_current",
+        "layer": layer,
+        "adjacent_plane": adjacent_plane,
+        "plane_factor": plane_factor,
+        "width_mm": width_mm,
+        "width_mil": width_mil,
+        "temp_rise_c": temp_rise_c,
+        "thickness_mm": thickness_mm,
+        "cross_section_mil2": area_mil2,
+        "max_current_a": max_i,
+        "derated_current_a_80pct": max_i * 0.80,
+        "assumptions": [
+            "uses IPC-2221 k=0.048 (external) / 0.024 (internal) screening equation",
+            "IPC-2152 adjacent-plane multiplier is a conservative estimate (1.30x ext / 1.15x int)",
+            "derated_current_a_80pct applies a 20% engineering margin",
+        ],
+    }
+
+
+def via_current_estimate(
+    drill_mm: float,
+    plating_mm: float = 0.020,
+    temp_rise_c: float = 10.0,
+    current_a: float | None = None,
+) -> dict:
+    """Estimate plated-through-hole via current capacity using cylindrical barrel area."""
+    if drill_mm <= 0 or plating_mm <= 0 or temp_rise_c <= 0:
+        raise ValueError("drill_mm, plating_mm, and temp_rise_c must be positive")
+    if current_a is not None and current_a < 0:
+        raise ValueError("current_a must be nonnegative")
+
+    # Plated barrel cross-sectional area = pi * (d_drill + t_plating) * t_plating
+    area_mm2 = math.pi * (drill_mm + plating_mm) * plating_mm
+    area_mil2 = area_mm2 / (0.0254 ** 2)
+    max_i = 0.048 * (temp_rise_c ** 0.44) * (area_mil2 ** 0.725)
+    result = {
+        "model": "ipc2221_via_barrel_ampacity",
+        "evidence": "ANALYTICAL_ESTIMATE",
+        "drill_mm": drill_mm,
+        "plating_mm": plating_mm,
+        "temp_rise_c": temp_rise_c,
+        "barrel_area_mm2": area_mm2,
+        "barrel_area_mil2": area_mil2,
+        "max_current_per_via_a": max_i,
+        "derated_current_per_via_a_80pct": max_i * 0.80,
+        "assumptions": [
+            "IPC-6012 Class 2 default average wall plating is 0.020 mm (20 um)",
+            "uses IPC-2221 external conductor k=0.048 screening constant",
+            "compare against TI SNVA021 conservative rule of thumb (200 mA/via) for power transitions",
+        ],
+    }
+    if current_a is not None and current_a > 0:
+        result["requested_current_a"] = current_a
+        result["recommended_vias_ipc_80pct"] = max(1, math.ceil(current_a / (max_i * 0.80)))
+        result["recommended_vias_ti_200ma"] = max(1, math.ceil(current_a / 0.200))
+    return result
+
+
+def crystal_margin(
+    freq_mhz: float,
+    cl_pf: float,
+    c0_pf: float,
+    esr_ohm: float,
+    gm_ma_per_v: float,
+    cs_pf: float = 3.0,
+    r_ext_ohm: float = 0.0,
+    dl_max_uw: float | None = None,
+) -> dict:
+    """ST AN2867 crystal load-capacitor, gain-margin, and drive-level screening."""
+    if freq_mhz <= 0 or cl_pf <= 0 or esr_ohm <= 0 or gm_ma_per_v <= 0:
+        raise ValueError("freq_mhz, cl_pf, esr_ohm, and gm_ma_per_v must be positive")
+    if c0_pf < 0 or cs_pf < 0 or r_ext_ohm < 0:
+        raise ValueError("c0_pf, cs_pf, and r_ext_ohm must be nonnegative")
+    if cs_pf >= cl_pf:
+        raise ValueError("stray capacitance cs_pf must be smaller than cl_pf")
+    if dl_max_uw is not None and dl_max_uw <= 0:
+        raise ValueError("dl_max_uw must be positive")
+
+    f_hz = freq_mhz * 1e6
+    c_load_each_pf = 2.0 * (cl_pf - cs_pf)
+    c_tot_f = (c0_pf + cl_pf) * 1e-12
+    gm_crit_s = 4.0 * (esr_ohm + r_ext_ohm) * ((2.0 * math.pi * f_hz) ** 2) * (c_tot_f ** 2)
+    gm_crit_ma_per_v = gm_crit_s * 1e3
+    margin = gm_ma_per_v / gm_crit_ma_per_v
+    r_ext_initial_ohm = 1.0 / (2.0 * math.pi * f_hz * (c_load_each_pf * 1e-12))
+
+    result = {
+        "model": "st_an2867_crystal_screening",
+        "evidence": "ANALYTICAL_ESTIMATE",
+        "freq_mhz": freq_mhz,
+        "cl_pf": cl_pf,
+        "cs_pf": cs_pf,
+        "c_load_each_pf": c_load_each_pf,
+        "gm_ma_per_v": gm_ma_per_v,
+        "gm_crit_ma_per_v": gm_crit_ma_per_v,
+        "gain_margin": margin,
+        "gain_margin_pass": margin >= 5.0,
+        "r_ext_initial_ohm": r_ext_initial_ohm,
+        "assumptions": [
+            "CL1 = CL2 = 2 * (CL - Cs) assuming symmetric oscillator pins",
+            "ST AN2867 mandatory gain margin >= 5 for reliable startup across PVT",
+            "R_ext initial estimate should be verified by measuring drive level (set to 0 ohm if DL < DL_max)",
+        ],
+    }
+    if dl_max_uw is not None:
+        dl_max_w = dl_max_uw * 1e-6
+        iq_max_pp_ma = 2.0 * math.sqrt(2.0 * dl_max_w / esr_ohm) * 1e3
+        result["dl_max_uw"] = dl_max_uw
+        result["iq_max_pp_ma"] = iq_max_pp_ma
+    return result
+
+
+def pdn_target(
+    vdd_v: float,
+    i_transient_a: float,
+    ripple_pct: float = 5.0,
+    l_pkg_nh: float = 0.1,
+    esl_nh: float = 1.0,
+) -> dict:
+    """First-pass PDN target impedance, bulk C floor, and parallel MLCC estimate."""
+    if vdd_v <= 0 or i_transient_a <= 0 or ripple_pct <= 0 or l_pkg_nh <= 0 or esl_nh <= 0:
+        raise ValueError("all pdn-target parameters must be positive")
+
+    z_target_ohm = vdd_v * (ripple_pct / 100.0) / i_transient_a
+    c_bulk_min_uf = 160.0 / z_target_ohm
+    f_max_hz = z_target_ohm / (2.0 * math.pi * l_pkg_nh * 1e-9)
+    f_max_mhz = f_max_hz / 1e6
+    min_mlcc = max(1, math.ceil(2.0 * math.pi * f_max_hz * (esl_nh * 1e-9) / z_target_ohm))
+
+    return {
+        "model": "bogatin_intel_an574_pdn_target",
+        "evidence": "ANALYTICAL_ESTIMATE",
+        "vdd_v": vdd_v,
+        "i_transient_a": i_transient_a,
+        "ripple_pct": ripple_pct,
+        "z_target_ohm": z_target_ohm,
+        "c_bulk_min_uf": c_bulk_min_uf,
+        "f_max_mhz": f_max_mhz,
+        "min_parallel_mlcc_count": min_mlcc,
+        "assumptions": [
+            "bulk capacitance floor assumes 1 kHz regulator bandwidth: C_bulk > 160 uF / Z_target",
+            "effective board-PDN ceiling f_max = Z_target / (2 * pi * L_pkg)",
+            "verify anti-resonance peaks with PDN impedance simulation or VNA measurement",
+        ],
+    }
+
+
+def thermal_via_estimate(
+    p_diss_w: float,
+    theta_jc_c_per_w: float = 2.0,
+    t_ambient_c: float = 25.0,
+    t_j_max_c: float = 125.0,
+    num_vias: int | None = None,
+    theta_single_via: float = 261.0,
+) -> dict:
+    """TI SNVA419 / AN-2020 copper-area and thermal-via array screening."""
+    if p_diss_w <= 0 or theta_single_via <= 0:
+        raise ValueError("p_diss_w and theta_single_via must be positive")
+    if theta_jc_c_per_w < 0:
+        raise ValueError("theta_jc_c_per_w must be nonnegative")
+    if t_j_max_c <= t_ambient_c:
+        raise ValueError("t_j_max_c must be greater than t_ambient_c")
+    if num_vias is not None and num_vias <= 0:
+        raise ValueError("num_vias must be positive")
+
+    theta_ja_target = (t_j_max_c - t_ambient_c) / p_diss_w
+    delta_theta = theta_ja_target - theta_jc_c_per_w
+    area_rule_in2 = 2.37 * p_diss_w
+    area_target_in2 = (77.5 / delta_theta) if delta_theta > 0 else None
+
+    recommended_cu_oz = 1
+    if p_diss_w > 6.0:
+        recommended_cu_oz = 4
+    elif p_diss_w > 3.0:
+        recommended_cu_oz = 2
+
+    result = {
+        "model": "ti_snva419_thermal_screening",
+        "evidence": "ANALYTICAL_ESTIMATE",
+        "p_diss_w": p_diss_w,
+        "theta_jc_c_per_w": theta_jc_c_per_w,
+        "theta_ja_target_c_per_w": theta_ja_target,
+        "min_copper_area_in2_rule": area_rule_in2,
+        "min_copper_area_in2_target": area_target_in2,
+        "recommended_min_copper_oz": recommended_cu_oz,
+        "theta_single_via_c_per_w": theta_single_via,
+        "assumptions": [
+            "natural convection baseline (h = 0.001 W/(cm^2*C)), no forced airflow",
+            "default single thermal via: 0.30 mm (12 mil) drill, 65 mil length, 0.5 oz plating (261 C/W)",
+            "copper heat-spreading saturates above ~40 in^2 (258 cm^2)",
+        ],
+    }
+    if num_vias is not None:
+        theta_array = theta_single_via / num_vias
+        result["num_vias"] = num_vias
+        result["theta_via_array_c_per_w"] = theta_array
+        result["estimated_tj_from_via_only_c"] = t_ambient_c + p_diss_w * (theta_jc_c_per_w + theta_array)
+    if delta_theta > 0:
+        result["max_vias_to_beat_delta_theta"] = max(1, math.ceil(theta_single_via / delta_theta))
+    return result
+
+
 def rounded(value):
     if isinstance(value, float):
         if value != 0.0 and abs(value) < 1e-6:
@@ -442,6 +702,46 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("skin-depth")
     p.add_argument("--frequency-ghz", type=positive, required=True)
     p.add_argument("--conductivity-s-per-m", type=positive, default=58e6)
+
+    p = sub.add_parser("ipc2152")
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument("--current-a", type=positive)
+    group.add_argument("--width-mm", type=positive)
+    p.add_argument("--temp-rise-c", type=positive, default=10.0)
+    p.add_argument("--thickness-mm", type=positive, default=0.035)
+    p.add_argument("--layer", choices=("external", "internal"), default="external")
+    p.add_argument("--adjacent-plane", action="store_true")
+
+    p = sub.add_parser("via-current")
+    p.add_argument("--drill-mm", type=positive, required=True)
+    p.add_argument("--plating-mm", type=positive, default=0.020)
+    p.add_argument("--temp-rise-c", type=positive, default=10.0)
+    p.add_argument("--current-a", type=nonnegative)
+
+    p = sub.add_parser("crystal-margin")
+    p.add_argument("--freq-mhz", type=positive, required=True)
+    p.add_argument("--cl-pf", type=positive, required=True)
+    p.add_argument("--c0-pf", type=nonnegative, required=True)
+    p.add_argument("--esr-ohm", type=positive, required=True)
+    p.add_argument("--gm-ma-per-v", type=positive, required=True)
+    p.add_argument("--cs-pf", type=nonnegative, default=3.0)
+    p.add_argument("--r-ext-ohm", type=nonnegative, default=0.0)
+    p.add_argument("--dl-max-uw", type=positive)
+
+    p = sub.add_parser("pdn-target")
+    p.add_argument("--vdd-v", type=positive, required=True)
+    p.add_argument("--i-transient-a", type=positive, required=True)
+    p.add_argument("--ripple-pct", type=positive, default=5.0)
+    p.add_argument("--l-pkg-nh", type=positive, default=0.1)
+    p.add_argument("--esl-nh", type=positive, default=1.0)
+
+    p = sub.add_parser("thermal-via")
+    p.add_argument("--p-diss-w", type=positive, required=True)
+    p.add_argument("--theta-jc-c-per-w", type=nonnegative, default=2.0)
+    p.add_argument("--t-ambient-c", type=float, default=25.0)
+    p.add_argument("--t-j-max-c", type=float, default=125.0)
+    p.add_argument("--num-vias", type=int)
+    p.add_argument("--theta-single-via", type=positive, default=261.0)
     return parser
 
 
@@ -511,6 +811,50 @@ def main() -> int:
             )
         elif args.command == "skin-depth":
             result = skin_depth(args.frequency_ghz, args.conductivity_s_per_m)
+        elif args.command == "ipc2152":
+            result = ipc2152_trace(
+                current_a=args.current_a,
+                width_mm=args.width_mm,
+                temp_rise_c=args.temp_rise_c,
+                thickness_mm=args.thickness_mm,
+                layer=args.layer,
+                adjacent_plane=args.adjacent_plane,
+            )
+        elif args.command == "via-current":
+            result = via_current_estimate(
+                drill_mm=args.drill_mm,
+                plating_mm=args.plating_mm,
+                temp_rise_c=args.temp_rise_c,
+                current_a=args.current_a,
+            )
+        elif args.command == "crystal-margin":
+            result = crystal_margin(
+                freq_mhz=args.freq_mhz,
+                cl_pf=args.cl_pf,
+                c0_pf=args.c0_pf,
+                esr_ohm=args.esr_ohm,
+                gm_ma_per_v=args.gm_ma_per_v,
+                cs_pf=args.cs_pf,
+                r_ext_ohm=args.r_ext_ohm,
+                dl_max_uw=args.dl_max_uw,
+            )
+        elif args.command == "pdn-target":
+            result = pdn_target(
+                vdd_v=args.vdd_v,
+                i_transient_a=args.i_transient_a,
+                ripple_pct=args.ripple_pct,
+                l_pkg_nh=args.l_pkg_nh,
+                esl_nh=args.esl_nh,
+            )
+        elif args.command == "thermal-via":
+            result = thermal_via_estimate(
+                p_diss_w=args.p_diss_w,
+                theta_jc_c_per_w=args.theta_jc_c_per_w,
+                t_ambient_c=args.t_ambient_c,
+                t_j_max_c=args.t_j_max_c,
+                num_vias=args.num_vias,
+                theta_single_via=args.theta_single_via,
+            )
         else:
             raise AssertionError("unreachable")
     except ValueError as error:

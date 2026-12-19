@@ -29,24 +29,31 @@ skills/pcb-design/
 ├── SKILL.md                          # Compact entrypoint, tier routing & verification rules
 ├── agents/openai.yaml                # Agent metadata (Codex / OpenAI Agents)
 ├── scripts/
-│   ├── pcb_calc.py                   # Zero-dependency analytical PCB calculator
-│   └── pcb_geom_check.py             # Zero-dependency PCB geometry & topology audit gate
+│   ├── pcb_calc.py                   # Zero-dependency analytical PCB calculator (15 subcommands)
+│   ├── pcb_geom_check.py             # Zero-dependency PCB geometry & topology audit gate (18 checks)
+│   └── pcb_silkscreen_check.py       # Zero-dependency silkscreen overlap & DFM audit gate (5 checks)
 └── references/
-    ├── stackup-planning.md           # Layer stackups & plane assignment
-    ├── layout-rules.md               # Placement, routing, clearances, DFM/DFA & silkscreen
-    ├── power-layout.md               # Buck/boost/LDO/PMIC hot loops & thermal vias
-    ├── mixed-signal-layout.md        # Analog/digital partitioning & return paths
-    ├── impedance-and-vias.md         # Controlled impedance, diff pairs, return vias & stubs
-    ├── protocol-profiles.md          # USB 2.0/3.x, PCIe, HDMI, MIPI, Ethernet, SPI/I2C rules
-    ├── crystal-clock.md              # Passive crystal & oscillator loop discipline
     ├── bga-hdi.md                    # BGA escape routing, fanout & HDI microvias
+    ├── crystal-clock.md              # Passive crystal & oscillator loop discipline (ST AN2867)
+    ├── esd-protection.md             # ESD protection layout & packaging (IEC 61000-4-2)
+    ├── impedance-and-vias.md         # Controlled impedance, diff pairs, return vias & stubs
+    ├── layout-rules.md               # Placement, routing, clearances, DFM/DFA & visual QA
+    ├── manufacturing-dfm-ipc.md      # IPC-2221/2152/7351/6012 standards & reference fab limits
+    ├── mixed-signal-layout.md        # Analog/digital partitioning & return paths
     ├── onboard-antenna.md            # RF keepouts, 50-ohm feeds & matching networks
-    ├── pdn-emc.md                    # Power delivery network, decoupling & EMC/ESD
+    ├── pdn-emc.md                    # Power delivery network, decoupling & EMC/EMI
+    ├── power-layout.md               # Buck/boost/4-switch buck-boost/LDO/PMIC hot loops
+    ├── protocol-profiles.md          # USB 2.0/3.x, USB-C PD, PCIe, HDMI, MIPI, DDR4, Ethernet
+    ├── qfn-footprints-stencil.md     # QFN exposed pads, thermal vias & window-pane stencils
+    ├── schematic-review-checklists.md # Pre-layout schematic review checklists
     ├── screening-calculations.md     # Analytical screening guide & formula limits
-    └── sources.md                    # Authoritative IPC / TI / Intel / ADI references
+    ├── sources.md                    # Authoritative IPC / TI / Intel / ADI references
+    ├── stackup-planning.md           # Layer stackups & plane assignment
+    └── thermal-management.md         # Copper area, weight & thermal via arrays
 tests/
-├── pcb_calc_tests.py                 # Calculator unit tests with golden engineering vectors
-└── pcb_geom_check_tests.py           # Geometry & topology audit unit tests (6 defect classes + zero-FP)
+├── pcb_calc_tests.py                 # Calculator unit tests (golden vectors + new subcommands)
+├── pcb_geom_check_tests.py           # Geometry & topology audit unit tests (18 defect classes)
+└── pcb_silkscreen_check_tests.py     # Silkscreen overlap & DFM unit tests (5 defect classes)
 ```
 
 ## Installation
@@ -64,8 +71,8 @@ Or point your agent skill manager directly at `skills/pcb-design/SKILL.md`.
 
 ## Calculator Quick Start (`pcb_calc.py`)
 
-`pcb_calc.py` requires only Python 3 (zero third-party packages) and supports 10 subcommands:
-`microstrip`, `diff-microstrip`, `solve-microstrip`, `solve-diff-microstrip`, `stripline`, `diff-stripline`, `via`, `edge-screen`, `trace-dc`, and `skin-depth`.
+`pcb_calc.py` requires only Python 3 (zero third-party packages) and supports 15 subcommands:
+`microstrip`, `diff-microstrip`, `solve-microstrip`, `solve-diff-microstrip`, `stripline`, `diff-stripline`, `via`, `edge-screen`, `trace-dc`, `skin-depth`, `ipc2152`, `via-current`, `crystal-margin`, `pdn-target`, and `thermal-via`.
 
 ```bash
 # 1. Screen single-ended microstrip impedance (FR-4 er=4.1, h=0.18 mm, w=0.33 mm, 1 oz Cu)
@@ -80,11 +87,8 @@ python3 skills/pcb-design/scripts/pcb_calc.py trace-dc   --length-mm 50 --width-
 ## Development & Verification
 
 ```bash
-# Run calculator unit tests (12 golden-vector tests)
-python3 tests/pcb_calc_tests.py -v
-
-# Run geometry & topology audit unit tests (10 synthetic tests)
-python3 tests/pcb_geom_check_tests.py -v
+# Run all unit tests
+python3 -m unittest discover -s tests -p "*_tests.py" -v
 ```
 
 GitHub Actions (`.github/workflows/ci.yml`) automatically runs the unit test suite and verifies that `skills/pcb-design/` remains 100% free of vendor-specific EDA tool references.

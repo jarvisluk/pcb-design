@@ -569,6 +569,115 @@ class PcbGeomCheckTests(unittest.TestCase):
         self.assertEqual(r_pour["findings"][0]["severity"], "WARN")
         self.assertIn("+5V_SYS", r_pour["findings"][0]["details"]["power_pour_nets"])
 
+    # ------------------------------------------------------------------
+    # 12. Micro-segment staircase
+    # ------------------------------------------------------------------
+    def test_micro_segment_staircase_detection_and_fanout_exempt(self):
+        board = {
+            "units": "mm",
+            "diffPairs": [{"name": "USB", "positiveNet": "USB_DP", "negativeNet": "USB_DM"}],
+            "pads": [_pad("p1", "GPIO_OK", 1, 0, 0)],
+            "tracks": [
+                # Consecutive micro-segments far from pad on ordinary net -> WARN
+                _seg("m1", "GPIO_1", 1, 10.0, 0.0, 10.2, 0.0, 0.15),
+                _seg("m2", "GPIO_1", 1, 10.2, 0.0, 10.2, 0.2, 0.15),
+                _seg("m3", "GPIO_1", 1, 10.2, 0.2, 10.4, 0.2, 0.15),
+                # Consecutive micro-segments on diff-pair net -> ERROR
+                _seg("d1", "USB_DP", 1, 10.0, 5.0, 10.2, 5.0, 0.15),
+                _seg("d2", "USB_DP", 1, 10.2, 5.0, 10.4, 5.2, 0.15),
+                # Inside pad fanout zone -> EXEMPT
+                _seg("f1", "GPIO_OK", 1, 0.0, 0.0, 0.2, 0.0, 0.15),
+                _seg("f2", "GPIO_OK", 1, 0.2, 0.0, 0.2, 0.2, 0.15),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("micro_segment_staircase",)))
+        by_net = {f["net"]: f for f in r["findings"]}
+        self.assertEqual(by_net["GPIO_1"]["severity"], "WARN")
+        self.assertEqual(by_net["USB_DP"]["severity"], "ERROR")
+        self.assertNotIn("GPIO_OK", by_net)
+
+    # ------------------------------------------------------------------
+    # 13-14. Diff-pair skew & max length
+    # ------------------------------------------------------------------
+    def test_diff_pair_skew_and_length_limit(self):
+        board = {
+            "units": "mm",
+            "diffPairs": [
+                {"name": "USB3_TX", "positiveNet": "SSTX_P", "negativeNet": "SSTX_N"},
+                {"name": "USB2_OK", "positiveNet": "USB2_DP", "negativeNet": "USB2_DM"},
+                {"name": "HDMI_LONG", "positiveNet": "HDMI_TX0_P", "negativeNet": "HDMI_TX0_N"},
+            ],
+            "tracks": [
+                # USB3 skew = 0.5 mm (> 0.127 mm / 5 mil) -> ERROR
+                _seg("s1", "SSTX_P", 1, 0, 0, 10.0, 0, 0.15),
+                _seg("s2", "SSTX_N", 1, 0, 0.3, 10.5, 0.3, 0.15),
+                # USB2 skew = 0.5 mm (<= 1.27 mm / 50 mil) -> PASS
+                _seg("u1", "USB2_DP", 1, 0, 5, 10.0, 5, 0.15),
+                _seg("u2", "USB2_DM", 1, 0, 5.3, 10.5, 5.3, 0.15),
+                # HDMI leg = 120 mm (> 101.6 mm / 4000 mil) -> WARN length limit
+                _seg("h1", "HDMI_TX0_P", 1, 0, 10, 120.0, 10, 0.15),
+                _seg("h2", "HDMI_TX0_N", 1, 0, 10.3, 120.0, 10.3, 0.15),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("diff_pair_skew", "diff_pair_length_limit")))
+        skew_findings = [f for f in r["findings"] if f["check"] == "diff_pair_skew"]
+        len_findings = [f for f in r["findings"] if f["check"] == "diff_pair_length_limit"]
+        self.assertEqual(len(skew_findings), 1)
+        self.assertIn("USB3_TX", skew_findings[0]["net"])
+        self.assertEqual(len(len_findings), 1)
+        self.assertIn("HDMI_LONG", len_findings[0]["net"])
+
+    # ------------------------------------------------------------------
+    # 15-16. Via-to-pad clearance & via DFM limits
+    # ------------------------------------------------------------------
+    def test_via_pad_clearance_and_dfm_limits(self):
+        board = {
+            "units": "mm",
+            "pads": [
+                _pad("p_sig", "SIG_B", 1, 0, 0, 0.6, 0.6),
+                _pad("p_th", "SW_TH", 1, 20, 20, 3.0, 3.0),
+            ],
+            "vias": [
+                # Drill intrudes foreign pad -> ERROR
+                _via("v_bad", "SIG_A", 0.2, 0.0, d=0.5, hole=0.3),
+                # Too small drill + outer pad + annular ring -> ERROR
+                _via("v_small", "SIG_C", 10, 10, d=0.20, hole=0.10),
+                # Thermal-pad via drill > 0.30 mm -> WARN
+                _via("v_th", "SW_TH", 20, 20, d=0.60, hole=0.35),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("via_pad_clearance", "via_dfm_limits")))
+        vp = [f for f in r["findings"] if f["check"] == "via_pad_clearance"]
+        dfm = [f for f in r["findings"] if f["check"] == "via_dfm_limits"]
+        self.assertEqual(len(vp), 1)
+        self.assertEqual(vp[0]["severity"], "ERROR")
+        self.assertTrue(any(f["details"]["metric"] == "drill" for f in dfm))
+        self.assertTrue(any(f["details"]["metric"] == "outer_diameter" for f in dfm))
+        self.assertTrue(any(f["details"]["metric"] == "annular_ring" for f in dfm))
+        self.assertTrue(any(f["details"]["metric"] == "thermal_via_drill" and f["severity"] == "WARN" for f in dfm))
+
+    # ------------------------------------------------------------------
+    # 17-18. Crystal layout & SW/BST via/layer checks
+    # ------------------------------------------------------------------
+    def test_crystal_and_sw_bst_checks(self):
+        board = {
+            "units": "mm",
+            "tracks": [
+                _seg("x1", "XTAL_IN", 1, 0, 0, 12.0, 0, 0.15),
+                _seg("sw1", "SW_BUCK1", 1, 0, 5, 5, 5, 0.5),
+                _seg("sw2", "SW_BUCK1", 2, 5, 5, 8, 5, 0.5),
+            ],
+            "vias": [
+                _via("vx", "XTAL_IN", 6, 0),
+                _via("vsw", "SW_BUCK1", 5, 5),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("crystal_layout_check", "sw_bst_via_check")))
+        xtal = [f for f in r["findings"] if f["check"] == "crystal_layout_check"]
+        sw = [f for f in r["findings"] if f["check"] == "sw_bst_via_check"]
+        self.assertEqual({f["severity"] for f in xtal}, {"ERROR", "WARN"})
+        self.assertEqual({f["details"]["kind"] for f in sw}, {"sw_bst_via", "sw_bst_multilayer"})
+
 
 import math  # noqa: E402
 
