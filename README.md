@@ -32,7 +32,8 @@ skills/pcb-design/
 │   ├── pcb_calc.py                   # Zero-dependency analytical PCB calculator (15 subcommands)
 │   ├── pcb_geom_check.py             # Zero-dependency PCB geometry & topology audit gate (19 checks)
 │   ├── pcb_sch_check.py              # Zero-dependency schematic & proximity audit gate (5 checks)
-│   └── pcb_silkscreen_check.py       # Zero-dependency silkscreen overlap, ownership & DFM gate (8 checks)
+│   ├── pcb_silkscreen_check.py       # Zero-dependency silkscreen overlap, ownership & DFM gate (8 checks)
+│   └── pcb_antenna_check.py          # Zero-dependency onboard antenna keepout & RF feedline gate (8 checks)
 └── references/
     ├── bga-hdi.md                    # BGA escape routing, fanout & HDI microvias
     ├── crystal-clock.md              # Passive crystal & oscillator loop discipline (ST AN2867)
@@ -55,7 +56,8 @@ tests/
 ├── pcb_calc_tests.py                 # Calculator unit tests (golden vectors + new subcommands)
 ├── pcb_geom_check_tests.py           # Geometry & topology audit unit tests (19 defect classes)
 ├── pcb_sch_check_tests.py            # Schematic & proximity audit unit tests (5 checks)
-└── pcb_silkscreen_check_tests.py     # Silkscreen overlap, ownership & DFM unit tests (8 checks)
+├── pcb_silkscreen_check_tests.py     # Silkscreen overlap, ownership & DFM unit tests (8 checks)
+└── pcb_antenna_check_tests.py        # Antenna keepout & RF feedline unit tests (8 checks)
 ```
 
 ## Installation
@@ -100,9 +102,12 @@ python3 skills/pcb-design/scripts/pcb_geom_check.py board_export.json --only sam
 
 # Schematic & placement-proximity audit (pcb_* optional for pre-layout schematic-only runs)
 python3 skills/pcb-design/scripts/pcb_sch_check.py sch_export.json --out-json sch_report.json
+
+# Onboard antenna keepout & RF feedline audit (8 checks across all copper layers)
+python3 skills/pcb-design/scripts/pcb_antenna_check.py board_export.json --out-json antenna_report.json
 ```
 
-Key `pcb_geom_check.py` refinements: `trace_width_uniformity` ranks severe long neck-downs (`|delta_mm| * run_length_mm` descending) first; `closed_loop` Pass B detects 2-node via-bridged multi-layer power loops with narrow/wide branch mismatch (`parallel_power_width_mismatch_loop`, `WARN`, stitching arrays exempt) even when `--include-power-loops` is off; `via_dfm_limits` uses a default `--annular-ring-tol-mm 0.002` rounding epsilon so imperial-to-metric conversion (`0.0991 mm` vs `0.10 mm`) does not produce false ERRORs.
+Key `pcb_geom_check.py` refinements: `trace_width_uniformity` ranks severe long neck-downs (`|delta_mm| * run_length_mm` descending) first and supports guarded ordinary-signal via-fanout neckdown (`--via-neckdown-max-len-mm 1.5`, `0.0` default on power/HS, cross-via cumulative length cap, `0.75×` ratio floor) plus short `<= 0.8 mm` teardrop widening exemptions; `closed_loop` Pass B detects 2-node via-bridged multi-layer power loops with narrow/wide branch mismatch (`parallel_power_width_mismatch_loop`, `WARN`, stitching arrays exempt) even when `--include-power-loops` is off; `via_dfm_limits` uses a default `--annular-ring-tol-mm 0.002` rounding epsilon so imperial-to-metric conversion (`0.0991 mm` vs `0.10 mm`) does not produce false ERRORs.
 
 ## Development & Verification
 
