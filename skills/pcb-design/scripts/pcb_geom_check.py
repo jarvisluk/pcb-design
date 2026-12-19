@@ -65,6 +65,49 @@ ALL_CHECKS = (
     "same_net_overlap",
 )
 
+CHECK_GROUPS: dict[str, tuple[str, ...]] = {
+    "power": (
+        "trace_width_uniformity",
+        "closed_loop",
+        "sw_bst_via_check",
+        "power_plane_via_transition",
+        "same_net_overlap",
+    ),
+    "overlap": ("same_net_overlap",),
+    "diff_pair": (
+        "diff_pair_uncoupled",
+        "diff_pair_via_asymmetry",
+        "diff_pair_skew",
+        "diff_pair_length_limit",
+        "narrow_serpentine",
+    ),
+    "via": (
+        "close_redundant_via",
+        "diff_pair_via_asymmetry",
+        "signal_via_count_limit",
+        "gnd_stitching_via_distance",
+        "single_layer_via_stub",
+        "power_plane_via_transition",
+        "via_pad_clearance",
+        "via_dfm_limits",
+    ),
+    "dfm": (
+        "via_dfm_limits",
+        "via_pad_clearance",
+        "bad_angle",
+        "same_net_overlap",
+    ),
+    "geometry": (
+        "closed_loop",
+        "bad_angle",
+        "narrow_serpentine",
+        "trace_width_uniformity",
+        "micro_segment_staircase",
+        "same_net_overlap",
+    ),
+    "crystal": ("crystal_layout_check",),
+}
+
 # Default protocol-aligned diff-pair skew & length limits (references/protocol-profiles.md)
 DEFAULT_DIFF_SKEW_RULES: tuple[tuple[str, re.Pattern[str], float], ...] = (
     (
@@ -256,6 +299,7 @@ class CheckConfig:
     min_via_drill_mm: float = 0.15
     min_via_pad_mm: float = 0.25
     min_annular_ring_mm: float = 0.10
+    annular_ring_tol_mm: float = 0.002
     max_thermal_via_drill_mm: float = 0.30
     crystal_max_len_mm: float = 8.0
     report_info: bool = False
@@ -842,13 +886,14 @@ def check_closed_loops(
 
         # ------------------------------------------------------------------
         # Pass B: Multi-layer via-bridged / pad-bridged closed loops
-        # (Signal & diff-pair nets by default; excludes GND/power so pours
-        #  and stitching-via arrays linking across planes never false-alarm)
+        # (Signal & diff-pair nets by default; excludes GND so stitching
+        #  arrays never false-alarm. For power nets when --include-power-loops
+        #  is off, still detect 2-node via-bridged parallel power loops with
+        #  narrow/wide branch mismatch while keeping stitching arrays exempt.)
         # ------------------------------------------------------------------
         if net_is_gnd:
             continue
-        if net_is_pwr and not config.include_power_loops:
-            continue
+        pwr_mismatch_only = net_is_pwr and not config.include_power_loops
 
         net_segs: list[Segment] = []
         for layer_segs in split_by_layer.values():
@@ -897,12 +942,15 @@ def check_closed_loops(
         ensure_uf()
 
         # Connect nodes across layers at via locations
+        via_bridge_roots_raw: list[int] = []
         for via in vias_by_net.get(net, []):
             via_tol = max(snap * 2.0, via.diameter * 0.5)
             matched: list[int] = []
             for nid, (_, nx, ny) in enumerate(node_coords):
                 if math.hypot(nx - via.x, ny - via.y) <= via_tol:
                     matched.append(nid)
+            if len(matched) >= 2:
+                via_bridge_roots_raw.append(matched[0])
             for other in matched[1:]:
                 union(matched[0], other)
 
@@ -919,12 +967,36 @@ def check_closed_loops(
             for other in matched[1:]:
                 union(matched[0], other)
 
+        via_bridge_roots = {find(nid) for nid in via_bridge_roots_raw}
         edges_list: list[tuple[int, int, Segment]] = []
         for u, v, s in raw_edges:
             ru, rv = find(u), find(v)
             if ru == rv:
                 continue
             edges_list.append((ru, rv, s))
+
+        # Precompute connected-component via-bridge counts so 3+-via stitching meshes stay exempt
+        comp_parent: dict[int, int] = {}
+
+        def comp_find(x: int) -> int:
+            comp_parent.setdefault(x, x)
+            while comp_parent[x] != x:
+                comp_parent[x] = comp_parent[comp_parent[x]]
+                x = comp_parent[x]
+            return x
+
+        for ru, rv, _ in edges_list:
+            ra, rb = comp_find(ru), comp_find(rv)
+            if ra != rb:
+                comp_parent[rb] = ra
+
+        bridges_by_comp: dict[int, set[int]] = defaultdict(set)
+        for br in via_bridge_roots:
+            bridges_by_comp[comp_find(br)].add(br)
+
+        # Compute length-weighted nominal width for power net mismatch check
+        net_valid_segs = [s for s in raw_segs if s.width > 0]
+        pwr_nominal_w = _weighted_median_width(net_valid_segs) if (pwr_mismatch_only and net_valid_segs) else 0.0
 
         for cycle_segs, coords, perimeter in _extract_fundamental_cycles(
             edges_list, node_coords, config.min_loop_perimeter_mm
@@ -938,6 +1010,75 @@ def check_closed_loops(
                 prev <= seg_set or seg_set <= prev for prev in same_layer_cycle_seg_sets
             ):
                 continue
+
+            if pwr_mismatch_only:
+                # Only flag 2-node via-bridged multi-layer parallel power loops
+                # with a narrow/wide branch width mismatch (stitching arrays stay exempt).
+                if len(cycle_layers) < 2:
+                    continue
+                # Find unique union-find roots touching via bridges in this cycle
+                cycle_seg_ids = seg_set
+                cycle_roots: set[int] = set()
+                for ru, rv, s in edges_list:
+                    if s.seg_id in cycle_seg_ids:
+                        cycle_roots.add(ru)
+                        cycle_roots.add(rv)
+                bridge_roots_in_cycle = cycle_roots & via_bridge_roots
+                if len(bridge_roots_in_cycle) != 2:
+                    continue
+                comp_id = comp_find(next(iter(bridge_roots_in_cycle)))
+                if len(bridges_by_comp.get(comp_id, set())) > 2:
+                    continue
+                # Group cycle segments by layer and compare branch widths
+                by_layer_w: dict[str, list[Segment]] = defaultdict(list)
+                for cs in cycle_segs:
+                    if cs.width > 0:
+                        by_layer_w[cs.layer].append(cs)
+                if len(by_layer_w) < 2:
+                    continue
+                branch_min_w: dict[str, float] = {
+                    ly: min(s.width for s in lsegs) for ly, lsegs in by_layer_w.items()
+                }
+                branch_avg_w: dict[str, float] = {
+                    ly: sum(s.width * s.length for s in lsegs) / max(sum(s.length for s in lsegs), 1e-9)
+                    for ly, lsegs in by_layer_w.items()
+                }
+                w_min = min(branch_min_w.values())
+                w_max = max(branch_avg_w.values())
+                below_ratio = w_max > 0 and w_min < 0.85 * w_max
+                below_nominal = pwr_nominal_w > 0 and (w_min + config.width_tol_mm < pwr_nominal_w)
+                if not (below_ratio or below_nominal):
+                    continue
+                findings.append(
+                    Finding(
+                        check="closed_loop",
+                        severity="WARN",
+                        net=net,
+                        layer=",".join(cycle_layers),
+                        message=(
+                            f"Parallel power width mismatch loop on {net} "
+                            f"(layers {','.join(cycle_layers)}, min branch {w_min:.3f} mm vs "
+                            f"max branch {w_max:.3f} mm, nominal {pwr_nominal_w:.3f} mm, "
+                            f"perimeter {perimeter:.2f} mm)"
+                        ),
+                        coords_mm=coords[:12],
+                        details={
+                            "loop_type": "parallel_power_width_mismatch_loop",
+                            "net_class": net_class,
+                            "segment_count": len(cycle_segs),
+                            "perimeter_mm": round(perimeter, 3),
+                            "layers": cycle_layers,
+                            "min_branch_width_mm": round(w_min, 4),
+                            "max_branch_width_mm": round(w_max, 4),
+                            "nominal_width_mm": round(pwr_nominal_w, 4),
+                            "width_ratio": round(w_min / max(w_max, 1e-9), 4),
+                            "branch_min_widths_mm": {k: round(v, 4) for k, v in sorted(branch_min_w.items())},
+                            "segment_ids": [cs.seg_id for cs in cycle_segs[:12]],
+                        },
+                    )
+                )
+                continue
+
             findings.append(
                 Finding(
                     check="closed_loop",
@@ -1597,6 +1738,7 @@ def check_trace_width_uniformity(
                                 "segment_width_mm": round(w_val, 4),
                                 "delta_mm": round(w_val - nominal_w, 4),
                                 "run_length_mm": round(run_len, 3),
+                                "severity_score": round(abs(w_val - nominal_w) * run_len, 4),
                                 "segment_count": len(run),
                                 "segment_ids": [s.seg_id for s in run[:12]],
                                 "explicit_min_width_mm": explicit_min_w,
@@ -1604,6 +1746,14 @@ def check_trace_width_uniformity(
                         )
                     )
 
+    # Rank severe long neck-downs (|delta_mm| * run_length_mm) at the top.
+    findings.sort(
+        key=lambda f: (
+            -(abs(float(f.details.get("delta_mm", 0.0))) * float(f.details.get("run_length_mm", 0.0))),
+            {"ERROR": 0, "WARN": 1, "INFO": 2}.get(f.severity, 3),
+            f.net,
+        )
+    )
     return findings
 
 
@@ -2463,7 +2613,7 @@ def check_via_dfm_limits(
                 )
             )
         annular = 0.5 * (v.diameter - v.hole)
-        if v.diameter > 0 and v.hole > 0 and annular + EPS < config.min_annular_ring_mm:
+        if v.diameter > 0 and v.hole > 0 and annular + config.annular_ring_tol_mm < config.min_annular_ring_mm:
             findings.append(
                 Finding(
                     check="via_dfm_limits",
@@ -2872,10 +3022,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("input", help="Path to PCB export JSON file (or '-' for stdin)")
     p.add_argument("--units", choices=("auto", "mm", "mil"), default="auto")
-    p.add_argument("--json", action="store_true", help="Output machine-readable JSON report")
+    p.add_argument("--json", action="store_true", help="Output full untruncated machine-readable JSON report to stdout")
+    p.add_argument("--out-json", default=None, help="Write full untruncated JSON report to this file path")
     p.add_argument("--fail-on-warn", action="store_true", help="Exit non-zero on WARN as well as ERROR")
     p.add_argument("--report-info", action="store_true", help="Include INFO/exempt items in report")
     p.add_argument("--checks", default=",".join(ALL_CHECKS), help="Comma-separated checks to run")
+    p.add_argument("--group", default="", help=f"Comma-separated check groups to run ({', '.join(CHECK_GROUPS.keys())})")
+    p.add_argument("--only", default="", help="Comma-separated exact check names to run (overrides --checks)")
     p.add_argument("--angle-tol-deg", type=float, default=2.0)
     p.add_argument("--strict-angles", action="store_true")
     p.add_argument("--pad-fanout-mm", type=float, default=1.5)
@@ -2909,15 +3062,39 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-via-drill-mm", type=float, default=0.15, help="Min via finished drill in mm (default 0.15 mm)")
     p.add_argument("--min-via-pad-mm", type=float, default=0.25, help="Min via outer pad diameter in mm (default 0.25 mm)")
     p.add_argument("--min-annular-ring-mm", type=float, default=0.10, help="Min via annular ring in mm (default 0.10 mm)")
+    p.add_argument("--annular-ring-tol-mm", type=float, default=0.002, help="Rounding tolerance for annular ring check in mm (default 0.002 mm to avoid false ERRORs on imperial-to-metric rounding)")
     p.add_argument("--max-thermal-via-drill-mm", type=float, default=0.30, help="Max thermal-pad via drill before WARN (default 0.30 mm)")
     p.add_argument("--crystal-max-len-mm", type=float, default=8.0, help="Max passive crystal net length before WARN (default 8.0 mm)")
     p.add_argument("--include-power-loops", action="store_true", help="Also check multi-layer via/pad-bridged loops on power nets")
     p.add_argument("--strict-power-loops", action="store_true", help="Promote GND/power same-layer trace-only loops from WARN to ERROR")
-    p.add_argument("--max-print", type=int, default=50, help="Max findings printed in text mode (0 = all)")
+    p.add_argument("--max-per-check", type=int, default=5, help="Max findings printed per check in grouped text mode (default 5; 0 = unlimited)")
+    p.add_argument("--max-print", type=int, default=0, help="Legacy flat global cap in text mode (default 0 = disabled, use grouped --max-per-check)")
     return p
 
 
-def format_text_report(report: dict[str, Any], max_print: int = 50) -> str:
+def _finding_sort_key(f: dict[str, Any]) -> tuple[int, int, float, str]:
+    sev_rank = {"ERROR": 0, "WARN": 1, "INFO": 2}.get(f.get("severity", ""), 3)
+    is_pwr_width = (
+        f.get("check") == "trace_width_uniformity"
+        and f.get("details", {}).get("net_class") == "power"
+    )
+    if sev_rank == 0 and is_pwr_width:
+        sub_rank = 0
+    elif sev_rank == 0 and f.get("check") == "same_net_overlap":
+        sub_rank = 1
+    elif sev_rank == 0:
+        sub_rank = 2
+    else:
+        sub_rank = 3
+    details = f.get("details") or {}
+    if f.get("check") == "trace_width_uniformity":
+        impact = abs(float(details.get("delta_mm", 0.0))) * float(details.get("run_length_mm", 0.0))
+    else:
+        impact = 0.0
+    return (sev_rank, sub_rank, -impact, f.get("check", ""))
+
+
+def format_text_report(report: dict[str, Any], max_print: int = 0, max_per_check: int = 5) -> str:
     stats = report["stats"]
     totals = report["summary"]["totals"]
     lines = [
@@ -2936,30 +3113,45 @@ def format_text_report(report: dict[str, Any], max_print: int = 50) -> str:
 
     findings = report["findings"]
     if findings:
-        def _text_priority(f: dict[str, Any]) -> tuple[int, int, str]:
-            sev_rank = {"ERROR": 0, "WARN": 1, "INFO": 2}.get(f.get("severity", ""), 3)
-            is_pwr_width = (
-                f.get("check") == "trace_width_uniformity"
-                and f.get("details", {}).get("net_class") == "power"
-            )
-            if sev_rank == 0 and is_pwr_width:
-                sub_rank = 0
-            elif sev_rank == 0 and f.get("check") == "same_net_overlap":
-                sub_rank = 1
-            elif sev_rank == 0:
-                sub_rank = 2
-            else:
-                sub_rank = 3
-            return (sev_rank, sub_rank, f.get("check", ""))
+        if max_print > 0:
+            ordered = sorted(findings, key=_finding_sort_key)
+            lines.append("")
+            shown = ordered[:max_print]
+            lines.append(f"Findings ({len(shown)}/{len(findings)} shown):")
+            for f in shown:
+                lines.append(f"  [{f['severity']}] [{f['check']}] {f['message']}")
+            if len(findings) > max_print:
+                lines.append(
+                    f"  ... ({len(findings) - max_print} more findings; pass --max-print 0, --max-per-check 0, or --out-json <path>)"
+                )
+        else:
+            grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for f in findings:
+                grouped[f.get("check", "unknown")].append(f)
 
-        ordered = sorted(findings, key=_text_priority)
-        lines.append("")
-        shown = ordered if max_print <= 0 else ordered[:max_print]
-        lines.append(f"Findings ({len(shown)}/{len(findings)} shown):")
-        for f in shown:
-            lines.append(f"  [{f['severity']}] [{f['check']}] {f['message']}")
-        if max_print > 0 and len(findings) > max_print:
-            lines.append(f"  ... ({len(findings) - max_print} more findings; pass --max-print 0 or --json)")
+            def _group_order(item: tuple[str, list[dict[str, Any]]]) -> tuple[int, int, str]:
+                cname, flist = item
+                has_err = any(f.get("severity") == "ERROR" for f in flist)
+                has_warn = any(f.get("severity") == "WARN" for f in flist)
+                return (0 if has_err else (1 if has_warn else 2), 0 if cname == "trace_width_uniformity" else 1, cname)
+
+            total_shown = 0
+            section_lines: list[str] = []
+            for cname, flist in sorted(grouped.items(), key=_group_order):
+                ordered_group = sorted(flist, key=_finding_sort_key)
+                shown_group = ordered_group if max_per_check <= 0 else ordered_group[:max_per_check]
+                total_shown += len(shown_group)
+                section_lines.append(f"  [{cname}] ({len(shown_group)}/{len(flist)} shown):")
+                for f in shown_group:
+                    section_lines.append(f"    [{f['severity']}] [{f['check']}] {f['message']}")
+                if max_per_check > 0 and len(flist) > max_per_check:
+                    section_lines.append(
+                        f"    ... ({len(flist) - max_per_check} more in {cname}; pass --max-per-check 0 or --out-json <path>)"
+                    )
+
+            lines.append("")
+            lines.append(f"Findings by check ({total_shown}/{len(findings)} shown):")
+            lines.extend(section_lines)
     return "\n".join(lines)
 
 
@@ -2970,11 +3162,33 @@ def main(argv: list[str] | None = None) -> int:
     else:
         raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
 
-    enabled = tuple(c.strip() for c in args.checks.split(",") if c.strip())
-    unknown = [c for c in enabled if c not in ALL_CHECKS]
-    if unknown:
-        print(f"Unknown check(s): {', '.join(unknown)}", file=sys.stderr)
-        return 2
+    selected: list[str] = []
+    if args.group.strip() or args.only.strip():
+        if args.group.strip():
+            for g in (x.strip() for x in args.group.split(",") if x.strip()):
+                if g not in CHECK_GROUPS:
+                    print(
+                        f"Unknown group(s): {g} (valid: {', '.join(CHECK_GROUPS.keys())})",
+                        file=sys.stderr,
+                    )
+                    return 2
+                for c in CHECK_GROUPS[g]:
+                    if c not in selected:
+                        selected.append(c)
+        if args.only.strip():
+            for c in (x.strip() for x in args.only.split(",") if x.strip()):
+                if c not in ALL_CHECKS:
+                    print(f"Unknown check(s): {c}", file=sys.stderr)
+                    return 2
+                if c not in selected:
+                    selected.append(c)
+        enabled = tuple(selected)
+    else:
+        enabled = tuple(c.strip() for c in args.checks.split(",") if c.strip())
+        unknown = [c for c in enabled if c not in ALL_CHECKS]
+        if unknown:
+            print(f"Unknown check(s): {', '.join(unknown)}", file=sys.stderr)
+            return 2
 
     cfg = CheckConfig(
         units=args.units,
@@ -3015,6 +3229,7 @@ def main(argv: list[str] | None = None) -> int:
         min_via_drill_mm=args.min_via_drill_mm,
         min_via_pad_mm=args.min_via_pad_mm,
         min_annular_ring_mm=args.min_annular_ring_mm,
+        annular_ring_tol_mm=args.annular_ring_tol_mm,
         max_thermal_via_drill_mm=args.max_thermal_via_drill_mm,
         crystal_max_len_mm=args.crystal_max_len_mm,
         report_info=args.report_info,
@@ -3024,10 +3239,15 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     report = run_audit(raw, cfg)
+    json_payload = json.dumps(report, ensure_ascii=False, indent=2)
+    if args.out_json:
+        out_path = Path(args.out_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json_payload + "\n", encoding="utf-8")
     if args.json:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        print(json_payload)
     else:
-        print(format_text_report(report, max_print=args.max_print))
+        print(format_text_report(report, max_print=args.max_print, max_per_check=args.max_per_check))
 
     if report["summary"]["totals"]["ERROR"] > 0:
         return 1

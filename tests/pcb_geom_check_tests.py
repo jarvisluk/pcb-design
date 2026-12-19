@@ -784,6 +784,173 @@ class PcbGeomCheckTests(unittest.TestCase):
         first_finding_line = [ln for ln in txt.splitlines() if ln.strip().startswith("[")][0]
         self.assertIn("critical power neckdown", first_finding_line)
 
+    # ------------------------------------------------------------------
+    # 20. Grouped output never hides a category + --out-json + --only/--group
+    # ------------------------------------------------------------------
+    def test_grouped_output_never_hides_category_and_out_json(self):
+        findings = [
+            {
+                "check": "bad_angle",
+                "severity": "WARN",
+                "net": f"SIG_{i}",
+                "layer": "1",
+                "message": f"angle warn {i}",
+                "coords_mm": [],
+                "details": {},
+            }
+            for i in range(60)
+        ]
+        findings.append(
+            {
+                "check": "same_net_overlap",
+                "severity": "ERROR",
+                "net": "+5V_SYS",
+                "layer": "1",
+                "message": "subsumed narrow trace",
+                "coords_mm": [],
+                "details": {"kind": "subsumed_narrow_under_wide"},
+            }
+        )
+        report = {
+            "units_detected": "mm",
+            "stats": {"tracks": 61, "vias": 0, "pads": 0, "diff_pairs": 0, "nets": 61},
+            "summary": {
+                "totals": {"ERROR": 1, "WARN": 60, "INFO": 0},
+                "by_check": {
+                    "bad_angle": {"ERROR": 0, "WARN": 60, "INFO": 0},
+                    "same_net_overlap": {"ERROR": 1, "WARN": 0, "INFO": 0},
+                },
+                "passed": False,
+            },
+            "findings": findings,
+        }
+        txt = gc.format_text_report(report, max_print=0, max_per_check=3)
+        self.assertIn("[same_net_overlap] (1/1 shown):", txt)
+        self.assertIn("[bad_angle] (3/60 shown):", txt)
+        self.assertIn("... (57 more in bad_angle;", txt)
+
+        # CLI --out-json writes full untruncated JSON and --only/--group filter properly
+        board = {
+            "units": "mm",
+            "tracks": [
+                _seg("p_wide", "+5V_SYS", 1, 0, 0, 10, 0, 0.80),
+                _seg("p_narrow", "+5V_SYS", 1, 2, 0.1, 6, 0.1, 0.20),
+                _seg("a1", "LED_CTRL", 1, 0, 5, 5, 5, 0.15),
+                _seg("a2", "LED_CTRL", 1, 5, 5, 5, 10, 0.15),
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            in_path = Path(tmp) / "board.json"
+            out_path = Path(tmp) / "out.json"
+            in_path.write_text(json.dumps(board), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), str(in_path), "--group", "overlap", "--out-json", str(out_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            saved = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["summary"]["by_check"]["same_net_overlap"]["ERROR"], 1)
+            self.assertEqual(saved["summary"]["by_check"]["bad_angle"]["WARN"], 0)
+
+            proc_only = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), str(in_path), "--only", "bad_angle"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_only.returncode, 0)
+            self.assertIn("[bad_angle] (1/1 shown):", proc_only.stdout)
+            self.assertNotIn("[same_net_overlap] (", proc_only.stdout)
+
+            proc_bad = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), str(in_path), "--group", "nonexistent"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_bad.returncode, 2)
+
+    # ------------------------------------------------------------------
+    # 21. trace_width_uniformity severity ranking (|delta_mm| * run_length_mm)
+    # ------------------------------------------------------------------
+    def test_trace_width_uniformity_ranks_by_delta_times_length(self):
+        board = {
+            "units": "mm",
+            "tracks": [
+                # +5V_SYS: nominal 0.381 mm, long severe neck-down 0.269 mm x 5.10 mm (score ~ 0.5712)
+                _seg("p5_main", "+5V_SYS", 1, 0, 0, 20, 0, 0.381),
+                _seg("p5_neck", "+5V_SYS", 1, 20, 0, 25.10, 0, 0.269),
+                # +3V3: nominal 0.381 mm, short neck-down 0.269 mm x 1.00 mm (score ~ 0.112)
+                _seg("p3_main", "+3V3", 1, 0, 5, 20, 5, 0.381),
+                _seg("p3_neck", "+3V3", 1, 20, 5, 21.00, 5, 0.269),
+                # SIG_SHORT: nominal 0.20 mm, wide jump 0.50 mm x 0.50 mm (score ~ 0.15)
+                _seg("s_main", "SIG_SHORT", 1, 0, 10, 20, 10, 0.20),
+                _seg("s_jump", "SIG_SHORT", 1, 20, 10, 20.50, 10, 0.50),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("trace_width_uniformity",)))
+        self.assertEqual(r["findings"][0]["net"], "+5V_SYS")
+        self.assertGreater(
+            r["findings"][0]["details"]["severity_score"],
+            r["findings"][1]["details"]["severity_score"],
+        )
+
+    # ------------------------------------------------------------------
+    # 22. Multi-layer narrow/wide parallel power bridge (closed_loop Pass B)
+    # ------------------------------------------------------------------
+    def test_parallel_power_width_mismatch_loop_and_exemptions(self):
+        board = {
+            "units": "mm",
+            "tracks": [
+                # +5V_SYS: 2-node via-bridged loop with wide L1 (0.50 mm) and narrow L2 (0.25 mm) -> WARN
+                _seg("w1", "+5V_SYS", 1, 0, 0, 10, 0, 0.50),
+                _seg("n1", "+5V_SYS", 2, 0, 0, 10, 0, 0.25),
+                # +3V3: 2-node via-bridged loop with balanced widths (0.50 mm vs 0.48 mm, ratio 0.96 >= 0.85) -> EXEMPT
+                _seg("b1", "+3V3", 1, 0, 10, 10, 10, 0.50),
+                _seg("b2", "+3V3", 2, 0, 10, 10, 10, 0.48),
+                # +1V8: 3-via stitching mesh across layers -> EXEMPT
+                _seg("m1", "+1V8", 1, 0, 20, 5, 20, 0.50),
+                _seg("m2", "+1V8", 1, 5, 20, 10, 20, 0.50),
+                _seg("m3", "+1V8", 2, 0, 20, 5, 20, 0.25),
+                _seg("m4", "+1V8", 2, 5, 20, 10, 20, 0.50),
+            ],
+            "vias": [
+                _via("v5_a", "+5V_SYS", 0, 0),
+                _via("v5_b", "+5V_SYS", 10, 0),
+                _via("v3_a", "+3V3", 0, 10),
+                _via("v3_b", "+3V3", 10, 10),
+                _via("v1_a", "+1V8", 0, 20),
+                _via("v1_b", "+1V8", 5, 20),
+                _via("v1_c", "+1V8", 10, 20),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("closed_loop",), include_power_loops=False))
+        by_net = {f["net"]: f for f in r["findings"]}
+        self.assertEqual(set(by_net.keys()), {"+5V_SYS"})
+        self.assertEqual(by_net["+5V_SYS"]["severity"], "WARN")
+        self.assertEqual(by_net["+5V_SYS"]["details"]["loop_type"], "parallel_power_width_mismatch_loop")
+
+    # ------------------------------------------------------------------
+    # 23. via_dfm_limits annular ring rounding tolerance (0.0991 vs 0.08)
+    # ------------------------------------------------------------------
+    def test_via_dfm_limits_annular_ring_rounding_tolerance(self):
+        board = {
+            "units": "mm",
+            "vias": [
+                # Imperial-to-metric rounding: annular = 0.5 * (0.4982 - 0.3000) = 0.0991 mm -> PASS
+                _via("v_round", "SIG_A", 0, 0, d=0.4982, hole=0.3000),
+                # Real DFM violation: annular = 0.5 * (0.460 - 0.300) = 0.080 mm -> ERROR
+                _via("v_bad", "SIG_B", 5, 0, d=0.460, hole=0.300),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("via_dfm_limits",)))
+        self.assertEqual(len(r["findings"]), 1)
+        self.assertEqual(r["findings"][0]["net"], "SIG_B")
+        self.assertEqual(r["findings"][0]["severity"], "ERROR")
+        self.assertEqual(r["findings"][0]["details"]["metric"], "annular_ring")
+
 import math  # noqa: E402
 
 if __name__ == "__main__":

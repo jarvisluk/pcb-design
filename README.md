@@ -31,6 +31,7 @@ skills/pcb-design/
 ├── scripts/
 │   ├── pcb_calc.py                   # Zero-dependency analytical PCB calculator (15 subcommands)
 │   ├── pcb_geom_check.py             # Zero-dependency PCB geometry & topology audit gate (19 checks)
+│   ├── pcb_sch_check.py              # Zero-dependency schematic & proximity audit gate (5 checks)
 │   └── pcb_silkscreen_check.py       # Zero-dependency silkscreen overlap, ownership & DFM gate (8 checks)
 └── references/
     ├── bga-hdi.md                    # BGA escape routing, fanout & HDI microvias
@@ -53,6 +54,7 @@ skills/pcb-design/
 tests/
 ├── pcb_calc_tests.py                 # Calculator unit tests (golden vectors + new subcommands)
 ├── pcb_geom_check_tests.py           # Geometry & topology audit unit tests (19 defect classes)
+├── pcb_sch_check_tests.py            # Schematic & proximity audit unit tests (5 checks)
 └── pcb_silkscreen_check_tests.py     # Silkscreen overlap, ownership & DFM unit tests (8 checks)
 ```
 
@@ -83,6 +85,24 @@ python3 skills/pcb-design/scripts/pcb_calc.py trace-dc   --length-mm 50 --width-
 ```
 
 > Analytical formulas are intended for first-pass screening; confirm final controlled-impedance geometries against your chosen fabricator's stackup table or a 2D field solver.
+
+## Geometry & Schematic Audit CLI Quick Start
+
+Both `pcb_geom_check.py` (19 checks) and `pcb_sch_check.py` (5 checks) always print a complete per-check summary (`by_check` counts) followed by grouped findings (`--max-per-check 5` by default; `0` = unlimited) so no defect category is ever silently truncated. Use `--out-json <path>` or `--json` for 100% untruncated JSON output, and `--group` / `--only` to focus on specific checks:
+
+```bash
+# Geometry audit (grouped text summary + full JSON file)
+python3 skills/pcb-design/scripts/pcb_geom_check.py board_export.json --out-json geom_report.json
+
+# Filter by group (power, overlap, diff_pair, via, dfm, geometry, crystal) or exact check names
+python3 skills/pcb-design/scripts/pcb_geom_check.py board_export.json --group power,via
+python3 skills/pcb-design/scripts/pcb_geom_check.py board_export.json --only same_net_overlap,trace_width_uniformity --max-per-check 0
+
+# Schematic & placement-proximity audit (pcb_* optional for pre-layout schematic-only runs)
+python3 skills/pcb-design/scripts/pcb_sch_check.py sch_export.json --out-json sch_report.json
+```
+
+Key `pcb_geom_check.py` refinements: `trace_width_uniformity` ranks severe long neck-downs (`|delta_mm| * run_length_mm` descending) first; `closed_loop` Pass B detects 2-node via-bridged multi-layer power loops with narrow/wide branch mismatch (`parallel_power_width_mismatch_loop`, `WARN`, stitching arrays exempt) even when `--include-power-loops` is off; `via_dfm_limits` uses a default `--annular-ring-tol-mm 0.002` rounding epsilon so imperial-to-metric conversion (`0.0991 mm` vs `0.10 mm`) does not produce false ERRORs.
 
 ## Development & Verification
 
