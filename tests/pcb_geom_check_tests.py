@@ -1278,6 +1278,57 @@ class PcbGeomCheckTests(unittest.TestCase):
         self.assertEqual(r["findings"][0]["details"]["kind"], "screw_head_component_collision")
         self.assertEqual(r["findings"][0]["details"]["component"], "C_BULK")
 
+    # ------------------------------------------------------------------
+    # 27. bad_angle fiber-weave mitigation zig-zag exemption (7°-35° HS diff pairs)
+    # ------------------------------------------------------------------
+    def test_bad_angle_fiber_weave_zigzag_exemption(self):
+        # 10 deg zig-zag: (0,0)->(5,0)->(15, 1.763)->(25, 0)->(30, 0)
+        # Bends: 170 deg, 160 deg, 170 deg (all obtuse >= 110 deg, oblique segs at 10 deg)
+        dy = 10.0 * math.tan(math.radians(10.0))
+        board = {
+            "units": "mm",
+            "diffPairs": [{"name": "USB3_TX", "pos": "USB3_TX_P", "neg": "USB3_TX_N"}],
+            "tracks": [
+                # High-speed diff pair zig-zag -> EXEMPT (0 WARN/ERROR, INFO when report_info=True)
+                _seg("hs1", "USB3_TX_P", "Top", 0.0, 0.0, 5.0, 0.0, 0.12),
+                _seg("hs2", "USB3_TX_P", "Top", 5.0, 0.0, 15.0, dy, 0.12),
+                _seg("hs3", "USB3_TX_P", "Top", 15.0, dy, 25.0, 0.0, 0.12),
+                _seg("hs4", "USB3_TX_P", "Top", 25.0, 0.0, 30.0, 0.0, 0.12),
+                # Ordinary non-HS net with same zig-zag -> STILL flagged as WARN (non_45_bend)
+                _seg("g1", "GPIO_1", "Top", 0.0, 10.0, 5.0, 10.0, 0.20),
+                _seg("g2", "GPIO_1", "Top", 5.0, 10.0, 15.0, 10.0 + dy, 0.20),
+                _seg("g3", "GPIO_1", "Top", 15.0, 10.0 + dy, 25.0, 10.0, 0.20),
+                # High-speed diff pair with 90-deg bend -> STILL flagged as ERROR
+                _seg("hs90a", "USB3_TX_N", "Top", 0.0, -5.0, 10.0, -5.0, 0.12),
+                _seg("hs90b", "USB3_TX_N", "Top", 10.0, -5.0, 10.0, -15.0, 0.12),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("bad_angle",)))
+        hs_p_findings = [f for f in r["findings"] if f["net"] == "USB3_TX_P"]
+        gpio_findings = [f for f in r["findings"] if f["net"] == "GPIO_1"]
+        hs_n_findings = [f for f in r["findings"] if f["net"] == "USB3_TX_N"]
+        self.assertEqual(len(hs_p_findings), 0)
+        self.assertGreaterEqual(len(gpio_findings), 1)
+        self.assertTrue(all(f["severity"] == "WARN" for f in gpio_findings))
+        self.assertEqual(len(hs_n_findings), 1)
+        self.assertEqual(hs_n_findings[0]["severity"], "ERROR")
+
+        # report_info=True logs the exempt zig-zag bends as INFO
+        r_info = gc.run_audit(board, gc.CheckConfig(enabled_checks=("bad_angle",), report_info=True))
+        hs_p_info = [f for f in r_info["findings"] if f["net"] == "USB3_TX_P"]
+        self.assertEqual(len(hs_p_info), 3)
+        self.assertTrue(all(f["severity"] == "INFO" for f in hs_p_info))
+        self.assertTrue(all(f["details"]["kind"] == "fiber_weave_mitigation_angle" for f in hs_p_info))
+
+        # Disabling exemption (--no-fiber-weave-angle-exempt) flags USB3_TX_P zig-zag as ERROR
+        r_no_ex = gc.run_audit(
+            board,
+            gc.CheckConfig(enabled_checks=("bad_angle",), allow_fiber_weave_angles=False),
+        )
+        hs_p_no_ex = [f for f in r_no_ex["findings"] if f["net"] == "USB3_TX_P"]
+        self.assertEqual(len(hs_p_no_ex), 3)
+        self.assertTrue(all(f["severity"] == "ERROR" for f in hs_p_no_ex))
+
 import math  # noqa: E402
 
 if __name__ == "__main__":

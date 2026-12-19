@@ -1924,7 +1924,7 @@ def run_si_part1_checks(
     if "kelvin_sense_noise_crossing" in enabled:
         findings.extend(_check_kelvin_sense_noise_crossing(board1, cfg))
     if "fiber_weave_skew_risk" in enabled:
-        findings.extend(_check_fiber_weave_skew_risk(board1, cfg))
+        findings.extend(_check_fiber_weave_skew_risk(board1, raw, cfg))
 
     sev_rank = {"ERROR": 0, "WARN": 1, "INFO": 2}
     findings.sort(
@@ -2989,8 +2989,20 @@ _SW_AGGRESSOR_RE = re.compile(
     r"(?:^|[_\-\.])(?:SW\d*|PH|PHASE|BST\d*|BOOT\d*|GATE|HG|LG|HO|LO|DRV|LX\d*)(?:$|[_\-\.])",
     re.IGNORECASE,
 )
+_LOW_SPEED_WEAVE_EXEMPT_RE = re.compile(
+    r"(?:^|[_\-\.])(?:USB2|USB_2|USB-2|ETH_?100M|ETH_?1G|RGMII|RMII|CAN\d*|RS485|RS232|UART|SPI|I2C|I2S|PCIE_?GEN[12]|MIPI_?[12]G)(?:$|[_\-\.\d])",
+    re.IGNORECASE,
+)
+_UHS_10G_PLUS_WEAVE_RE = re.compile(
+    r"(?:PCIE[_\- ]?GEN[456]|GEN[456][_\- ]?PCIE|USB4|USB_4|TBT\d*|THUNDERBOLT|HDMI[_\- ]?2\.?1|25G|56G|112G|DDR5|LPDDR5|10GBASE|10G[_\-]|SFI|XFI|CEI)",
+    re.IGNORECASE,
+)
 _UHS_WEAVE_RE = re.compile(
     r"(?:USB3|USB_3|USB-3|SS[TR]X|PCIE|PCI_E|HDMI|SATA|MIPI|SERDES|10G|DDR4|LPDDR4|DDR5)",
+    re.IGNORECASE,
+)
+_SPREAD_GLASS_RE = re.compile(
+    r"\b(?:1067|1078|3313|2113|7628|1035)\b|spread|flat[-_ ]?glass|ne[-_ ]?glass",
     re.IGNORECASE,
 )
 
@@ -3403,12 +3415,132 @@ def _check_kelvin_sense_noise_crossing(
     return findings
 
 
+def _extract_panel_rotation_deg(raw: Dict[str, Any]) -> float:
+    for container in (raw, raw.get("fabrication"), raw.get("board")):
+        if not isinstance(container, dict):
+            continue
+        for k in ("panel_rotation_deg", "panelRotationDeg", "panel_angle_deg", "artwork_rotation_deg"):
+            if container.get(k) is not None:
+                try:
+                    return abs(float(container[k]))
+                except (TypeError, ValueError):
+                    pass
+    return 0.0
+
+
+def _layer_has_spread_glass(raw: Dict[str, Any], layers_used: Set[str]) -> Optional[str]:
+    """Return matched spread/tight glass style string if all used layers are covered."""
+    for container in (raw, raw.get("fabrication"), raw.get("board")):
+        if isinstance(container, dict):
+            for k in ("glass_style", "glassStyle", "weave_style", "weave"):
+                val = container.get(k)
+                if val and _SPREAD_GLASS_RE.search(str(val)):
+                    return str(val)
+    raw_stackup = raw.get("stackup")
+    if not isinstance(raw_stackup, list) or not raw_stackup:
+        return None
+
+    # Build per-layer glass style map (including adjacent dielectric entries in stackup)
+    layer_styles: Dict[str, str] = {}
+    for idx, entry in enumerate(raw_stackup):
+        if not isinstance(entry, dict):
+            continue
+        style_val = ""
+        for k in ("glass_style", "glassStyle", "weave_style", "weave", "prepreg_glass", "core_glass"):
+            if entry.get(k):
+                style_val = str(entry[k])
+                break
+        if not style_val:
+            continue
+        name = canonical_layer_name(str(entry.get("name") or entry.get("layer") or ""))
+        if name:
+            layer_styles[name] = style_val
+        # Also propagate from adjacent dielectric/plane layer to neighboring signal layers
+        for nb_idx in (idx - 1, idx + 1):
+            if 0 <= nb_idx < len(raw_stackup) and isinstance(raw_stackup[nb_idx], dict):
+                nb_name = canonical_layer_name(str(raw_stackup[nb_idx].get("name") or raw_stackup[nb_idx].get("layer") or ""))
+                if nb_name and nb_name not in layer_styles:
+                    layer_styles[nb_name] = style_val
+
+    if not layers_used or not layer_styles:
+        return None
+    matched_styles: List[str] = []
+    for lyr in layers_used:
+        canon = canonical_layer_name(lyr)
+        st = layer_styles.get(canon, "")
+        if not (st and _SPREAD_GLASS_RE.search(st)):
+            return None
+        matched_styles.append(st)
+    return matched_styles[0] if matched_styles else None
+
+
+def _extract_dp_data_rate_gbps(raw: Dict[str, Any], dp: DiffPair) -> Optional[float]:
+    raw_dps = raw.get("diffPairs")
+    if raw_dps is None:
+        raw_dps = raw.get("diff_pairs") or []
+    if isinstance(raw_dps, dict) and isinstance(raw_dps.get("result"), list):
+        raw_dps = raw_dps["result"]
+    if not isinstance(raw_dps, list):
+        return None
+    for item in raw_dps:
+        if not isinstance(item, dict):
+            continue
+        nm = str(item.get("name") or "").strip()
+        pos = str(item.get("pos") or item.get("posNet") or item.get("positiveNet") or item.get("p") or "").strip()
+        neg = str(item.get("neg") or item.get("negNet") or item.get("negativeNet") or item.get("n") or "").strip()
+        if nm == dp.name or (pos == dp.pos_net and neg == dp.neg_net):
+            for k in ("data_rate_gbps", "dataRateGbps", "rate_gbps", "speed_gbps", "bitrate_gbps", "gbps"):
+                if item.get(k) is not None:
+                    try:
+                        return float(item[k])
+                    except (TypeError, ValueError):
+                        pass
+    return None
+
+
+def _classify_weave_speed_tier(dp: DiffPair, rate_gbps: Optional[float]) -> Tuple[str, str]:
+    """Return (tier, basis) where tier is 'low' (<5G), 'hs' (5-10G), or 'uhs' (>=10G)."""
+    if rate_gbps is not None:
+        if rate_gbps < 5.0:
+            return "low", f"{rate_gbps:.2f} Gbps (< 5 Gbps)"
+        if rate_gbps < 10.0:
+            return "hs", f"{rate_gbps:.2f} Gbps (5-10 Gbps)"
+        return "uhs", f"{rate_gbps:.2f} Gbps (>= 10 Gbps)"
+    tokens = f"{dp.name} {dp.pos_net} {dp.neg_net}"
+    if _LOW_SPEED_WEAVE_EXEMPT_RE.search(tokens):
+        return "low", "protocol<5Gbps"
+    if _UHS_10G_PLUS_WEAVE_RE.search(tokens):
+        return "uhs", "protocol>=10Gbps"
+    if _UHS_WEAVE_RE.search(tokens):
+        return "hs", "protocol_5-10Gbps"
+    return "low", "generic_non_hs"
+
+
 def _check_fiber_weave_skew_risk(
-    board: BoardData, cfg: SIConfig
+    board: BoardData, raw: Dict[str, Any], cfg: SIConfig
 ) -> List[Finding]:
-    """TI SPRAAR7J §2.1: warn when long ultra-high-speed diff pairs run strictly 0/90 deg."""
+    """TI SPRAAR7J §2.1 / Intel PDG / NVIDIA DG: speed-tiered fiber-weave skew check with material & panel exemptions."""
     findings: List[Finding] = []
     if not board.diff_pairs:
+        return findings
+
+    panel_rot = _extract_panel_rotation_deg(raw)
+    if panel_rot >= cfg.fiber_weave_panel_rotation_min_deg:
+        if cfg.report_info:
+            findings.append(
+                Finding(
+                    check="fiber_weave_skew_risk",
+                    severity="INFO",
+                    net="BOARD",
+                    layer="ALL",
+                    message=(
+                        f"Fiber-weave skew mitigated at panel level (panel_rotation_deg={panel_rot:.1f} deg "
+                        f">= {cfg.fiber_weave_panel_rotation_min_deg:.1f} deg)"
+                    ),
+                    coords_mm=[],
+                    details={"exempt_reason": "panel_rotation", "panel_rotation_deg": panel_rot},
+                )
+            )
         return findings
 
     tracks_by_net: Dict[str, List[Track]] = defaultdict(list)
@@ -3418,11 +3550,40 @@ def _check_fiber_weave_skew_risk(
 
     tol_deg = cfg.fiber_weave_ortho_tol_deg
     for dp in board.diff_pairs:
-        if not (_UHS_WEAVE_RE.search(dp.name) or _UHS_WEAVE_RE.search(dp.pos_net) or _UHS_WEAVE_RE.search(dp.neg_net)):
+        rate_gbps = _extract_dp_data_rate_gbps(raw, dp)
+        tier, basis = _classify_weave_speed_tier(dp, rate_gbps)
+        if tier == "low":
             continue
+
         pair_tracks = tracks_by_net.get(dp.pos_net, []) + tracks_by_net.get(dp.neg_net, [])
         if not pair_tracks:
             continue
+
+        layers_used = {tr.layer for tr in pair_tracks if tr.layer}
+        spread_glass = _layer_has_spread_glass(raw, layers_used)
+        if spread_glass:
+            if cfg.report_info:
+                sample_tr = pair_tracks[0]
+                findings.append(
+                    Finding(
+                        check="fiber_weave_skew_risk",
+                        severity="INFO",
+                        net=f"{dp.pos_net},{dp.neg_net}",
+                        layer=sample_tr.layer,
+                        message=(
+                            f"Diff pair {dp.name} ({basis}) mitigated by spread/tight glass style '{spread_glass}'"
+                        ),
+                        coords_mm=[[round(sample_tr.sx, 4), round(sample_tr.sy, 4)]],
+                        details={
+                            "diff_pair": dp.name,
+                            "speed_tier": tier,
+                            "exempt_reason": "spread_glass",
+                            "glass_style": spread_glass,
+                        },
+                    )
+                )
+            continue
+
         total_len = 0.0
         ortho_len = 0.0
         for tr in pair_tracks:
@@ -3439,25 +3600,32 @@ def _check_fiber_weave_skew_risk(
         if per_leg_total <= 1e-6:
             continue
         ortho_ratio = per_leg_ortho / per_leg_total
-        if per_leg_ortho >= cfg.fiber_weave_min_len_mm and ortho_ratio >= cfg.fiber_weave_min_ratio:
+        min_len = cfg.fiber_weave_uhs_min_len_mm if tier == "uhs" else cfg.fiber_weave_min_len_mm
+        sev = "ERROR" if tier == "uhs" else "WARN"
+        if per_leg_ortho >= min_len and ortho_ratio >= cfg.fiber_weave_min_ratio:
             sample_tr = pair_tracks[0]
             findings.append(
                 Finding(
                     check="fiber_weave_skew_risk",
-                    severity="WARN",
+                    severity=sev,
                     net=f"{dp.pos_net},{dp.neg_net}",
                     layer=sample_tr.layer,
                     message=(
-                        f"Ultra-high-speed diff pair {dp.name} has {per_leg_ortho:.1f} mm/leg "
-                        f"({ortho_ratio * 100:.0f}%) routed strictly orthogonal (0/90 deg); "
-                        f"consider 10-35 deg rotation, zig-zag, or spread-glass weave (TI SPRAAR7J)"
+                        f"{'Ultra-high-speed' if tier == 'uhs' else 'High-speed'} diff pair {dp.name} "
+                        f"({basis}) has {per_leg_ortho:.1f} mm/leg ({ortho_ratio * 100:.0f}%) routed strictly "
+                        f"orthogonal (0/90 deg, limit {min_len:.1f} mm); use spread glass (1067/1078/3313/2113), "
+                        f"panel rotation (>=7 deg), or 7-35 deg zig-zag routing (TI SPRAAR7J)"
                     ),
                     coords_mm=[[round(sample_tr.sx, 4), round(sample_tr.sy, 4)]],
                     details={
                         "diff_pair": dp.name,
+                        "speed_tier": tier,
+                        "speed_basis": basis,
+                        "data_rate_gbps": rate_gbps,
                         "per_leg_ortho_mm": round(per_leg_ortho, 2),
                         "per_leg_total_mm": round(per_leg_total, 2),
                         "ortho_ratio": round(ortho_ratio, 3),
+                        "threshold_mm": min_len,
                     },
                 )
             )
@@ -3551,8 +3719,10 @@ class SIConfig:
     tvs_stub_error_mm: float = 5.0
     kelvin_sw_clearance_mm: float = 1.0
     fiber_weave_min_len_mm: float = 50.0
+    fiber_weave_uhs_min_len_mm: float = 25.0
     fiber_weave_min_ratio: float = 0.90
     fiber_weave_ortho_tol_deg: float = 2.0
+    fiber_weave_panel_rotation_min_deg: float = 7.0
 
     # General
     report_info: bool = False
@@ -3749,7 +3919,7 @@ def run_audit(raw: Dict[str, Any], config: Optional[SIConfig] = None) -> Dict[st
     if "kelvin_sense_noise_crossing" in enabled:
         findings.extend(_check_kelvin_sense_noise_crossing(board1, cfg))
     if "fiber_weave_skew_risk" in enabled:
-        findings.extend(_check_fiber_weave_skew_risk(board1, cfg))
+        findings.extend(_check_fiber_weave_skew_risk(board1, raw, cfg))
 
     sev_rank = {"ERROR": 0, "WARN": 1, "INFO": 2}
     findings.sort(

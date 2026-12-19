@@ -318,6 +318,10 @@ class CheckConfig:
     units: str = "auto"
     angle_tol_deg: float = 2.0
     strict_angles: bool = False
+    allow_fiber_weave_angles: bool = True
+    weave_angle_min_deg: float = 7.0
+    weave_angle_max_deg: float = 35.0
+    weave_min_bend_angle_deg: float = 110.0
     min_angle_seg_mm: float = 0.05
     snap_tol_mm: float = 0.025
     min_loop_perimeter_mm: float = 0.2
@@ -1383,6 +1387,38 @@ def check_closed_loops(
 # Check 2: 90-degree / acute / non-45-degree bends
 # ---------------------------------------------------------------------------
 
+def _seg_axis_deviation_deg(s: Segment) -> float:
+    """Angle in [0, 45] deg from the nearest orthogonal (0/90 deg) axis."""
+    ang = abs(math.degrees(math.atan2(s.ey - s.sy, s.ex - s.sx))) % 90.0
+    return min(ang, 90.0 - ang)
+
+
+def _is_fiber_weave_mitigation_bend(
+    s1: Segment,
+    s2: Segment,
+    angle_deg: float,
+    is_critical: bool,
+    config: CheckConfig,
+) -> bool:
+    if not (config.allow_fiber_weave_angles and is_critical):
+        return False
+    if angle_deg < config.weave_min_bend_angle_deg - EPS:
+        return False
+    a1 = _seg_axis_deviation_deg(s1)
+    a2 = _seg_axis_deviation_deg(s2)
+    w_min = config.weave_angle_min_deg - config.angle_tol_deg
+    w_max = config.weave_angle_max_deg + config.angle_tol_deg
+    in_weave_1 = w_min <= a1 <= w_max
+    in_weave_2 = w_min <= a2 <= w_max
+    if not (in_weave_1 or in_weave_2):
+        return False
+    # Allow zig-zag (both in weave band) or transition from/to orthogonal/45 deg
+    def _ok_partner(a: float) -> bool:
+        return (w_min <= a <= w_max) or (a <= config.angle_tol_deg) or (abs(a - 45.0) <= config.angle_tol_deg)
+
+    return _ok_partner(a1) and _ok_partner(a2)
+
+
 def check_bad_angles(
     segments_by_net: dict[str, list[Segment]],
     diff_net_set: set[str],
@@ -1443,6 +1479,29 @@ def check_bad_angles(
                     dot = max(-1.0, min(1.0, u1x * u2x + u1y * u2y))
                     angle = math.degrees(math.acos(dot))
                     if abs(angle - 180.0) <= tol or abs(angle - 135.0) <= tol:
+                        continue
+                    if _is_fiber_weave_mitigation_bend(s1, s2, angle, is_critical, config):
+                        if config.report_info:
+                            findings.append(
+                                Finding(
+                                    check="bad_angle",
+                                    severity="INFO",
+                                    net=net,
+                                    layer=layer,
+                                    message=(
+                                        f"fiber_weave_mitigation_angle ({angle:.1f} deg) on net {net} "
+                                        f"layer {layer} at ({nx:.2f}, {ny:.2f}) mm (exempt)"
+                                    ),
+                                    coords_mm=[_round_pt(nx, ny)],
+                                    details={
+                                        "angle_deg": round(angle, 2),
+                                        "kind": "fiber_weave_mitigation_angle",
+                                        "exempt_reason": "fiber_weave_mitigation",
+                                        "is_critical_net": is_critical,
+                                        "segment_ids": [s1.seg_id, s2.seg_id],
+                                    },
+                                )
+                            )
                         continue
                     if angle < 90.0 - tol:
                         kind = "acute_angle"
@@ -4103,6 +4162,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--only", default="", help="Comma-separated exact check names to run (overrides --checks)")
     p.add_argument("--angle-tol-deg", type=float, default=2.0)
     p.add_argument("--strict-angles", action="store_true")
+    p.add_argument("--no-fiber-weave-angle-exempt", action="store_true", help="Disable exemption for 7-35 deg fiber-weave zig-zag bends on high-speed/diff-pair nets")
     p.add_argument("--pad-fanout-mm", type=float, default=1.5)
     p.add_argument("--diff-sample-step-mm", type=float, default=0.2)
     p.add_argument("--diff-spacing-mm", type=float, default=None)
@@ -4287,6 +4347,7 @@ def main(argv: list[str] | None = None) -> int:
         units=args.units,
         angle_tol_deg=args.angle_tol_deg,
         strict_angles=args.strict_angles,
+        allow_fiber_weave_angles=not args.no_fiber_weave_angle_exempt,
         pad_fanout_mm=args.pad_fanout_mm,
         diff_sample_step_mm=args.diff_sample_step_mm,
         diff_spacing_mm=args.diff_spacing_mm,

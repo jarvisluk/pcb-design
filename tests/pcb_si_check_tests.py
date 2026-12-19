@@ -416,6 +416,78 @@ class PcbSiCheckTests(unittest.TestCase):
         self.assertEqual(r["summary"]["by_check"]["fiber_weave_skew_risk"]["WARN"], 1)
         self.assertGreaterEqual(r["findings"][0]["details"]["per_leg_ortho_mm"], 50.0)
 
+    def test_fiber_weave_skew_speed_tiers_and_exemptions(self):
+        # 1) <5 Gbps skipped; 5-10 Gbps >=50mm WARN; >=10 Gbps >=25mm ERROR
+        board = {
+            "units": "mm",
+            "diffPairs": [
+                {"name": "USB2_D", "pos": "USB2_D_P", "neg": "USB2_D_N", "data_rate_gbps": 0.48},
+                {"name": "CAN0", "pos": "CAN0_H", "neg": "CAN0_L"},
+                {"name": "USB3_TX", "pos": "USB3_TX_P", "neg": "USB3_TX_N", "data_rate_gbps": 5.0},
+                {"name": "USB3_SHORT", "pos": "USB3_SHORT_P", "neg": "USB3_SHORT_N", "data_rate_gbps": 5.0},
+                {"name": "PCIE_GEN4_TX0", "pos": "PCIE_GEN4_TX0_P", "neg": "PCIE_GEN4_TX0_N"},
+                {"name": "SERDES_16G", "pos": "SERDES_16G_P", "neg": "SERDES_16G_N", "data_rate_gbps": 16.0},
+            ],
+            "tracks": [
+                # Low-speed USB2 (80mm) -> skipped
+                {"id": "u2p", "net": "USB2_D_P", "layer": "Top", "sx": 0, "sy": 0, "ex": 80, "ey": 0, "w": 0.2},
+                {"id": "u2n", "net": "USB2_D_N", "layer": "Top", "sx": 0, "sy": -0.3, "ex": 80, "ey": -0.3, "w": 0.2},
+                # Low-speed CAN by protocol name (80mm) -> skipped
+                {"id": "c0p", "net": "CAN0_H", "layer": "Top", "sx": 0, "sy": 2, "ex": 80, "ey": 2, "w": 0.2},
+                {"id": "c0n", "net": "CAN0_L", "layer": "Top", "sx": 0, "sy": 1.7, "ex": 80, "ey": 1.7, "w": 0.2},
+                # Mid-speed 5 Gbps >= 50mm (60mm) -> WARN
+                {"id": "u3p", "net": "USB3_TX_P", "layer": "Top", "sx": 0, "sy": 4, "ex": 60, "ey": 4, "w": 0.12},
+                {"id": "u3n", "net": "USB3_TX_N", "layer": "Top", "sx": 0, "sy": 3.7, "ex": 60, "ey": 3.7, "w": 0.12},
+                # Mid-speed 5 Gbps < 50mm (30mm) -> skipped
+                {"id": "u3sp", "net": "USB3_SHORT_P", "layer": "Top", "sx": 0, "sy": 6, "ex": 30, "ey": 6, "w": 0.12},
+                {"id": "u3sn", "net": "USB3_SHORT_N", "layer": "Top", "sx": 0, "sy": 5.7, "ex": 30, "ey": 5.7, "w": 0.12},
+                # UHS >=10 Gbps by protocol name (PCIe Gen4, 30mm >= 25mm) -> ERROR
+                {"id": "g4p", "net": "PCIE_GEN4_TX0_P", "layer": "Top", "sx": 0, "sy": 8, "ex": 30, "ey": 8, "w": 0.12},
+                {"id": "g4n", "net": "PCIE_GEN4_TX0_N", "layer": "Top", "sx": 0, "sy": 7.7, "ex": 30, "ey": 7.7, "w": 0.12},
+                # UHS 16 Gbps explicit data_rate_gbps (30mm >= 25mm) -> ERROR
+                {"id": "s16p", "net": "SERDES_16G_P", "layer": "Top", "sx": 0, "sy": 10, "ex": 30, "ey": 10, "w": 0.12},
+                {"id": "s16n", "net": "SERDES_16G_N", "layer": "Top", "sx": 0, "sy": 9.7, "ex": 30, "ey": 9.7, "w": 0.12},
+            ],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("fiber_weave_skew_risk",)))
+        by_net = {f["net"]: f for f in r["findings"]}
+        self.assertEqual(
+            set(by_net.keys()),
+            {"USB3_TX_P,USB3_TX_N", "PCIE_GEN4_TX0_P,PCIE_GEN4_TX0_N", "SERDES_16G_P,SERDES_16G_N"},
+        )
+        self.assertEqual(by_net["USB3_TX_P,USB3_TX_N"]["severity"], "WARN")
+        self.assertEqual(by_net["PCIE_GEN4_TX0_P,PCIE_GEN4_TX0_N"]["severity"], "ERROR")
+        self.assertEqual(by_net["SERDES_16G_P,SERDES_16G_N"]["severity"], "ERROR")
+
+        # 2) Spread glass style (1078) exempts WARN/ERROR and emits INFO when report_info=True
+        board_spread = {
+            **board,
+            "stackup": [
+                {"name": "Top", "type": "signal", "order": 1, "glass_style": "1078"},
+                {"name": "In1.Cu", "type": "plane", "net": "GND", "order": 2},
+            ],
+        }
+        r_sp = si.run_audit(board_spread, si.SIConfig(enabled_checks=("fiber_weave_skew_risk",)))
+        self.assertEqual(r_sp["summary"]["by_check"]["fiber_weave_skew_risk"]["ERROR"], 0)
+        self.assertEqual(r_sp["summary"]["by_check"]["fiber_weave_skew_risk"]["WARN"], 0)
+        r_sp_info = si.run_audit(
+            board_spread, si.SIConfig(enabled_checks=("fiber_weave_skew_risk",), report_info=True)
+        )
+        self.assertGreaterEqual(r_sp_info["summary"]["by_check"]["fiber_weave_skew_risk"]["INFO"], 1)
+
+        # 3) Panel rotation >= 7 deg exempts WARN/ERROR and emits INFO when report_info=True
+        board_rot = {
+            **board,
+            "panel_rotation_deg": 10.0,
+        }
+        r_rot = si.run_audit(board_rot, si.SIConfig(enabled_checks=("fiber_weave_skew_risk",)))
+        self.assertEqual(r_rot["summary"]["by_check"]["fiber_weave_skew_risk"]["ERROR"], 0)
+        self.assertEqual(r_rot["summary"]["by_check"]["fiber_weave_skew_risk"]["WARN"], 0)
+        r_rot_info = si.run_audit(
+            board_rot, si.SIConfig(enabled_checks=("fiber_weave_skew_risk",), report_info=True)
+        )
+        self.assertEqual(r_rot_info["summary"]["by_check"]["fiber_weave_skew_risk"]["INFO"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
