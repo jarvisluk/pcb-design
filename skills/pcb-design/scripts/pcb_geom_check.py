@@ -3,7 +3,7 @@
 
 Zero third-party dependencies (Python 3 standard library only). Reads an
 EDA-exported PCB JSON snapshot (tracks/lines, vias, pads, diffPairs, optional
-pours/planes) and runs eighteen deterministic geometry and topology checks:
+pours/planes) and runs nineteen deterministic geometry and topology checks:
 
 1. closed_loop               -- Closed loops / redundant parallel branches (same-layer trace-only on ALL nets incl. GND/power; multi-layer via/pad loops on signal/diff-pair nets)
 2. bad_angle                 -- 90-degree, acute (<90 deg), and non-45-degree trace bends
@@ -23,6 +23,7 @@ pours/planes) and runs eighteen deterministic geometry and topology checks:
 16. via_dfm_limits           -- Via drill, outer diameter, annular ring, and thermal via drill DFM limits
 17. crystal_layout_check     -- Passive crystal/oscillator nets: 0 vias and short routed length
 18. sw_bst_via_check         -- Switching-power SW/BST nets: single-layer and 0 vias
+19. same_net_overlap         -- Same-net same-layer overlapping/duplicate copper traces across ALL nets (incl. power & GND)
 """
 
 from __future__ import annotations
@@ -61,6 +62,7 @@ ALL_CHECKS = (
     "via_dfm_limits",
     "crystal_layout_check",
     "sw_bst_via_check",
+    "same_net_overlap",
 )
 
 # Default protocol-aligned diff-pair skew & length limits (references/protocol-profiles.md)
@@ -229,6 +231,8 @@ class CheckConfig:
     serpentine_min_gap_w: float = 3.0
     serpentine_parallel_deg: float = 15.0
     neckdown_max_len_mm: float = 1.5
+    power_neckdown_max_len_mm: float = 0.8
+    overlap_angle_deg: float = 5.0
     width_tol_mm: float = 0.02
     strict_width: bool = False
     allow_layer_width_change: bool = True
@@ -1525,10 +1529,15 @@ def check_trace_width_uniformity(
                 # Group connected anomalous segments so a multi-segment neck-down is measured as one run
                 for run in _group_connected_segments(anom_segs, snap):
                     run_len = sum(s.length for s in run)
+                    max_neckdown_len = (
+                        config.power_neckdown_max_len_mm
+                        if is_pwr
+                        else config.neckdown_max_len_mm
+                    )
                     is_neckdown = (
                         w_val < nominal_w
                         and _is_pad_neckdown_run(
-                            run, layer, net_pads, config.neckdown_max_len_mm, snap
+                            run, layer, net_pads, max_neckdown_len, snap
                         )
                     )
                     below_min = explicit_min_w is not None and (w_val + wtol < explicit_min_w)
@@ -2579,6 +2588,134 @@ def check_sw_bst_vias(
 
 
 # ---------------------------------------------------------------------------
+# Check 19: Same-net same-layer overlapping / duplicate copper traces
+# ---------------------------------------------------------------------------
+
+def check_same_net_overlap(
+    segments_by_net: dict[str, list[Segment]],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Detect non-identical same-net same-layer overlapping copper segments.
+
+    Runs across ALL nets including power and GND (only skips zero-length or
+    identical-ID artifacts). Classifies hits into:
+      - subsumed_narrow_under_wide (ERROR): narrow trace copper lies fully inside wide trace span
+      - collinear_duplicate        (ERROR): near-zero offset, equal width duplicate copper
+      - partial_parallel_overlap   (WARN):  overlapping copper edges side-by-side
+    """
+    findings: list[Finding] = []
+    cos_limit = math.cos(math.radians(config.overlap_angle_deg))
+    wtol = config.width_tol_mm
+
+    for net, raw_segs in sorted(segments_by_net.items()):
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in raw_segs:
+            if s.length > 1e-5:
+                segs_by_layer[s.layer].append(s)
+
+        for layer, segs in sorted(segs_by_layer.items()):
+            n = len(segs)
+            if n < 2:
+                continue
+
+            for i in range(n):
+                si = segs[i]
+                li = si.length
+                for j in range(i + 1, n):
+                    sj = segs[j]
+                    if si.seg_id == sj.seg_id:
+                        continue
+                    lj = sj.length
+
+                    # Use the longer segment as projection axis for stability
+                    if li >= lj:
+                        s_ref, l_ref, s_oth = si, li, sj
+                    else:
+                        s_ref, l_ref, s_oth = sj, lj, si
+
+                    w_wide = max(si.width, sj.width)
+                    w_narrow = min(si.width, sj.width)
+                    max_center = 0.5 * (w_wide + w_narrow)
+
+                    # Quick bounding-box reject
+                    if (
+                        max(si.sx, si.ex) + max_center < min(sj.sx, sj.ex) - EPS
+                        or max(sj.sx, sj.ex) + max_center < min(si.sx, si.ex) - EPS
+                        or max(si.sy, si.ey) + max_center < min(sj.sy, sj.ey) - EPS
+                        or max(sj.sy, sj.ey) + max_center < min(si.sy, si.ey) - EPS
+                    ):
+                        continue
+
+                    urx, ury = s_ref.dx / l_ref, s_ref.dy / l_ref
+                    uox, uoy = s_oth.dx / s_oth.length, s_oth.dy / s_oth.length
+
+                    # Near-parallel / collinear check (angle diff <= overlap_angle_deg)
+                    if abs(urx * uox + ury * uoy) < cos_limit:
+                        continue
+
+                    # Longitudinal overlap along reference segment axis
+                    p1 = (s_oth.sx - s_ref.sx) * urx + (s_oth.sy - s_ref.sy) * ury
+                    p2 = (s_oth.ex - s_ref.sx) * urx + (s_oth.ey - s_ref.sy) * ury
+                    ov_lo = max(0.0, min(p1, p2))
+                    ov_hi = min(l_ref, max(p1, p2))
+                    overlap = ov_hi - ov_lo
+                    if overlap <= EPS:
+                        continue
+                    if overlap < 0.2 and (w_narrow <= 0.0 or overlap < 1.0 * w_narrow):
+                        continue
+
+                    # Centerline distance measured at midpoint of overlap interval
+                    t_mid = 0.5 * (ov_lo + ov_hi)
+                    mx = s_ref.sx + t_mid * urx
+                    my = s_ref.sy + t_mid * ury
+                    d2, qx, qy, _ = _pt_to_seg_dist_sq(mx, my, s_oth)
+                    center_dist = math.sqrt(d2)
+
+                    if center_dist > max_center + EPS:
+                        continue
+
+                    # Classify overlap defect
+                    width_diff = w_wide - w_narrow
+                    if width_diff > wtol and (center_dist + 0.5 * w_narrow <= 0.5 * w_wide + EPS):
+                        kind = "subsumed_narrow_under_wide"
+                        sev = "ERROR"
+                    elif width_diff <= wtol and center_dist <= max(0.05, 0.25 * w_narrow):
+                        kind = "collinear_duplicate"
+                        sev = "ERROR"
+                    else:
+                        kind = "partial_parallel_overlap"
+                        sev = "WARN"
+
+                    mid_x = 0.5 * (mx + qx)
+                    mid_y = 0.5 * (my + qy)
+                    findings.append(
+                        Finding(
+                            check="same_net_overlap",
+                            severity=sev,
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"Same-net overlap ({kind}) on net {net} layer {layer}: "
+                                f"{si.seg_id} (w={si.width:.3f} mm) & {sj.seg_id} (w={sj.width:.3f} mm), "
+                                f"overlap={overlap:.2f} mm, center_dist={center_dist:.3f} mm"
+                            ),
+                            coords_mm=[_round_pt(mid_x, mid_y)],
+                            details={
+                                "kind": kind,
+                                "segment_ids": [si.seg_id, sj.seg_id],
+                                "w_wide_mm": round(w_wide, 4),
+                                "w_narrow_mm": round(w_narrow, 4),
+                                "overlap_mm": round(overlap, 3),
+                                "center_dist_mm": round(center_dist, 4),
+                                "max_center_dist_mm": round(max_center, 4),
+                            },
+                        )
+                    )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Orchestration & CLI
 # ---------------------------------------------------------------------------
 
@@ -2672,6 +2809,8 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
         findings.extend(check_crystal_layout(segments_by_net, vias_by_net, cfg))
     if "sw_bst_via_check" in enabled:
         findings.extend(check_sw_bst_vias(segments_by_net, vias_by_net))
+    if "same_net_overlap" in enabled:
+        findings.extend(check_same_net_overlap(segments_by_net, cfg))
 
     by_check: dict[str, dict[str, int]] = {
         c: {"ERROR": 0, "WARN": 0, "INFO": 0} for c in ALL_CHECKS
@@ -2746,6 +2885,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--diff-pairs", action="append", default=[], type=_parse_diff_pair_spec)
     p.add_argument("--serpentine-min-gap-w", type=float, default=3.0)
     p.add_argument("--neckdown-max-len-mm", type=float, default=1.5)
+    p.add_argument("--power-neckdown-max-len-mm", type=float, default=0.8, help="Max pad neck-down length exempt on power/GND nets (default 0.8 mm / ~31 mil)")
+    p.add_argument("--overlap-angle-deg", type=float, default=5.0, help="Max angle difference for same_net_overlap near-parallel detection (default 5.0 deg)")
     p.add_argument("--width-tol-mm", type=float, default=0.02)
     p.add_argument("--strict-width", action="store_true")
     p.add_argument("--no-layer-width-change", action="store_true", help="Disallow width changes across layers on signal nets")
@@ -2795,8 +2936,25 @@ def format_text_report(report: dict[str, Any], max_print: int = 50) -> str:
 
     findings = report["findings"]
     if findings:
+        def _text_priority(f: dict[str, Any]) -> tuple[int, int, str]:
+            sev_rank = {"ERROR": 0, "WARN": 1, "INFO": 2}.get(f.get("severity", ""), 3)
+            is_pwr_width = (
+                f.get("check") == "trace_width_uniformity"
+                and f.get("details", {}).get("net_class") == "power"
+            )
+            if sev_rank == 0 and is_pwr_width:
+                sub_rank = 0
+            elif sev_rank == 0 and f.get("check") == "same_net_overlap":
+                sub_rank = 1
+            elif sev_rank == 0:
+                sub_rank = 2
+            else:
+                sub_rank = 3
+            return (sev_rank, sub_rank, f.get("check", ""))
+
+        ordered = sorted(findings, key=_text_priority)
         lines.append("")
-        shown = findings if max_print <= 0 else findings[:max_print]
+        shown = ordered if max_print <= 0 else ordered[:max_print]
         lines.append(f"Findings ({len(shown)}/{len(findings)} shown):")
         for f in shown:
             lines.append(f"  [{f['severity']}] [{f['check']}] {f['message']}")
@@ -2829,6 +2987,8 @@ def main(argv: list[str] | None = None) -> int:
         extra_diff_pairs=args.diff_pairs,
         serpentine_min_gap_w=args.serpentine_min_gap_w,
         neckdown_max_len_mm=args.neckdown_max_len_mm,
+        power_neckdown_max_len_mm=args.power_neckdown_max_len_mm,
+        overlap_angle_deg=args.overlap_angle_deg,
         width_tol_mm=args.width_tol_mm,
         strict_width=args.strict_width,
         allow_layer_width_change=not args.no_layer_width_change,

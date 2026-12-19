@@ -679,6 +679,111 @@ class PcbGeomCheckTests(unittest.TestCase):
         self.assertEqual({f["details"]["kind"] for f in sw}, {"sw_bst_via", "sw_bst_multilayer"})
 
 
+    # ------------------------------------------------------------------
+    # 19. Same-net same-layer overlap (ALL nets incl. power & GND)
+    # ------------------------------------------------------------------
+    def test_same_net_overlap_subsumed_duplicate_partial_and_clean(self):
+        board = {
+            "units": "mm",
+            "tracks": [
+                # +5V_SYS: narrow trace (0.20 mm) subsumed inside wide trace (0.80 mm) -> ERROR
+                _seg("p_wide", "+5V_SYS", 1, 0, 0, 10, 0, 0.80),
+                _seg("p_narrow", "+5V_SYS", 1, 2, 0.15, 6, 0.15, 0.20),
+                # GND: collinear duplicate equal-width trace -> ERROR (not exempted!)
+                _seg("g_a", "GND", 1, 0, 5, 8, 5, 0.40),
+                _seg("g_b", "GND", 1, 1, 5.01, 7, 5.01, 0.40),
+                # SIG_PART: partial parallel edge overlap (w=0.40, center_dist=0.30 <= 0.40) -> WARN
+                _seg("s_a", "SIG_PART", 1, 0, 10, 8, 10, 0.40),
+                _seg("s_b", "SIG_PART", 1, 2, 10.30, 8, 10.30, 0.40),
+                # SIG_CLEAN: non-overlapping parallel traces (w=0.40, center_dist=0.80 > 0.40) -> clean
+                _seg("c_a", "SIG_CLEAN", 1, 0, 15, 8, 15, 0.40),
+                _seg("c_b", "SIG_CLEAN", 1, 0, 15.80, 8, 15.80, 0.40),
+                # SIG_SPLICE: collinear endpoint-to-endpoint (overlap=0) -> clean
+                _seg("sp_a", "SIG_SPLICE", 1, 0, 20, 5, 20, 0.30),
+                _seg("sp_b", "SIG_SPLICE", 1, 5, 20, 10, 20, 0.30),
+                # SIG_DUP_ID: identical segment ID -> skipped
+                _seg("dup_id", "SIG_DUP_ID", 1, 0, 25, 6, 25, 0.30),
+                _seg("dup_id", "SIG_DUP_ID", 1, 0, 25, 6, 25, 0.30),
+                # SIG_DIFF_LAYER: same XY but different layers -> clean
+                _seg("dl_a", "SIG_DIFF_LAYER", 1, 0, 30, 8, 30, 0.50),
+                _seg("dl_b", "SIG_DIFF_LAYER", 2, 0, 30, 8, 30, 0.50),
+                # SIG_ANGLED: angle diff ~10 deg (> 5 deg) -> clean
+                _seg("ang_a", "SIG_ANGLED", 1, 0, 35, 8, 35, 0.40),
+                _seg("ang_b", "SIG_ANGLED", 1, 0, 35, 8, 36.4, 0.40),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("same_net_overlap",)))
+        by_net = {f["net"]: f for f in r["findings"]}
+        self.assertEqual(set(by_net.keys()), {"+5V_SYS", "GND", "SIG_PART"})
+        self.assertEqual(by_net["+5V_SYS"]["severity"], "ERROR")
+        self.assertEqual(by_net["+5V_SYS"]["details"]["kind"], "subsumed_narrow_under_wide")
+        self.assertEqual(by_net["GND"]["severity"], "ERROR")
+        self.assertEqual(by_net["GND"]["details"]["kind"], "collinear_duplicate")
+        self.assertEqual(by_net["SIG_PART"]["severity"], "WARN")
+        self.assertEqual(by_net["SIG_PART"]["details"]["kind"], "partial_parallel_overlap")
+
+    def test_power_neckdown_tightened_vs_signal_unchanged(self):
+        board = {
+            "units": "mm",
+            "pads": [
+                _pad("p_5v_bad", "+5V_SYS", 1, 0, 0, 0.4, 0.4),
+                _pad("p_3v_ok", "+3V3", 1, 0, 5, 0.4, 0.4),
+                _pad("p_sig", "SPI_MOSI", 1, 0, 10, 0.4, 0.4),
+            ],
+            "tracks": [
+                # Power rail: 50 mil (1.27 mm) narrowed exit (> 0.8 mm default) -> ERROR
+                _seg("p5_neck", "+5V_SYS", 1, 0, 0, 1.27, 0, 0.25),
+                _seg("p5_main", "+5V_SYS", 1, 1.27, 0, 12.0, 0, 0.80),
+                # Power rail: 20 mil (0.508 mm) narrowed exit (<= 0.8 mm default) -> EXEMPT
+                _seg("p3_neck", "+3V3", 1, 0, 5, 0.508, 5, 0.25),
+                _seg("p3_main", "+3V3", 1, 0.508, 5, 12.0, 5, 0.80),
+                # Signal net: 50 mil (1.27 mm) neckdown (<= 1.5 mm signal default) -> EXEMPT
+                _seg("sig_neck", "SPI_MOSI", 1, 0, 10, 1.27, 10, 0.15),
+                _seg("sig_main", "SPI_MOSI", 1, 1.27, 10, 12.0, 10, 0.30),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("trace_width_uniformity",)))
+        by_net = {f["net"]: f for f in r["findings"]}
+        self.assertEqual(set(by_net.keys()), {"+5V_SYS"})
+        self.assertEqual(by_net["+5V_SYS"]["severity"], "ERROR")
+        self.assertEqual(by_net["+5V_SYS"]["details"]["segment_ids"], ["p5_neck"])
+
+    def test_text_report_prioritizes_power_width_errors_when_truncated(self):
+        findings = [
+            {
+                "check": "bad_angle",
+                "severity": "WARN",
+                "net": f"SIG_{i}",
+                "layer": "1",
+                "message": f"warn {i}",
+                "coords_mm": [],
+                "details": {},
+            }
+            for i in range(60)
+        ]
+        findings.append(
+            {
+                "check": "trace_width_uniformity",
+                "severity": "ERROR",
+                "net": "+5V_SYS",
+                "layer": "1",
+                "message": "critical power neckdown",
+                "coords_mm": [],
+                "details": {"net_class": "power"},
+            }
+        )
+        report = {
+            "units_detected": "mm",
+            "stats": {"tracks": 61, "vias": 0, "pads": 0, "diff_pairs": 0, "nets": 61},
+            "summary": {"totals": {"ERROR": 1, "WARN": 60, "INFO": 0}, "by_check": {}, "passed": False},
+            "findings": findings,
+        }
+        txt = gc.format_text_report(report, max_print=10)
+        self.assertIn("[ERROR] [trace_width_uniformity] critical power neckdown", txt)
+        self.assertIn("Findings (10/61 shown):", txt)
+        first_finding_line = [ln for ln in txt.splitlines() if ln.strip().startswith("[")][0]
+        self.assertIn("critical power neckdown", first_finding_line)
+
 import math  # noqa: E402
 
 if __name__ == "__main__":

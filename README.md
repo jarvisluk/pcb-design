@@ -30,7 +30,7 @@ skills/pcb-design/
 ├── agents/openai.yaml                # Agent metadata (Codex / OpenAI Agents)
 ├── scripts/
 │   ├── pcb_calc.py                   # Zero-dependency analytical PCB calculator (15 subcommands)
-│   ├── pcb_geom_check.py             # Zero-dependency PCB geometry & topology audit gate (18 checks)
+│   ├── pcb_geom_check.py             # Zero-dependency PCB geometry & topology audit gate (19 checks)
 │   └── pcb_silkscreen_check.py       # Zero-dependency silkscreen overlap, ownership & DFM gate (8 checks)
 └── references/
     ├── bga-hdi.md                    # BGA escape routing, fanout & HDI microvias
@@ -52,7 +52,7 @@ skills/pcb-design/
     └── thermal-management.md         # Copper area, weight & thermal via arrays
 tests/
 ├── pcb_calc_tests.py                 # Calculator unit tests (golden vectors + new subcommands)
-├── pcb_geom_check_tests.py           # Geometry & topology audit unit tests (18 defect classes)
+├── pcb_geom_check_tests.py           # Geometry & topology audit unit tests (19 defect classes)
 └── pcb_silkscreen_check_tests.py     # Silkscreen overlap, ownership & DFM unit tests (8 checks)
 ```
 
