@@ -3,13 +3,16 @@
 
 Zero third-party dependencies (Python 3 standard library only). Reads an
 EDA-exported PCB JSON snapshot (generic schema or CAD export) and
-runs five deterministic silkscreen checks:
+runs eight deterministic silkscreen checks:
 
-1. silk_overlap -- Same-layer silkscreen text-to-text / designator collisions (OBB SAT)
-2. silk_to_pad  -- Silkscreen text/lines overlapping or too close to exposed pads / solder mask openings
-3. silk_to_hole -- Silkscreen text/lines overlapping mounting holes, NPTH drills, or un-tented vias
-4. silk_to_edge -- Silkscreen text/lines clipped by or too close to board outline / edge
-5. silk_dfm     -- Minimum silkscreen text height and stroke/line width DFM limits
+1. silk_overlap                    -- Same-layer silkscreen text-to-text / designator collisions (OBB SAT)
+2. silk_to_pad                     -- Silkscreen text/lines overlapping or too close to exposed pads / solder mask openings
+3. silk_to_hole                    -- Silkscreen text/lines overlapping mounting holes, NPTH drills, or un-tented vias
+4. silk_to_edge                    -- Silkscreen text/lines clipped by or too close to board outline / edge
+5. silk_dfm                        -- Minimum silkscreen text height and stroke/line width DFM limits
+6. silkscreen_owner_distance       -- Designator drifting too far from its owning component body/pad bbox
+7. silkscreen_owner_ambiguity      -- Designator closer to a different same-side component than its owner
+8. silkscreen_orientation_consistency -- Non-standard or upside-down designator reading angles (prefer 0° / 90°)
 """
 
 from __future__ import annotations
@@ -33,6 +36,9 @@ ALL_CHECKS = (
     "silk_to_hole",
     "silk_to_edge",
     "silk_dfm",
+    "silkscreen_owner_distance",
+    "silkscreen_owner_ambiguity",
+    "silkscreen_orientation_consistency",
 )
 
 TOP_SILK_ALIASES = {
@@ -206,6 +212,24 @@ class OutlineSeg:
     ey: float
 
 
+@dataclass(frozen=True)
+class ComponentBox:
+    ref: str
+    layer: str  # "TOP" or "BOTTOM"
+    min_x: float
+    min_y: float
+    max_x: float
+    max_y: float
+
+    @property
+    def cx(self) -> float:
+        return 0.5 * (self.min_x + self.max_x)
+
+    @property
+    def cy(self) -> float:
+        return 0.5 * (self.min_y + self.max_y)
+
+
 @dataclass
 class Finding:
     check: str
@@ -232,6 +256,9 @@ class CheckConfig:
     via_severity: str = "WARN"
     check_tented_vias: bool = False
     use_aabb_only: bool = False
+    max_owner_dist_mm: float = 2.0
+    owner_ambiguity_margin_mm: float = 0.15
+    orientation_tol_deg: float = 2.0
     report_info: bool = False
     enabled_checks: tuple[str, ...] = ALL_CHECKS
 
@@ -659,7 +686,7 @@ def parse_board(
             rot = _to_float(_first_present(item, ("rotation", "rot", "angle")), 0.0)
             obb, has_explicit = _build_text_obb(item, txt, x, y, h if h > 0 else 1.0, rot, scale, config.char_aspect)
             kind = str(item.get("kind") or ("designator" if key == "designators" or item.get("isDesignator") else "text"))
-            comp = str(_first_present(item, ("comp", "component", "parent"), ""))
+            comp = str(_first_present(item, ("comp", "component", "owner", "refdes", "parent"), ""))
             texts.append(
                 SilkText(
                     text_id=tid,
@@ -1384,9 +1411,207 @@ def check_silk_dfm(
     return findings
 
 
+def _extract_components(raw: dict[str, Any], pads: list[Pad], scale: float) -> list[ComponentBox]:
+    comps: dict[tuple[str, str], ComponentBox] = {}
+    for c_key in ("components", "footprints"):
+        for item in _unwrap_list(raw.get(c_key)):
+            if not isinstance(item, dict):
+                continue
+            ref = str(_first_present(item, ("ref", "refdes", "designator", "name"), "")).strip()
+            if isinstance(item.get("designator"), dict):
+                ref = str(_first_present(item["designator"], ("text", "value", "name"), ref)).strip()
+            if not ref:
+                continue
+            layer = _norm_silk_layer(item.get("layer"), strict_silk_only=False) or "TOP"
+            bbox = item.get("bbox")
+            if isinstance(bbox, list) and len(bbox) == 4:
+                x0, y0, x1, y1 = (_to_float(v) * scale for v in bbox)
+                comps[(ref, layer)] = ComponentBox(ref, layer, min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+            elif isinstance(bbox, dict) and "minX" in bbox and "maxX" in bbox:
+                x0, y0 = _to_float(bbox["minX"]) * scale, _to_float(bbox["minY"]) * scale
+                x1, y1 = _to_float(bbox["maxX"]) * scale, _to_float(bbox["maxY"]) * scale
+                comps[(ref, layer)] = ComponentBox(ref, layer, min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+            elif item.get("width") is not None and item.get("height") is not None:
+                cx = _to_float(_first_present(item, ("x", "cx", "centerX"))) * scale
+                cy = _to_float(_first_present(item, ("y", "cy", "centerY"))) * scale
+                hw = 0.5 * _to_float(item.get("width")) * scale
+                hh = 0.5 * _to_float(item.get("height")) * scale
+                comps[(ref, layer)] = ComponentBox(ref, layer, cx - hw, cy - hh, cx + hw, cy + hh)
+            elif item.get("x") is not None and item.get("y") is not None:
+                cx = _to_float(_first_present(item, ("x", "cx", "centerX"))) * scale
+                cy = _to_float(_first_present(item, ("y", "cy", "centerY"))) * scale
+                comps[(ref, layer)] = ComponentBox(ref, layer, cx, cy, cx, cy)
+
+    # Augment/derive component bboxes from pads when pads share a component ref
+    pad_groups: dict[str, list[Pad]] = defaultdict(list)
+    for p in pads:
+        if p.comp:
+            pad_groups[p.comp.strip()].append(p)
+    for ref, gpads in pad_groups.items():
+        min_x = min(p.aabb()[0] for p in gpads)
+        min_y = min(p.aabb()[1] for p in gpads)
+        max_x = max(p.aabb()[2] for p in gpads)
+        max_y = max(p.aabb()[3] for p in gpads)
+        side_layers = {p.layer for p in gpads if p.layer in ("TOP", "BOTTOM")}
+        layer = next(iter(side_layers)) if len(side_layers) == 1 else "TOP"
+        key = (ref, layer)
+        if key in comps:
+            old = comps[key]
+            comps[key] = ComponentBox(
+                ref,
+                layer,
+                min(old.min_x, min_x),
+                min(old.min_y, min_y),
+                max(old.max_x, max_x),
+                max(old.max_y, max_y),
+            )
+        else:
+            comps[key] = ComponentBox(ref, layer, min_x, min_y, max_x, max_y)
+
+    return list(comps.values())
+
+
+def _pt_to_box_dist(px: float, py: float, box: ComponentBox) -> float:
+    dx = max(box.min_x - px, 0.0, px - box.max_x)
+    dy = max(box.min_y - py, 0.0, py - box.max_y)
+    return math.hypot(dx, dy)
+
+
+def _resolve_owner_box(t: SilkText, comp_by_layer_ref: dict[tuple[str, str], ComponentBox], comp_by_ref: dict[str, ComponentBox]) -> ComponentBox | None:
+    for candidate in (t.comp.strip(), t.text.strip()):
+        if not candidate:
+            continue
+        if (t.layer, candidate) in comp_by_layer_ref:
+            return comp_by_layer_ref[(t.layer, candidate)]
+        if candidate in comp_by_ref and (t.kind == "designator" or candidate == t.comp.strip()):
+            return comp_by_ref[candidate]
+    return None
+
+
+def check_owner_distance_and_ambiguity(
+    texts: list[SilkText],
+    components: list[ComponentBox],
+    config: CheckConfig,
+    run_dist: bool,
+    run_ambig: bool,
+) -> list[Finding]:
+    if not components or (not run_dist and not run_ambig):
+        return []
+    findings: list[Finding] = []
+    comp_by_layer_ref: dict[tuple[str, str], ComponentBox] = {(c.layer, c.ref): c for c in components}
+    comp_by_ref: dict[str, ComponentBox] = {c.ref: c for c in components}
+    comps_by_layer: dict[str, list[ComponentBox]] = defaultdict(list)
+    for c in components:
+        comps_by_layer[c.layer].append(c)
+
+    max_d = max(config.max_owner_dist_mm, 0.0)
+    margin = max(config.owner_ambiguity_margin_mm, 0.0)
+
+    for t in texts:
+        owner = _resolve_owner_box(t, comp_by_layer_ref, comp_by_ref)
+        if owner is None:
+            continue
+        tx, ty = t.obb.cx, t.obb.cy
+        d_owner = _pt_to_box_dist(tx, ty, owner)
+
+        if run_dist and d_owner > max_d + EPS:
+            findings.append(
+                Finding(
+                    check="silkscreen_owner_distance",
+                    severity="WARN",
+                    layer=t.layer,
+                    element=f"{t.text} -> {owner.ref}",
+                    message=(
+                        f"Designator '{t.text}' ({t.text_id}) on {t.layer} is {d_owner:.2f} mm "
+                        f"from owner {owner.ref} (> {max_d:.2f} mm limit)"
+                    ),
+                    coords_mm=[_round_pt(tx, ty), _round_pt(owner.cx, owner.cy)],
+                    details={
+                        "text": t.text,
+                        "text_id": t.text_id,
+                        "owner": owner.ref,
+                        "distance_mm": round(d_owner, 4),
+                        "threshold_mm": max_d,
+                    },
+                )
+            )
+
+        if run_ambig:
+            best_other: ComponentBox | None = None
+            best_other_d = math.inf
+            for c in comps_by_layer.get(t.layer, ()):
+                if c.ref == owner.ref:
+                    continue
+                d_c = _pt_to_box_dist(tx, ty, c)
+                if d_c < best_other_d:
+                    best_other_d = d_c
+                    best_other = c
+            if best_other is not None and best_other_d + margin < d_owner:
+                findings.append(
+                    Finding(
+                        check="silkscreen_owner_ambiguity",
+                        severity="WARN",
+                        layer=t.layer,
+                        element=f"{t.text} ({owner.ref} vs {best_other.ref})",
+                        message=(
+                            f"Designator '{t.text}' ({t.text_id}) on {t.layer} is closer to "
+                            f"{best_other.ref} ({best_other_d:.2f} mm) than owner {owner.ref} ({d_owner:.2f} mm)"
+                        ),
+                        coords_mm=[_round_pt(tx, ty), _round_pt(best_other.cx, best_other.cy), _round_pt(owner.cx, owner.cy)],
+                        details={
+                            "text": t.text,
+                            "text_id": t.text_id,
+                            "owner": owner.ref,
+                            "owner_dist_mm": round(d_owner, 4),
+                            "closer_component": best_other.ref,
+                            "closer_dist_mm": round(best_other_d, 4),
+                            "margin_mm": margin,
+                        },
+                    )
+                )
+
+    return findings
+
+
+def check_orientation_consistency(texts: list[SilkText], config: CheckConfig) -> list[Finding]:
+    findings: list[Finding] = []
+    tol = max(config.orientation_tol_deg, 0.0)
+    for t in texts:
+        if t.kind != "designator" and not t.comp:
+            continue
+        ang = t.rotation_deg % 360.0
+        # Standard readable orientations: 0 deg (horizontal) or 90 deg (vertical bottom-to-top)
+        ok_0 = min(ang, 360.0 - ang) <= tol
+        ok_90 = abs(ang - 90.0) <= tol
+        if ok_0 or ok_90:
+            continue
+        findings.append(
+            Finding(
+                check="silkscreen_orientation_consistency",
+                severity="WARN",
+                layer=t.layer,
+                element=t.text,
+                message=(
+                    f"Designator '{t.text}' ({t.text_id}) on {t.layer} has non-standard reading angle "
+                    f"{ang:.1f} deg (prefer 0 or 90 deg)"
+                ),
+                coords_mm=[_round_pt(t.obb.cx, t.obb.cy)],
+                details={
+                    "text": t.text,
+                    "text_id": t.text_id,
+                    "rotation_deg": round(ang, 2),
+                    "tolerance_deg": tol,
+                },
+            )
+        )
+    return findings
+
+
 def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[str, Any]:
     cfg = config or CheckConfig()
     texts, silk_lines, pads, vias, holes, outline_segs, outline_polys, units = parse_board(raw, cfg)
+    scale = MIL_TO_MM if units == "mil" else 1.0
+    components = _extract_components(raw, pads, scale)
 
     findings: list[Finding] = []
     enabled = set(cfg.enabled_checks)
@@ -1401,6 +1626,18 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
         findings.extend(check_silk_to_edge(texts, silk_lines, outline_segs, outline_polys, cfg))
     if "silk_dfm" in enabled:
         findings.extend(check_silk_dfm(texts, silk_lines, cfg))
+    if "silkscreen_owner_distance" in enabled or "silkscreen_owner_ambiguity" in enabled:
+        findings.extend(
+            check_owner_distance_and_ambiguity(
+                texts,
+                components,
+                cfg,
+                run_dist="silkscreen_owner_distance" in enabled,
+                run_ambig="silkscreen_owner_ambiguity" in enabled,
+            )
+        )
+    if "silkscreen_orientation_consistency" in enabled:
+        findings.extend(check_orientation_consistency(texts, cfg))
 
     by_check: dict[str, dict[str, int]] = {
         c: {"ERROR": 0, "WARN": 0, "INFO": 0} for c in ALL_CHECKS
@@ -1451,6 +1688,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--via-severity", choices=("ERROR", "WARN"), default="WARN", help="Severity for un-tented via overlaps")
     p.add_argument("--check-tented-vias", action="store_true", help="Also check tented vias for silkscreen overlap")
     p.add_argument("--aabb-only", action="store_true", help="Use conservative AABB instead of rotated OBB SAT for text-to-text checks")
+    p.add_argument("--max-owner-dist-mm", type=float, default=2.0, help="Max designator distance to owning component bbox before WARN (default 2.0 mm)")
+    p.add_argument("--owner-ambiguity-margin-mm", type=float, default=0.15, help="Margin before flagging designator closer to another component (default 0.15 mm)")
+    p.add_argument("--orientation-tol-deg", type=float, default=2.0, help="Angle tolerance around 0/90 deg for designator reading orientation (default 2.0 deg)")
     p.add_argument("--max-print", type=int, default=50, help="Max findings printed in text mode (0 = all)")
     return p
 
@@ -1511,6 +1751,9 @@ def main(argv: list[str] | None = None) -> int:
         via_severity=args.via_severity,
         check_tented_vias=args.check_tented_vias,
         use_aabb_only=args.aabb_only,
+        max_owner_dist_mm=args.max_owner_dist_mm,
+        owner_ambiguity_margin_mm=args.owner_ambiguity_margin_mm,
+        orientation_tol_deg=args.orientation_tol_deg,
         report_info=args.report_info,
         enabled_checks=enabled,
     )

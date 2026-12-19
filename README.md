@@ -31,7 +31,7 @@ skills/pcb-design/
 ├── scripts/
 │   ├── pcb_calc.py                   # Zero-dependency analytical PCB calculator (15 subcommands)
 │   ├── pcb_geom_check.py             # Zero-dependency PCB geometry & topology audit gate (18 checks)
-│   └── pcb_silkscreen_check.py       # Zero-dependency silkscreen overlap & DFM audit gate (5 checks)
+│   └── pcb_silkscreen_check.py       # Zero-dependency silkscreen overlap, ownership & DFM gate (8 checks)
 └── references/
     ├── bga-hdi.md                    # BGA escape routing, fanout & HDI microvias
     ├── crystal-clock.md              # Passive crystal & oscillator loop discipline (ST AN2867)
@@ -53,7 +53,7 @@ skills/pcb-design/
 tests/
 ├── pcb_calc_tests.py                 # Calculator unit tests (golden vectors + new subcommands)
 ├── pcb_geom_check_tests.py           # Geometry & topology audit unit tests (18 defect classes)
-└── pcb_silkscreen_check_tests.py     # Silkscreen overlap & DFM unit tests (5 defect classes)
+└── pcb_silkscreen_check_tests.py     # Silkscreen overlap, ownership & DFM unit tests (8 checks)
 ```
 
 ## Installation
