@@ -108,6 +108,42 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
     "crystal": ("crystal_layout_check",),
 }
 
+# Prefixes that are NOT USB3/PCIe/SATA/HDMI SuperSpeed differential pairs even if
+# they contain TX1/TX2/RX1/RX2 (e.g. 13.56 MHz NFC reader antenna drivers CI522_TX1/TX2).
+NON_USB3_DIFF_RE = re.compile(
+    r"(?:^|[_-])(?:CI522|RC522|MFRC\d*|FM175\d*|PN53\d|NFC|RFID|HF[_-]?COIL|UART\d*|USART\d*|RS485|RS232|CAN\d*|I2S|BLE|ANT|LORA|SUBG)(?:$|[_-]|[0-9])",
+    re.IGNORECASE,
+)
+EXPLICIT_SUPERSPEED_RE = re.compile(
+    r"(?:^|[_-])(?:SSTX|SSRX|PCIE|SATA|HDMI|TMDS|USB3)(?:$|[_-]|[PMN0-9])",
+    re.IGNORECASE,
+)
+
+# Built-in named diff-pair classes usable from --rules-manifest (skew_max_mm, length_max_mm, max_vias)
+NAMED_DIFF_CLASSES: dict[str, dict[str, float | int | None]] = {
+    "usb3_pcie_sata_hdmi": {"skew_max_mm": 0.127, "length_max_mm": 139.7, "max_vias": 2},
+    "hdmi": {"skew_max_mm": 0.127, "length_max_mm": 101.6, "max_vias": 2},
+    "usb2": {"skew_max_mm": 1.27, "length_max_mm": 304.8, "max_vias": 4},
+    "mipi": {"skew_max_mm": 0.5, "length_max_mm": 254.0, "max_vias": 2},
+    "nfc_13m56": {"skew_max_mm": 5.0, "length_max_mm": None, "max_vias": None},
+    "rf_antenna": {"skew_max_mm": None, "length_max_mm": None, "max_vias": None},
+}
+
+DEFAULT_RF_EXEMPT_CHECKS: tuple[str, ...] = (
+    "narrow_serpentine",
+    "bad_angle",
+    "micro_segment_staircase",
+    "gnd_stitching_via_distance",
+)
+
+DEFAULT_KEEPOUT_EXEMPT_CHECKS: tuple[str, ...] = (
+    "narrow_serpentine",
+    "bad_angle",
+    "micro_segment_staircase",
+    "gnd_stitching_via_distance",
+    "closed_loop",
+)
+
 # Default protocol-aligned diff-pair skew & length limits (references/protocol-profiles.md)
 DEFAULT_DIFF_SKEW_RULES: tuple[tuple[str, re.Pattern[str], float], ...] = (
     (
@@ -304,6 +340,7 @@ class CheckConfig:
     crystal_max_len_mm: float = 8.0
     report_info: bool = False
     enabled_checks: tuple[str, ...] = ALL_CHECKS
+    rules_manifest: dict[str, Any] | None = None
 
 
 def _to_float(val: Any, default: float = 0.0) -> float:
@@ -546,24 +583,226 @@ def parse_board(
 # Net classification helpers
 # ---------------------------------------------------------------------------
 
-def is_gnd_net(net: str) -> bool:
-    return bool(GND_NET_RE.match(net.strip()))
-
-
-def is_power_net(net: str, extra_patterns: list[str]) -> bool:
-    name = net.strip()
-    if is_gnd_net(name):
-        return False
-    if POWER_NET_RE.match(name):
-        return True
-    for pat in extra_patterns:
-        if fnmatch.fnmatchcase(name.upper(), pat.upper()):
+def _matches_any_glob(name: str, patterns: list[str] | tuple[str, ...]) -> bool:
+    upper = name.strip().upper()
+    for pat in patterns:
+        if pat and fnmatch.fnmatchcase(upper, str(pat).strip().upper()):
             return True
     return False
 
 
-def is_high_speed_or_rf(net: str, diff_net_set: set[str]) -> bool:
+def _manifest_net_classes(config: CheckConfig | None) -> dict[str, list[str]]:
+    if not config or not config.rules_manifest:
+        return {}
+    nc = config.rules_manifest.get("net_classes")
+    if not isinstance(nc, dict):
+        return {}
+    return {
+        str(k).strip().lower(): [str(p).strip() for p in v if str(p).strip()]
+        for k, v in nc.items()
+        if isinstance(v, list)
+    }
+
+
+def _extract_net_tokens(net: str) -> list[str]:
+    """Extract base net name and any diff-pair leg names from 'PAIR (P/N)'."""
+    s = net.strip()
+    tokens = [s]
+    if "(" in s and s.endswith(")"):
+        prefix, rest = s.split("(", 1)
+        if prefix.strip():
+            tokens.append(prefix.strip())
+        inner = rest[:-1]
+        for part in inner.split("/"):
+            if part.strip():
+                tokens.append(part.strip())
+    return tokens
+
+
+def _match_manifest_diff_rule(
+    probe_names: list[str],
+    config: CheckConfig,
+) -> tuple[str | None, dict[str, Any] | None]:
+    manifest = config.rules_manifest or {}
+    diff_rules = manifest.get("diff_pairs")
+    if not isinstance(diff_rules, dict):
+        return None, None
+    for pat, raw_rule in diff_rules.items():
+        pat_str = str(pat).strip()
+        if not pat_str:
+            continue
+        if any(fnmatch.fnmatchcase(n.upper(), pat_str.upper()) for n in probe_names if n):
+            if isinstance(raw_rule, str):
+                cls_name = raw_rule.strip()
+                base = dict(NAMED_DIFF_CLASSES.get(cls_name.lower(), {}))
+                base["class"] = cls_name
+                return pat_str, base
+            if isinstance(raw_rule, dict):
+                cls_name = str(raw_rule.get("class") or "").strip()
+                merged = dict(NAMED_DIFF_CLASSES.get(cls_name.lower(), {})) if cls_name else {}
+                merged.update(raw_rule)
+                return pat_str, merged
+    return None, None
+
+
+def load_rules_manifest(path: str | Path) -> dict[str, Any]:
+    p = Path(path)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Rules manifest must be a JSON object: {path}")
+    return data
+
+
+def _apply_manifest_to_config(cfg: CheckConfig) -> CheckConfig:
+    manifest = cfg.rules_manifest
+    if not isinstance(manifest, dict):
+        return cfg
+    nc = _manifest_net_classes(cfg)
+    exemptions = manifest.get("exemptions") if isinstance(manifest.get("exemptions"), dict) else {}
+
+    extra_power = [p for p in nc.get("power", []) if p not in cfg.power_net_patterns]
+    extra_gnd_stitch = [
+        str(p).strip()
+        for p in (exemptions.get("gnd_stitching") or [])
+        if str(p).strip() and str(p).strip() not in cfg.gnd_stitch_exempt_patterns
+    ]
+    extra_multi_via = [
+        str(p).strip()
+        for p in (exemptions.get("multi_via") or [])
+        if str(p).strip() and str(p).strip() not in cfg.allow_multi_via_patterns
+    ]
+    if not (extra_power or extra_gnd_stitch or extra_multi_via):
+        return cfg
+    return CheckConfig(
+        **{
+            **{f: getattr(cfg, f) for f in cfg.__dataclass_fields__},
+            "power_net_patterns": list(cfg.power_net_patterns) + extra_power,
+            "gnd_stitch_exempt_patterns": list(cfg.gnd_stitch_exempt_patterns) + extra_gnd_stitch,
+            "allow_multi_via_patterns": list(cfg.allow_multi_via_patterns) + extra_multi_via,
+        }
+    )
+
+
+def _match_keepout_zone(
+    finding: Finding,
+    zones: list[dict[str, Any]],
+) -> str | None:
+    net_tokens = _extract_net_tokens(finding.net)
+    for zone in zones:
+        if not isinstance(zone, dict):
+            continue
+        exempt_checks = zone.get("exempt_checks")
+        if exempt_checks is None:
+            allowed = set(DEFAULT_KEEPOUT_EXEMPT_CHECKS)
+        elif isinstance(exempt_checks, list):
+            allowed = {str(c).strip() for c in exempt_checks if str(c).strip()}
+        else:
+            allowed = set(DEFAULT_KEEPOUT_EXEMPT_CHECKS)
+        if "*" not in allowed and finding.check not in allowed:
+            continue
+
+        z_nets = zone.get("nets")
+        if isinstance(z_nets, list) and z_nets:
+            if not any(_matches_any_glob(tok, [str(p) for p in z_nets]) for tok in net_tokens):
+                continue
+
+        z_layers = zone.get("layers")
+        if isinstance(z_layers, list) and z_layers:
+            layer_pats = [str(l).strip().upper() for l in z_layers if str(l).strip()]
+            if "ALL" not in layer_pats and not _matches_any_glob(finding.layer, layer_pats):
+                continue
+
+        bbox = zone.get("bbox_mm")
+        if isinstance(bbox, list) and len(bbox) == 4 and finding.coords_mm:
+            x0, y0, x1, y1 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+            xmin, xmax = min(x0, x1), max(x0, x1)
+            ymin, ymax = min(y0, y1), max(y0, y1)
+            in_box = any(
+                len(pt) >= 2 and xmin - EPS <= float(pt[0]) <= xmax + EPS and ymin - EPS <= float(pt[1]) <= ymax + EPS
+                for pt in finding.coords_mm
+            )
+            if not in_box:
+                continue
+
+        return str(zone.get("name") or zone.get("kind") or "keepout_zone")
+    return None
+
+
+def _apply_manifest_exemptions(findings: list[Finding], config: CheckConfig) -> list[Finding]:
+    manifest = config.rules_manifest
+    if not isinstance(manifest, dict):
+        return findings
+    exemptions = manifest.get("exemptions")
+    if not isinstance(exemptions, dict):
+        return findings
+
+    rf_nets = [str(p).strip() for p in (exemptions.get("rf_nets") or []) if str(p).strip()]
+    zones = exemptions.get("keepout_zones") if isinstance(exemptions.get("keepout_zones"), list) else []
+    by_check = exemptions.get("by_check") if isinstance(exemptions.get("by_check"), dict) else {}
+
+    out: list[Finding] = []
+    for f in findings:
+        reason: str | None = None
+        net_tokens = _extract_net_tokens(f.net)
+
+        if f.check in by_check and isinstance(by_check[f.check], list):
+            pats = [str(p).strip() for p in by_check[f.check] if str(p).strip()]
+            if any(_matches_any_glob(tok, pats) for tok in net_tokens):
+                reason = f"manifest:exemptions.by_check.{f.check}"
+
+        if reason is None and rf_nets and f.check in DEFAULT_RF_EXEMPT_CHECKS:
+            if any(_matches_any_glob(tok, rf_nets) for tok in net_tokens):
+                reason = "manifest:exemptions.rf_nets"
+
+        if reason is None and zones:
+            zone_name = _match_keepout_zone(f, zones)
+            if zone_name:
+                reason = f"manifest:keepout:{zone_name}"
+
+        if reason is not None:
+            if config.report_info:
+                f.severity = "INFO"
+                f.details = {**f.details, "exempted_by": reason}
+                out.append(f)
+            continue
+        out.append(f)
+    return out
+
+
+def is_gnd_net(net: str, extra_patterns: list[str] | None = None) -> bool:
+    name = net.strip()
+    if GND_NET_RE.match(name):
+        return True
+    if extra_patterns and _matches_any_glob(name, extra_patterns):
+        return True
+    return False
+
+
+def is_power_net(
+    net: str,
+    extra_patterns: list[str],
+    signal_patterns: list[str] | None = None,
+) -> bool:
+    name = net.strip()
+    if is_gnd_net(name):
+        return False
+    if signal_patterns and _matches_any_glob(name, signal_patterns):
+        return False
+    if extra_patterns and _matches_any_glob(name, extra_patterns):
+        return True
+    if POWER_NET_RE.match(name):
+        return True
+    return False
+
+
+def is_high_speed_or_rf(
+    net: str,
+    diff_net_set: set[str],
+    extra_hs_patterns: list[str] | None = None,
+) -> bool:
     if net in diff_net_set:
+        return True
+    if extra_hs_patterns and _matches_any_glob(net, extra_hs_patterns):
         return True
     return bool(HIGH_SPEED_NET_RE.search(net))
 
@@ -809,8 +1048,9 @@ def check_closed_loops(
         if len(raw_segs) < 2:
             continue
 
-        net_is_gnd = is_gnd_net(net)
-        net_is_pwr = is_power_net(net, config.power_net_patterns)
+        net_classes = _manifest_net_classes(config)
+        net_is_gnd = is_gnd_net(net, net_classes.get("gnd"))
+        net_is_pwr = is_power_net(net, config.power_net_patterns, net_classes.get("signal"))
         net_class = "gnd" if net_is_gnd else ("power" if net_is_pwr else "signal")
 
         # Split T-junctions per layer once for both passes
@@ -1614,7 +1854,8 @@ def check_trace_width_uniformity(
             continue
 
         net_pads = pads_by_net.get(net, [])
-        is_pwr = is_power_net(net, config.power_net_patterns) or is_gnd_net(net)
+        net_classes = _manifest_net_classes(config)
+        is_pwr = is_power_net(net, config.power_net_patterns, net_classes.get("signal")) or is_gnd_net(net, net_classes.get("gnd"))
         is_hs = is_high_speed_or_rf(net, diff_net_set)
         is_critical = is_pwr or is_hs
 
@@ -2068,7 +2309,16 @@ def _match_via_count_limit(net: str, config: CheckConfig) -> tuple[int | None, s
     for pat, max_vias in config.via_count_limits:
         if fnmatch.fnmatchcase(net.upper(), pat.upper()):
             return max_vias, f"override:{pat}"
+    pat_str, manifest_rule = _match_manifest_diff_rule([net], config)
+    if manifest_rule is not None and "max_vias" in manifest_rule:
+        mv = manifest_rule.get("max_vias")
+        if mv is None:
+            return None, f"manifest:{manifest_rule.get('class') or pat_str}"
+        return int(mv), f"manifest:{manifest_rule.get('class') or pat_str}"
+    is_non_usb3 = bool(NON_USB3_DIFF_RE.search(net)) and not bool(EXPLICIT_SUPERSPEED_RE.search(net))
     for rule_name, pattern, max_vias in DEFAULT_VIA_COUNT_RULES:
+        if rule_name.startswith("usb3") and is_non_usb3:
+            continue
         if pattern.search(net):
             return max_vias, rule_name
     return None, None
@@ -2388,7 +2638,10 @@ def check_micro_segment_staircase(
 # ---------------------------------------------------------------------------
 
 def _match_diff_rule(name: str, rules: tuple[tuple[str, re.Pattern[str], float], ...]) -> tuple[float | None, str | None]:
+    is_non_usb3 = bool(NON_USB3_DIFF_RE.search(name)) and not bool(EXPLICIT_SUPERSPEED_RE.search(name))
     for rule_name, pat, val in rules:
+        if rule_name.startswith("usb3") and is_non_usb3:
+            continue
         if pat.search(name):
             return val, rule_name
     return None, None
@@ -2412,10 +2665,17 @@ def check_diff_pair_skew(
         if config.diff_skew_max_mm is not None:
             limit_mm, rule_name = config.diff_skew_max_mm, "cli_override"
         else:
-            probe = f"{dp.name} {dp.pos_net} {dp.neg_net}"
-            limit_mm, rule_name = _match_diff_rule(probe, DEFAULT_DIFF_SKEW_RULES)
-            if limit_mm is None:
-                limit_mm, rule_name = 1.27, "default_50mil"
+            pat_str, manifest_rule = _match_manifest_diff_rule([dp.name, dp.pos_net, dp.neg_net], config)
+            if manifest_rule is not None and ("skew_max_mm" in manifest_rule or manifest_rule.get("exempt")):
+                if manifest_rule.get("exempt") or manifest_rule.get("skew_max_mm") is None:
+                    continue
+                limit_mm = float(manifest_rule["skew_max_mm"])
+                rule_name = f"manifest:{manifest_rule.get('class') or pat_str}"
+            else:
+                probe = f"{dp.name} {dp.pos_net} {dp.neg_net}"
+                limit_mm, rule_name = _match_diff_rule(probe, DEFAULT_DIFF_SKEW_RULES)
+                if limit_mm is None:
+                    limit_mm, rule_name = 1.27, "default_50mil"
 
         if skew > limit_mm + EPS:
             findings.append(
@@ -2467,10 +2727,17 @@ def check_diff_pair_length_limit(
         if config.diff_length_max_mm is not None:
             limit_mm, rule_name = config.diff_length_max_mm, "cli_override"
         else:
-            probe = f"{dp.name} {dp.pos_net} {dp.neg_net}"
-            limit_mm, rule_name = _match_diff_rule(probe, DEFAULT_DIFF_LENGTH_RULES)
-            if limit_mm is None:
-                continue
+            pat_str, manifest_rule = _match_manifest_diff_rule([dp.name, dp.pos_net, dp.neg_net], config)
+            if manifest_rule is not None and ("length_max_mm" in manifest_rule or manifest_rule.get("exempt")):
+                if manifest_rule.get("exempt") or manifest_rule.get("length_max_mm") is None:
+                    continue
+                limit_mm = float(manifest_rule["length_max_mm"])
+                rule_name = f"manifest:{manifest_rule.get('class') or pat_str}"
+            else:
+                probe = f"{dp.name} {dp.pos_net} {dp.neg_net}"
+                limit_mm, rule_name = _match_diff_rule(probe, DEFAULT_DIFF_LENGTH_RULES)
+                if limit_mm is None:
+                    continue
 
         if max_len > limit_mm + EPS:
             findings.append(
@@ -2887,7 +3154,7 @@ def _parse_via_count_limits_json(raw: dict[str, Any]) -> list[tuple[str, int]]:
 
 
 def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[str, Any]:
-    cfg = config or CheckConfig()
+    cfg = _apply_manifest_to_config(config or CheckConfig())
     segments, vias, pads, diff_pairs, units = parse_board(raw, cfg)
     pours = parse_pours(raw)
 
@@ -2962,6 +3229,8 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
     if "same_net_overlap" in enabled:
         findings.extend(check_same_net_overlap(segments_by_net, cfg))
 
+    findings = _apply_manifest_exemptions(findings, cfg)
+
     by_check: dict[str, dict[str, int]] = {
         c: {"ERROR": 0, "WARN": 0, "INFO": 0} for c in ALL_CHECKS
     }
@@ -3026,6 +3295,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-json", default=None, help="Write full untruncated JSON report to this file path")
     p.add_argument("--fail-on-warn", action="store_true", help="Exit non-zero on WARN as well as ERROR")
     p.add_argument("--report-info", action="store_true", help="Include INFO/exempt items in report")
+    p.add_argument("--rules-manifest", default=None, help="Path to unified per-board JSON rules manifest")
     p.add_argument("--checks", default=",".join(ALL_CHECKS), help="Comma-separated checks to run")
     p.add_argument("--group", default="", help=f"Comma-separated check groups to run ({', '.join(CHECK_GROUPS.keys())})")
     p.add_argument("--only", default="", help="Comma-separated exact check names to run (overrides --checks)")
@@ -3190,6 +3460,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Unknown check(s): {', '.join(unknown)}", file=sys.stderr)
             return 2
 
+    manifest_data: dict[str, Any] | None = None
+    if args.rules_manifest:
+        manifest_data = load_rules_manifest(args.rules_manifest)
+
+    manifest_data: dict[str, Any] | None = None
+    if args.rules_manifest:
+        manifest_data = load_rules_manifest(args.rules_manifest)
+
     cfg = CheckConfig(
         units=args.units,
         angle_tol_deg=args.angle_tol_deg,
@@ -3236,6 +3514,7 @@ def main(argv: list[str] | None = None) -> int:
         enabled_checks=enabled,
         include_power_loops=args.include_power_loops,
         strict_power_loops=args.strict_power_loops,
+        rules_manifest=manifest_data,
     )
 
     report = run_audit(raw, cfg)

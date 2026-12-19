@@ -951,6 +951,127 @@ class PcbGeomCheckTests(unittest.TestCase):
         self.assertEqual(r["findings"][0]["severity"], "ERROR")
         self.assertEqual(r["findings"][0]["details"]["metric"], "annular_ring")
 
+    # ------------------------------------------------------------------
+    # 24. Tightened usb3 regex: NFC CI522_TX does not false-match usb3
+    # ------------------------------------------------------------------
+    def test_nfc_tx_not_flagged_as_usb3_skew_or_via_limit(self):
+        board = {
+            "units": "mm",
+            "diffPairs": [
+                {"name": "CI522_TX", "positiveNet": "CI522_TX1", "negativeNet": "CI522_TX2"},
+                {"name": "USB3_TX", "positiveNet": "SSTX1_P", "negativeNet": "SSTX1_N"},
+            ],
+            "tracks": [
+                # NFC 13.56 MHz pair: skew 0.5 mm (> 0.127 mm USB3, <= 1.27 mm default) -> PASS
+                _seg("n1", "CI522_TX1", 1, 0, 0, 10.0, 0, 0.25),
+                _seg("n2", "CI522_TX2", 1, 0, 0.5, 10.5, 0.5, 0.25),
+                # Real USB3 pair: skew 0.5 mm (> 0.127 mm) -> ERROR
+                _seg("u1", "SSTX1_P", 1, 0, 5, 10.0, 5, 0.15),
+                _seg("u2", "SSTX1_N", 1, 0, 5.3, 10.5, 5.3, 0.15),
+            ],
+            "vias": [
+                *[_via(f"nv{i}", "CI522_TX1", i * 3, 2) for i in range(3)],
+                *[_via(f"uv{i}", "SSTX1_P", i * 3, 7) for i in range(3)],
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("diff_pair_skew", "signal_via_count_limit")))
+        skew_nets = [f["net"] for f in r["findings"] if f["check"] == "diff_pair_skew"]
+        via_nets = [f["net"] for f in r["findings"] if f["check"] == "signal_via_count_limit"]
+        self.assertEqual(len(skew_nets), 1)
+        self.assertIn("USB3_TX", skew_nets[0])
+        self.assertEqual(via_nets, ["SSTX1_P"])
+
+    # ------------------------------------------------------------------
+    # 25. --rules-manifest overrides diff_pair_skew, net_classes & RF/keepout exemptions
+    # ------------------------------------------------------------------
+    def test_rules_manifest_overrides_and_exemptions(self):
+        board = {
+            "units": "mm",
+            "diffPairs": [
+                {"name": "CI522_TX", "positiveNet": "CI522_TX1", "negativeNet": "CI522_TX2"},
+            ],
+            "tracks": [
+                # CI522_TX skew = 2.0 mm (<= 5.0 mm nfc_13m56 manifest override -> PASS)
+                _seg("n1", "CI522_TX1", 1, 0, 0, 20.0, 0, 0.25),
+                _seg("n2", "CI522_TX2", 1, 0, 0.5, 22.0, 0.5, 0.25),
+                # BLE_ANT intentional meander with 90-deg corner -> exempt via rf_nets
+                _seg("rf1", "BLE_ANT", 1, 0, 10, 5, 10, 0.30),
+                _seg("rf2", "BLE_ANT", 1, 5, 10, 5, 15, 0.30),
+                # HF coil trace inside keepout bbox with 90-deg corner -> exempt via keepout_zones
+                _seg("hf1", "HF_COIL_A", 1, 15, 15, 20, 15, 0.30),
+                _seg("hf2", "HF_COIL_A", 1, 20, 15, 20, 20, 0.30),
+                # V_SENSE_ADC declared signal (overrides POWER_NET_RE? No, checks non-power class)
+                _seg("vs1", "VIN_SENSE", 1, 0, 30, 10, 30, 0.15),
+                _seg("vs2", "VIN_SENSE", 1, 10, 30, 12, 30, 0.30),
+            ],
+        }
+        manifest = {
+            "version": 1,
+            "net_classes": {
+                "signal": ["VIN_SENSE"],
+                "power": ["CUSTOM_RAIL"],
+            },
+            "diff_pairs": {
+                "CI522_TX": {"class": "nfc_13m56", "skew_max_mm": 5.0, "max_vias": None},
+            },
+            "exemptions": {
+                "rf_nets": ["BLE_ANT*"],
+                "keepout_zones": [
+                    {
+                        "name": "HF_NFC_NO_POUR",
+                        "kind": "hf_coil_no_pour",
+                        "nets": ["HF_COIL_*"],
+                        "layers": ["ALL"],
+                        "bbox_mm": [10.0, 10.0, 30.0, 30.0],
+                        "exempt_checks": ["bad_angle", "narrow_serpentine"],
+                    }
+                ],
+            },
+        }
+        self.assertFalse(gc.is_power_net("VIN_SENSE", [], ["VIN_SENSE"]))
+        self.assertTrue(gc.is_power_net("CUSTOM_RAIL", ["CUSTOM_RAIL"], ["VIN_SENSE"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            board_path = Path(tmp) / "board.json"
+            manifest_path = Path(tmp) / "rules_manifest.json"
+            board_path.write_text(json.dumps(board), encoding="utf-8")
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    str(board_path),
+                    "--rules-manifest",
+                    str(manifest_path),
+                    "--only",
+                    "diff_pair_skew,bad_angle,trace_width_uniformity",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["summary"]["by_check"]["diff_pair_skew"]["ERROR"], 0)
+            self.assertEqual(report["summary"]["by_check"]["bad_angle"]["WARN"], 0)
+            self.assertEqual(report["summary"]["by_check"]["bad_angle"]["ERROR"], 0)
+            # VIN_SENSE declared signal -> trace_width_uniformity classifies it as signal (not power)
+            tw_findings = [f for f in report["findings"] if f["check"] == "trace_width_uniformity" and f["net"] == "VIN_SENSE"]
+            self.assertTrue(all(f["details"]["net_class"] == "signal" for f in tw_findings))
+
+        # With report_info=True, exempted findings are downgraded to INFO with exempted_by metadata
+        r_info = gc.run_audit(
+            board,
+            gc.CheckConfig(
+                enabled_checks=("bad_angle",),
+                rules_manifest=manifest,
+                report_info=True,
+            ),
+        )
+        self.assertTrue(any(f["severity"] == "INFO" and f["details"].get("exempted_by") == "manifest:exemptions.rf_nets" for f in r_info["findings"]))
+        self.assertTrue(any(f["severity"] == "INFO" and f["details"].get("exempted_by") == "manifest:keepout:HF_NFC_NO_POUR" for f in r_info["findings"]))
+
 import math  # noqa: E402
 
 if __name__ == "__main__":

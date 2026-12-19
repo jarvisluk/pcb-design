@@ -241,6 +241,58 @@ class PcbSchCheckTests(unittest.TestCase):
             saved = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["summary"]["by_check"]["decoupling_proximity"]["ERROR"], 1)
 
+    def test_usb_cc_dfp_drp_inference_and_rules_manifest(self):
+        design = {
+            "sch_components": [
+                {"ref": "J1", "value": "USB-C_DN1"},
+                {"ref": "J2", "value": "USB-C_RP"},
+                {"ref": "J3", "value": "USB-C_CUSTOM"},
+                {"ref": "J4", "value": "USB-C_DRP"},
+                {"ref": "J5", "value": "USB-C_SINK"},
+                {"ref": "R_RP", "value": "56k"},
+            ],
+            "sch_pins": [],
+            "netlist": {
+                "DN1_CC1": ["J1.A5"],              # Inferred DFP from DN1 net name
+                "PORT_CC1": ["J2.A5", "R_RP.1"],   # Inferred DFP from Rp pull-up to +5V
+                "+5V": ["R_RP.2"],
+                "CUSTOM_CC1": ["J3.A5"],           # Explicit DFP in rules manifest
+                "DRP_CC1": ["J4.A5"],              # Inferred DRP from net name
+                "SINK_CC1": ["J5.A5"],             # Explicit UFP in rules manifest -> MUST flag missing Rd
+            },
+        }
+        manifest = {
+            "version": 1,
+            "usb_ports": {
+                "J3": {"role": "DFP", "nets": ["CUSTOM_CC1"]},
+                "J5": "UFP",
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            in_path = Path(tmp) / "sch.json"
+            mf_path = Path(tmp) / "rules_manifest.json"
+            in_path.write_text(json.dumps(design), encoding="utf-8")
+            mf_path.write_text(json.dumps(manifest), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    str(in_path),
+                    "--rules-manifest",
+                    str(mf_path),
+                    "--only",
+                    "usb_cc_and_esd_order",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            report = json.loads(proc.stdout)
+            flagged = {(f["net"], f["details"]["kind"]) for f in report["findings"]}
+            self.assertEqual(flagged, {("SINK_CC1", "missing_cc_rd")})
+
 
 if __name__ == "__main__":
     unittest.main()

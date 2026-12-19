@@ -24,6 +24,7 @@ Runs five deterministic schematic & placement-proximity checks:
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import math
 import re
@@ -64,6 +65,14 @@ POWER_NET_NAME_RE = re.compile(
 RF_PIN_RE = re.compile(r"(?:^|[_-])(?:RF|ANT|RFIO|RFO|RFI|TX_RF|RX_RF)(?:$|[_-]|[0-9])", re.IGNORECASE)
 ANT_VALUE_RE = re.compile(r"(?:ANT|ANTENNA|2\.4G|U\.FL|IPEX|SMA|COAX)", re.IGNORECASE)
 CC_NET_RE = re.compile(r"(?:^|[_-])CC[12](?:$|[_-])", re.IGNORECASE)
+DFP_CC_NET_RE = re.compile(
+    r"(?:^|[_-])(?:DN\d+|DFP|DOWNSTREAM|HOST|SRC|SOURCE)(?:$|[_-])",
+    re.IGNORECASE,
+)
+DRP_CC_NET_RE = re.compile(
+    r"(?:^|[_-])(?:DRP|DUAL)(?:$|[_-])",
+    re.IGNORECASE,
+)
 USB_SIG_NET_RE = re.compile(
     r"(?:USB|D_?[PNM]|DP|DM|SSTX|SSRX|TX[12][PNM]|RX[12][PNM]|CC[12])",
     re.IGNORECASE,
@@ -158,6 +167,7 @@ class CheckConfig:
     rd_tol_ratio: float = 0.05
     report_info: bool = False
     enabled_checks: tuple[str, ...] = ALL_CHECKS
+    rules_manifest: dict[str, Any] | None = None
 
 
 def _to_float(val: Any) -> float | None:
@@ -179,6 +189,107 @@ def _first(obj: dict[str, Any], keys: tuple[str, ...], default: Any = None) -> A
 
 def is_gnd_net(net: str) -> bool:
     return bool(GND_NET_RE.match(net.strip()))
+
+
+def is_power_net(net: str) -> bool:
+    name = net.strip()
+    if is_gnd_net(name):
+        return False
+    return bool(POWER_NET_NAME_RE.match(name))
+
+
+def load_rules_manifest(path: str | Path) -> dict[str, Any]:
+    p = Path(path)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Rules manifest must be a JSON object: {path}")
+    return data
+
+
+def _normalize_usb_role(raw_role: str | None) -> str | None:
+    if not raw_role:
+        return None
+    r = raw_role.strip().upper()
+    if r in ("DFP", "SOURCE", "SRC", "HOST"):
+        return "DFP"
+    if r in ("UFP", "SINK", "SNK", "DEVICE"):
+        return "UFP"
+    if r in ("DRP", "DUAL", "DUAL_ROLE"):
+        return "DRP"
+    return None
+
+
+def _manifest_usb_port_role(
+    net: str,
+    members: set[str],
+    manifest: dict[str, Any] | None,
+) -> str | None:
+    if not isinstance(manifest, dict):
+        return None
+    usb_ports = manifest.get("usb_ports")
+    if not isinstance(usb_ports, dict):
+        return None
+    net_upper = net.strip().upper()
+    # 1. Exact/glob match against connector refs in members or port entries with "nets"
+    for key, val in usb_ports.items():
+        key_str = str(key).strip()
+        if not key_str:
+            continue
+        if isinstance(val, str):
+            role = _normalize_usb_role(val)
+            nets_list: list[str] = []
+        elif isinstance(val, dict):
+            role = _normalize_usb_role(str(val.get("role") or ""))
+            raw_nets = val.get("nets")
+            nets_list = [str(n).strip() for n in raw_nets if str(n).strip()] if isinstance(raw_nets, list) else []
+        else:
+            continue
+        if role is None:
+            continue
+        if any(fnmatch.fnmatchcase(m.upper(), key_str.upper()) for m in members):
+            return role
+        if fnmatch.fnmatchcase(net_upper, key_str.upper()):
+            return role
+        if any(fnmatch.fnmatchcase(net_upper, pat.upper()) for pat in nets_list):
+            return role
+    return None
+
+
+def _infer_usb_port_role(
+    net: str,
+    members: set[str],
+    data: DesignData,
+    cfg: CheckConfig,
+) -> tuple[str, str]:
+    """Return (role, source) where role is 'DFP', 'UFP', or 'DRP'."""
+    manifest_role = _manifest_usb_port_role(net, members, cfg.rules_manifest)
+    if manifest_role is not None:
+        return manifest_role, "rules_manifest"
+
+    for r in sorted(members):
+        comp = data.sch_comps.get(r)
+        if comp:
+            comp_role = _normalize_usb_role(comp.role)
+            if comp_role is not None:
+                return comp_role, f"component_role:{r}"
+
+    if DFP_CC_NET_RE.search(net):
+        return "DFP", "inferred:net_name"
+    if DRP_CC_NET_RE.search(net):
+        return "DRP", "inferred:net_name"
+
+    has_pullup = any(
+        _is_res(data.sch_comps.get(r), r) and any(is_power_net(rn) for rn in data.nets_by_comp.get(r, set()))
+        for r in members
+    )
+    has_pulldown = any(
+        _is_res(data.sch_comps.get(r), r) and any(is_gnd_net(rn) for rn in data.nets_by_comp.get(r, set()))
+        for r in members
+    )
+    if has_pullup and not has_pulldown:
+        return "DFP", "inferred:rp_pullup"
+
+    return "UFP", "default"
 
 
 def parse_capacitance_pf(value: str) -> float | None:
@@ -804,7 +915,8 @@ def check_usb_cc_and_esd_order(data: DesignData, cfg: CheckConfig) -> list[Findi
     cc_nets = sorted(n for n in data.netlist_nets if CC_NET_RE.search(n))
     for net in cc_nets:
         members = data.comps_by_net.get(net, set())
-        if any(data.sch_comps[r].role.lower() in ("source", "dfp") for r in members if r in data.sch_comps):
+        role, _role_src = _infer_usb_port_role(net, members, data, cfg)
+        if role in ("DFP", "DRP"):
             continue
         if not any(_is_conn(data.sch_comps.get(r), r) for r in members):
             continue
@@ -1127,6 +1239,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-print", type=int, default=0, help="Legacy flat global cap in text mode (default 0 = disabled)")
     p.add_argument("--fail-on-warn", action="store_true", help="Exit non-zero on WARN as well as ERROR")
     p.add_argument("--report-info", action="store_true", help="Include INFO items in report")
+    p.add_argument("--rules-manifest", default=None, help="Path to unified per-board JSON rules manifest")
     p.add_argument("--decap-warn-mm", type=float, default=2.0)
     p.add_argument("--decap-error-mm", type=float, default=3.5)
     p.add_argument("--decap-sch-warn", type=float, default=80.0)
@@ -1154,6 +1267,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Unknown check(s): {', '.join(unknown)}", file=sys.stderr)
         return 2
 
+    manifest_data: dict[str, Any] | None = None
+    if args.rules_manifest:
+        manifest_data = load_rules_manifest(args.rules_manifest)
+
     cfg = CheckConfig(
         decap_warn_mm=args.decap_warn_mm,
         decap_error_mm=args.decap_error_mm,
@@ -1165,6 +1282,7 @@ def main(argv: list[str] | None = None) -> int:
         fb_max_mm=args.fb_max_mm,
         report_info=args.report_info,
         enabled_checks=enabled,
+        rules_manifest=manifest_data,
     )
 
     report = run_audit(raw, cfg)
