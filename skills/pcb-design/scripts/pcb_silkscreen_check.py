@@ -41,6 +41,7 @@ ALL_CHECKS = (
     "silkscreen_owner_distance",
     "silkscreen_owner_ambiguity",
     "silkscreen_orientation_consistency",
+    "silk_outline_intrusion",
 )
 
 TOP_SILK_ALIASES = {
@@ -261,6 +262,7 @@ class CheckConfig:
     max_owner_dist_mm: float = 2.0
     owner_ambiguity_margin_mm: float = 0.15
     orientation_tol_deg: float = 2.0
+    outline_clearance_mm: float = 0.0
     report_info: bool = False
     enabled_checks: tuple[str, ...] = ALL_CHECKS
 
@@ -1609,6 +1611,274 @@ def check_orientation_consistency(texts: list[SilkText], config: CheckConfig) ->
     return findings
 
 
+def _seg_clip_length_in_aabb(
+    sx: float, sy: float, ex: float, ey: float,
+    min_x: float, min_y: float, max_x: float, max_y: float,
+) -> float:
+    """Liang-Barsky exact clipped length of segment inside an axis-aligned box."""
+    dx = ex - sx
+    dy = ey - sy
+    t0, t1 = 0.0, 1.0
+    for p, q in (
+        (-dx, sx - min_x),
+        (dx, max_x - sx),
+        (-dy, sy - min_y),
+        (dy, max_y - sy),
+    ):
+        if abs(p) <= 1e-12:
+            if q < -EPS:
+                return 0.0
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return 0.0
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return 0.0
+                if r < t1:
+                    t1 = r
+    if t1 <= t0:
+        return 0.0
+    return (t1 - t0) * math.hypot(dx, dy)
+
+
+def _segs_share_endpoint(a: SilkLine, b: SilkLine, tol: float = 0.05) -> bool:
+    return (
+        math.hypot(a.sx - b.sx, a.sy - b.sy) <= tol
+        or math.hypot(a.sx - b.ex, a.sy - b.ey) <= tol
+        or math.hypot(a.ex - b.sx, a.ey - b.sy) <= tol
+        or math.hypot(a.ex - b.ex, a.ey - b.ey) <= tol
+    )
+
+
+def _is_enclosing_box(a: ComponentBox, b: ComponentBox) -> bool:
+    """True if one component box strictly encloses a much smaller nested component (e.g. RF shield)."""
+    area_a = max(a.max_x - a.min_x, 0.0) * max(a.max_y - a.min_y, 0.0)
+    area_b = max(b.max_x - b.min_x, 0.0) * max(b.max_y - b.min_y, 0.0)
+    if area_a <= EPS or area_b <= EPS:
+        return False
+    if (
+        a.min_x <= b.min_x + EPS
+        and a.max_x >= b.max_x - EPS
+        and a.min_y <= b.min_y + EPS
+        and a.max_y >= b.max_y - EPS
+        and area_a >= 2.5 * area_b
+    ):
+        return True
+    if (
+        b.min_x <= a.min_x + EPS
+        and b.max_x >= a.max_x - EPS
+        and b.min_y <= a.min_y + EPS
+        and b.max_y >= a.max_y - EPS
+        and area_b >= 2.5 * area_a
+    ):
+        return True
+    return False
+
+
+def _resolve_line_owner(
+    ln: SilkLine,
+    same_layer_comps: list[ComponentBox],
+) -> str:
+    if ln.comp.strip():
+        return ln.comp.strip()
+    if not same_layer_comps:
+        return ""
+    mx = 0.5 * (ln.sx + ln.ex)
+    my = 0.5 * (ln.sy + ln.ey)
+    scored: list[tuple[float, str]] = []
+    for c in same_layer_comps:
+        d = _pt_to_box_dist(mx, my, c)
+        if d <= 0.5:
+            scored.append((d, c.ref))
+    if not scored:
+        return ""
+    scored.sort(key=lambda item: item[0])
+    if len(scored) == 1 or (scored[1][0] - scored[0][0] >= 0.15):
+        return scored[0][1]
+    return ""
+
+
+def check_silk_outline_intrusion(
+    silk_lines: list[SilkLine],
+    texts: list[SilkText],
+    components: list[ComponentBox],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Detect silkscreen outline intrusion into foreign component bodies, foreign outlines, or text."""
+    findings: list[Finding] = []
+    if not silk_lines:
+        return findings
+
+    clr = max(config.outline_clearance_mm, 0.0)
+    gap_tol = max(clr, max(config.silk_gap_mm, 0.0))
+
+    comps_by_layer: dict[str, list[ComponentBox]] = defaultdict(list)
+    comp_lookup: dict[tuple[str, str], ComponentBox] = {}
+    for c in components:
+        comps_by_layer[c.layer].append(c)
+        comp_lookup[(c.layer, c.ref)] = c
+
+    # Pre-resolve line owners and AABBs
+    resolved_owners: list[str] = [
+        _resolve_line_owner(ln, comps_by_layer.get(ln.layer, [])) for ln in silk_lines
+    ]
+    line_aabbs: list[tuple[float, float, float, float]] = [ln.aabb() for ln in silk_lines]
+
+    # 1) Silkscreen outline intruding into another same-side component body/bbox
+    for idx, ln in enumerate(silk_lines):
+        owner = resolved_owners[idx]
+        owner_box = comp_lookup.get((ln.layer, owner)) if owner else None
+        la = line_aabbs[idx]
+        for comp in comps_by_layer.get(ln.layer, []):
+            if owner and owner == comp.ref:
+                continue
+            bw = comp.max_x - comp.min_x
+            bh = comp.max_y - comp.min_y
+            if bw <= EPS or bh <= EPS:
+                continue
+            if owner_box is not None and _is_enclosing_box(owner_box, comp):
+                continue
+            ca = (comp.min_x, comp.min_y, comp.max_x, comp.max_y)
+            if not _aabb_overlap(la, ca, margin=clr):
+                continue
+            comp_obb = OBB(comp.cx, comp.cy, 0.5 * bw, 0.5 * bh, 0.0)
+            dist = _seg_to_obb_dist(ln.sx, ln.sy, ln.ex, ln.ey, comp_obb) - 0.5 * ln.width
+            if dist < clr - EPS:
+                in_len = _seg_clip_length_in_aabb(
+                    ln.sx, ln.sy, ln.ex, ln.ey,
+                    comp.min_x - 0.5 * ln.width,
+                    comp.min_y - 0.5 * ln.width,
+                    comp.max_x + 0.5 * ln.width,
+                    comp.max_y + 0.5 * ln.width,
+                )
+                owner_tag = f"{owner}:{ln.line_id}" if owner else ln.line_id
+                findings.append(
+                    Finding(
+                        check="silk_outline_intrusion",
+                        severity="WARN",
+                        layer=ln.layer,
+                        element=f"{owner_tag} -> {comp.ref}",
+                        message=(
+                            f"Silkscreen outline {owner_tag} on {ln.layer} "
+                            f"{'intrudes into' if dist <= EPS else 'violates clearance to'} "
+                            f"component {comp.ref} body: gap {max(dist, 0.0):.3f} mm "
+                            f"(intrusion {in_len:.2f} mm, threshold {clr:.2f} mm)"
+                        ),
+                        coords_mm=[
+                            _round_pt(0.5 * (ln.sx + ln.ex), 0.5 * (ln.sy + ln.ey)),
+                            _round_pt(comp.cx, comp.cy),
+                        ],
+                        details={
+                            "subtype": "outline_into_component",
+                            "line_id": ln.line_id,
+                            "owner": owner,
+                            "target_component": comp.ref,
+                            "gap_mm": round(max(dist, 0.0), 4),
+                            "intrusion_len_mm": round(in_len, 4),
+                            "threshold_mm": clr,
+                            "overlapping": dist <= EPS,
+                        },
+                    )
+                )
+
+    # 2) Cross-component silkscreen outline-to-outline collision
+    n_lines = len(silk_lines)
+    for i in range(n_lines):
+        a = silk_lines[i]
+        oa = resolved_owners[i]
+        aa = line_aabbs[i]
+        for j in range(i + 1, n_lines):
+            b = silk_lines[j]
+            if a.layer != b.layer:
+                continue
+            ob = resolved_owners[j]
+            if oa and oa == ob:
+                continue
+            if not oa and not ob and _segs_share_endpoint(a, b):
+                continue
+            if not _aabb_overlap(aa, line_aabbs[j], margin=gap_tol):
+                continue
+            dist = _seg_to_seg_dist(a.sx, a.sy, a.ex, a.ey, b.sx, b.sy, b.ex, b.ey) - 0.5 * (a.width + b.width)
+            if dist < gap_tol - EPS:
+                la_tag = f"{oa}:{a.line_id}" if oa else a.line_id
+                lb_tag = f"{ob}:{b.line_id}" if ob else b.line_id
+                findings.append(
+                    Finding(
+                        check="silk_outline_intrusion",
+                        severity="WARN",
+                        layer=a.layer,
+                        element=f"{la_tag} <-> {lb_tag}",
+                        message=(
+                            f"Silkscreen outlines {la_tag} and {lb_tag} on {a.layer} "
+                            f"{'overlap/cross' if dist <= EPS else 'violate clearance'}: "
+                            f"gap {max(dist, 0.0):.3f} mm < {gap_tol:.2f} mm"
+                        ),
+                        coords_mm=[
+                            _round_pt(0.5 * (a.sx + a.ex), 0.5 * (a.sy + a.ey)),
+                            _round_pt(0.5 * (b.sx + b.ex), 0.5 * (b.sy + b.ey)),
+                        ],
+                        details={
+                            "subtype": "outline_to_outline",
+                            "line_a": a.line_id,
+                            "owner_a": oa,
+                            "line_b": b.line_id,
+                            "owner_b": ob,
+                            "gap_mm": round(max(dist, 0.0), 4),
+                            "threshold_mm": gap_tol,
+                            "overlapping": dist <= EPS,
+                        },
+                    )
+                )
+
+    # 3) Silkscreen outline overlapping silkscreen text
+    text_aabbs = [t.obb.aabb() for t in texts]
+    for idx, ln in enumerate(silk_lines):
+        owner = resolved_owners[idx]
+        la = line_aabbs[idx]
+        for t, ta in zip(texts, text_aabbs):
+            if t.layer != ln.layer:
+                continue
+            if not _aabb_overlap(la, ta, margin=gap_tol):
+                continue
+            dist = _seg_to_obb_dist(ln.sx, ln.sy, ln.ex, ln.ey, t.obb) - 0.5 * ln.width
+            if dist < gap_tol - EPS:
+                owner_tag = f"{owner}:{ln.line_id}" if owner else ln.line_id
+                findings.append(
+                    Finding(
+                        check="silk_outline_intrusion",
+                        severity="WARN",
+                        layer=ln.layer,
+                        element=f"{owner_tag} -> {t.text}",
+                        message=(
+                            f"Silkscreen outline {owner_tag} on {ln.layer} "
+                            f"{'overlaps' if dist <= EPS else 'violates clearance to'} "
+                            f"text '{t.text}' ({t.text_id}): gap {max(dist, 0.0):.3f} mm < {gap_tol:.2f} mm"
+                        ),
+                        coords_mm=[
+                            _round_pt(0.5 * (ln.sx + ln.ex), 0.5 * (ln.sy + ln.ey)),
+                            _round_pt(t.obb.cx, t.obb.cy),
+                        ],
+                        details={
+                            "subtype": "outline_to_text",
+                            "line_id": ln.line_id,
+                            "owner": owner,
+                            "text": t.text,
+                            "text_id": t.text_id,
+                            "text_comp": t.comp,
+                            "gap_mm": round(max(dist, 0.0), 4),
+                            "threshold_mm": gap_tol,
+                            "overlapping": dist <= EPS,
+                        },
+                    )
+                )
+
+    return findings
+
+
 def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[str, Any]:
     cfg = config or CheckConfig()
     texts, silk_lines, pads, vias, holes, outline_segs, outline_polys, units = parse_board(raw, cfg)
@@ -1640,6 +1910,8 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
         )
     if "silkscreen_orientation_consistency" in enabled:
         findings.extend(check_orientation_consistency(texts, cfg))
+    if "silk_outline_intrusion" in enabled:
+        findings.extend(check_silk_outline_intrusion(silk_lines, texts, components, cfg))
 
     by_check: dict[str, dict[str, int]] = {
         c: {"ERROR": 0, "WARN": 0, "INFO": 0} for c in ALL_CHECKS
@@ -1695,6 +1967,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-owner-dist-mm", type=float, default=2.0, help="Max designator distance to owning component bbox before WARN (default 2.0 mm)")
     p.add_argument("--owner-ambiguity-margin-mm", type=float, default=0.15, help="Margin before flagging designator closer to another component (default 0.15 mm)")
     p.add_argument("--orientation-tol-deg", type=float, default=2.0, help="Angle tolerance around 0/90 deg for designator reading orientation (default 2.0 deg)")
+    p.add_argument("--outline-clearance-mm", type=float, default=0.0, help="Min clearance from component silkscreen outline to foreign component bodies/outlines/text (default 0.0 mm)")
     p.add_argument("--max-per-check", type=_audit_output.non_negative_int, default=0, help="Max findings printed per check in grouped text mode (default 0 = unlimited)")
     p.add_argument("--max-print", type=_audit_output.non_negative_int, default=0, help="Max findings printed in text mode (default 0 = unlimited)")
     _audit_output.add_output_filter_args(p)
@@ -1825,6 +2098,7 @@ def main(argv: list[str] | None = None) -> int:
         max_owner_dist_mm=args.max_owner_dist_mm,
         owner_ambiguity_margin_mm=args.owner_ambiguity_margin_mm,
         orientation_tol_deg=args.orientation_tol_deg,
+        outline_clearance_mm=args.outline_clearance_mm,
         report_info=args.report_info,
         enabled_checks=enabled,
     )

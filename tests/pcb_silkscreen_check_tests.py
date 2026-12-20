@@ -150,6 +150,52 @@ class PcbSilkscreenCheckTests(unittest.TestCase):
         warns = [f for f in report["findings"] if f["check"] == "silkscreen_orientation_consistency"]
         self.assertEqual([w["element"] for w in warns], ["R3", "R4", "R5"])
 
+    def test_silk_outline_intrusion_body_outline_text_and_exemptions(self):
+        board = {
+            "units": "mm",
+            "board_outline": {"minX": 0, "minY": 0, "maxX": 60, "maxY": 40},
+            "components": [
+                {"ref": "U1", "layer": "TOP", "x": 10, "y": 10, "width": 4.0, "height": 4.0},
+                {"ref": "R1", "layer": "TOP", "x": 15, "y": 10, "width": 2.0, "height": 1.2},
+                # Opposite side component overlapping U1 in XY must NOT trigger
+                {"ref": "C_BOT", "layer": "BOTTOM", "x": 10, "y": 10, "width": 4.0, "height": 4.0},
+                # Enclosing RF shield SH1 surrounding R_IN must NOT trigger
+                {"ref": "SH1", "layer": "TOP", "x": 40, "y": 20, "width": 20.0, "height": 20.0},
+                {"ref": "R_IN", "layer": "TOP", "x": 40, "y": 20, "width": 2.0, "height": 1.2},
+            ],
+            "silk_lines": [
+                # U1's own clean top edge (exempt from U1 itself)
+                {"id": "u1_ok", "comp": "U1", "layer": "TOP", "sx": 8.0, "sy": 12.2, "ex": 12.0, "ey": 12.2, "width": 0.15},
+                # U1's right outline extends into R1's body (x=14..16, y=9.4..10.6) -> outline_into_component
+                {"id": "u1_bad", "comp": "U1", "layer": "TOP", "sx": 12.2, "sy": 10.0, "ex": 15.2, "ey": 10.0, "width": 0.15},
+                # R1's left outline crosses u1_bad -> outline_to_outline
+                {"id": "r1_edge", "comp": "R1", "layer": "TOP", "sx": 13.8, "sy": 9.0, "ex": 13.8, "ey": 11.0, "width": 0.15},
+                # SH1 outline inside SH1/R_IN region: enclosing shield exempt for R_IN
+                {"id": "sh_top", "comp": "SH1", "layer": "TOP", "sx": 30.0, "sy": 30.0, "ex": 50.0, "ey": 30.0, "width": 0.15},
+                # R_IN outline inside SH1: nested inside enclosing shield -> exempt
+                {"id": "rin_edge", "comp": "R_IN", "layer": "TOP", "sx": 39.0, "sy": 20.8, "ex": 41.0, "ey": 20.8, "width": 0.15},
+                # Silk line overlapping text T_HIT -> outline_to_text
+                {"id": "l_txt", "comp": "U1", "layer": "TOP", "sx": 20.0, "sy": 25.0, "ex": 25.0, "ey": 25.0, "width": 0.15},
+            ],
+            "silk_texts": [
+                {"id": "t_hit", "text": "R9", "comp": "R9", "kind": "designator", "layer": "TOP", "x": 22.5, "y": 25.0, "height": 1.0, "strokeWidth": 0.15, "rotation": 0},
+            ],
+        }
+        report = sc.run_audit(board, sc.CheckConfig(enabled_checks=("silk_outline_intrusion",)))
+        self.assertTrue(report["summary"]["passed"])
+        findings = report["findings"]
+        subtypes = {f["details"]["subtype"] for f in findings}
+        self.assertIn("outline_into_component", subtypes)
+        self.assertIn("outline_to_outline", subtypes)
+        self.assertIn("outline_to_text", subtypes)
+
+        # Verify U1 -> R1 body intrusion quantified and C_BOT / SH1 / R_IN exempt
+        body_hits = [f for f in findings if f["details"]["subtype"] == "outline_into_component"]
+        self.assertEqual(len(body_hits), 1)
+        self.assertEqual(body_hits[0]["details"]["owner"], "U1")
+        self.assertEqual(body_hits[0]["details"]["target_component"], "R1")
+        self.assertGreater(body_hits[0]["details"]["intrusion_len_mm"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
