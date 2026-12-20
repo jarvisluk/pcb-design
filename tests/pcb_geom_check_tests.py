@@ -1446,6 +1446,171 @@ class PcbGeomCheckTests(unittest.TestCase):
         self.assertEqual(report["findings"][0]["details"]["net_class"], "power")
 
 
+    def test_false_positive_fixes_spatial_pours_angles_collinear_and_diff_aggregation(self) -> None:
+        # 1. power_plane_via_transition spatial containment: outside pour -> 0, inside pour -> 1
+        pour_board = {
+            "units": "mm",
+            "diffPairs": [{"name": "USB", "positiveNet": "USB_DP", "negativeNet": "USB_DM"}],
+            "pours": [
+                {"id": "p_5v", "net": "+5V_SYS", "layer": 16, "bbox": [20.0, 20.0, 30.0, 30.0]},
+            ],
+            "tracks": [
+                _seg("t_out1", "USB_DP", 1, 0, 0, 5, 0),
+                _seg("t_out2", "USB_DP", 16, 5, 0, 10, 0),
+                _seg("t_in1", "USB_DM", 1, 20, 25, 25, 25),
+                _seg("t_in2", "USB_DM", 16, 25, 25, 30, 25),
+            ],
+            "vias": [
+                _via("v_out", "USB_DP", 5, 0),
+                _via("v_in", "USB_DM", 25, 25),
+            ],
+        }
+        r_pour = gc.run_audit(pour_board, gc.CheckConfig(enabled_checks=("power_plane_via_transition",)))
+        self.assertEqual(len(r_pour["findings"]), 1)
+        self.assertEqual(r_pour["findings"][0]["net"], "USB_DM")
+        self.assertTrue(r_pour["findings"][0]["details"]["pour_geometry_present"])
+
+        # 2. dangling_trace_stub: geometryless pour export downgrades power branch to WARN, keeps HS ERROR
+        stub_board = {
+            "units": "mm",
+            "diffPairs": [{"name": "U3", "positiveNet": "U3_TXP", "negativeNet": "U3_TXM"}],
+            "pours": [{"id": "gnd_l1", "net": "GND", "layer": 1}],
+            "vias": [
+                _via("vp1", "+5V_AUX", 0, 0),
+                _via("vp2", "+5V_AUX", 10, 0),
+                _via("vu1", "U3_TXP", 0, 10),
+                _via("vu2", "U3_TXP", 10, 10),
+            ],
+            "tracks": [
+                _seg("pmain", "+5V_AUX", 1, 0, 0, 10, 0, 0.3),
+                _seg("pbranch", "+5V_AUX", 1, 5, 0, 5, 3.0, 0.3),
+                _seg("umain", "U3_TXP", 1, 0, 10, 10, 10, 0.15),
+                _seg("ustub", "U3_TXP", 1, 5, 10, 5, 10.6, 0.15),
+            ],
+        }
+        r_stub = gc.run_audit(stub_board, gc.CheckConfig(enabled_checks=("dangling_trace_stub",)))
+        by_net = {f["net"]: f for f in r_stub["findings"]}
+        self.assertEqual(by_net["+5V_AUX"]["severity"], "WARN")
+        self.assertTrue(by_net["+5V_AUX"]["details"].get("possible_unexported_pour_anchor"))
+        self.assertEqual(by_net["U3_TXP"]["severity"], "ERROR")
+
+        # 3. micro_segment_staircase: collinear split straight trace & clean 135-deg chamfer exempt
+        micro_board = {
+            "units": "mm",
+            "diffPairs": [{"name": "HS", "positiveNet": "HS_P", "negativeNet": "HS_N"}],
+            "tracks": [
+                # Collinear split into 4 x 0.2 mm segments -> merges to 0.8 mm straight line -> 0 findings
+                _seg("c1", "HS_P", 1, 0.0, 0.0, 0.2, 0.0, 0.15),
+                _seg("c2", "HS_P", 1, 0.2, 0.0, 0.4, 0.0, 0.15),
+                _seg("c3", "HS_P", 1, 0.4, 0.0, 0.6, 0.0, 0.15),
+                _seg("c4", "HS_P", 1, 0.6, 0.0, 0.8, 0.0, 0.15),
+                # Clean 2-seg 135-deg chamfer flanked by long trunks -> exempt
+                _seg("b_pre", "HS_N", 1, 0.0, 5.0, 5.0, 5.0, 0.15),
+                _seg("b1", "HS_N", 1, 5.0, 5.0, 5.2, 5.2, 0.15),
+                _seg("b2", "HS_N", 1, 5.2, 5.2, 5.2, 5.4, 0.15),
+                _seg("b_post", "HS_N", 1, 5.2, 5.4, 5.2, 10.0, 0.15),
+            ],
+        }
+        r_micro = gc.run_audit(micro_board, gc.CheckConfig(enabled_checks=("micro_segment_staircase",)))
+        self.assertEqual(r_micro["findings"], [])
+
+        # 4. bad_angle: 176.5 deg near-straight exempt, GND 90 deg exempt, pad fanout 90 deg exempt, acute stays ERROR
+        angle_board = {
+            "units": "mm",
+            "diffPairs": [{"name": "U3", "positiveNet": "U3_RXP", "negativeNet": "U3_RXM"}],
+            "pads": [_pad("p_rx", "U3_RXM", 1, 20.0, 0.0, 0.6, 0.6)],
+            "tracks": [
+                # 176.5 deg nearly straight on HS -> exempt
+                _seg("ns1", "U3_RXP", 1, 0.0, 0.0, 5.0, 0.0, 0.15),
+                _seg("ns2", "U3_RXP", 1, 5.0, 0.0, 10.0, 0.305, 0.15),
+                # 90 deg on GND -> exempt unless strict_angles
+                _seg("g1", "GND", 1, 0.0, 10.0, 5.0, 10.0, 0.3),
+                _seg("g2", "GND", 1, 5.0, 10.0, 5.0, 15.0, 0.3),
+                # 90 deg inside pad fanout -> exempt
+                _seg("f1", "U3_RXM", 1, 20.0, 0.0, 20.3, 0.0, 0.15),
+                _seg("f2", "U3_RXM", 1, 20.3, 0.0, 20.3, 5.0, 0.15),
+                # Acute bend inside pad fanout -> STILL ERROR (even without strict_angles)
+                _seg("ac1", "U3_RXM", 1, 19.7, -0.3, 20.0, -0.3, 0.15),
+                _seg("ac2", "U3_RXM", 1, 20.0, -0.3, 19.8, -0.1, 0.15),
+            ],
+        }
+        r_ang = gc.run_audit(angle_board, gc.CheckConfig(enabled_checks=("bad_angle",)))
+        self.assertEqual(len(r_ang["findings"]), 1)
+        self.assertEqual(r_ang["findings"][0]["details"]["kind"], "acute_angle")
+        self.assertEqual(r_ang["findings"][0]["severity"], "ERROR")
+
+        # 5. diff_pair_via_asymmetry: USB2 3.0 mm passes (<=3.5 mm), SuperSpeed 3.0 mm fails (>2.0 mm)
+        via_board = {
+            "units": "mm",
+            "diffPairs": [
+                {"name": "DN1_USB2", "positiveNet": "DN1_DP", "negativeNet": "DN1_DM"},
+                {"name": "DN1_TX1", "positiveNet": "DN1_TX1P", "negativeNet": "DN1_TX1M"},
+            ],
+            "vias": [
+                _via("u2p", "DN1_DP", 0.0, 0.0),
+                _via("u2n", "DN1_DM", 3.0, 0.0),
+                _via("u3p", "DN1_TX1P", 0.0, 10.0),
+                _via("u3n", "DN1_TX1M", 3.0, 10.0),
+            ],
+        }
+        r_via = gc.run_audit(via_board, gc.CheckConfig(enabled_checks=("diff_pair_via_asymmetry",)))
+        self.assertEqual(len(r_via["findings"]), 1)
+        self.assertEqual(r_via["findings"][0]["details"]["pair_name"], "DN1_TX1")
+
+        # 6. Explicit tighter --diff-via-pair-max-dist-mm (<2.0) overrides USB2 3.5 mm tier
+        r_via_strict = gc.run_audit(
+            via_board,
+            gc.CheckConfig(enabled_checks=("diff_pair_via_asymmetry",), diff_via_pair_max_dist_mm=1.0),
+        )
+        self.assertEqual(len(r_via_strict["findings"]), 2)
+
+        # 7. --strict-angles & --report-info on bad_angle exemptions
+        r_ang_strict = gc.run_audit(
+            angle_board,
+            gc.CheckConfig(enabled_checks=("bad_angle",), strict_angles=True),
+        )
+        self.assertEqual(len(r_ang_strict["findings"]), 4)
+        r_ang_info = gc.run_audit(
+            angle_board,
+            gc.CheckConfig(enabled_checks=("bad_angle",), report_info=True),
+        )
+        info_reasons = {
+            f["details"].get("exempt_reason")
+            for f in r_ang_info["findings"]
+            if f["severity"] == "INFO"
+        }
+        self.assertEqual(info_reasons, {"near_straight_angle", "dc_or_gnd_net", "pad_or_via_fanout"})
+
+        # 8. Trunk-to-bevel 90-deg join is NOT exempted by _is_clean_45_bevel_group
+        hook_board = {
+            "units": "mm",
+            "diffPairs": [{"name": "HS", "positiveNet": "HS_P", "negativeNet": "HS_N"}],
+            "tracks": [
+                _seg("h_pre", "HS_P", 1, 0.0, 0.0, 5.0, 0.0, 0.15),
+                # 90-deg drop from trunk into 135-deg micro bevel -> MUST NOT exempt
+                _seg("h1", "HS_P", 1, 5.0, 0.0, 5.0, 0.2, 0.15),
+                _seg("h2", "HS_P", 1, 5.0, 0.2, 5.2, 0.4, 0.15),
+                _seg("h_post", "HS_P", 1, 5.2, 0.4, 10.0, 0.4, 0.15),
+            ],
+        }
+        r_hook = gc.run_audit(hook_board, gc.CheckConfig(enabled_checks=("micro_segment_staircase",)))
+        self.assertEqual(len(r_hook["findings"]), 1)
+        self.assertEqual(r_hook["findings"][0]["severity"], "ERROR")
+
+        # 9. Geometryless pour on layer 2 does NOT downgrade power stub on layer 1
+        cross_layer_stub_board = {
+            "units": "mm",
+            "pours": [{"id": "gnd_l2", "net": "GND", "layer": 2}],
+            "vias": [_via("vp1", "+5V_AUX", 0, 0), _via("vp2", "+5V_AUX", 10, 0)],
+            "tracks": [
+                _seg("pmain", "+5V_AUX", 1, 0, 0, 10, 0, 0.3),
+                _seg("pbranch", "+5V_AUX", 1, 5, 0, 5, 3.0, 0.3),
+            ],
+        }
+        r_cl = gc.run_audit(cross_layer_stub_board, gc.CheckConfig(enabled_checks=("dangling_trace_stub",)))
+        self.assertEqual(r_cl["findings"][0]["severity"], "ERROR")
+
+
 import math  # noqa: E402
 
 if __name__ == "__main__":
