@@ -1329,6 +1329,99 @@ class PcbGeomCheckTests(unittest.TestCase):
         self.assertEqual(len(hs_p_no_ex), 3)
         self.assertTrue(all(f["severity"] == "ERROR" for f in hs_p_no_ex))
 
+    # ------------------------------------------------------------------
+    # 28. Check 21: dangling_trace_stub (T/X-junction overshoots, walkback, anchors & exemptions)
+    # ------------------------------------------------------------------
+    def test_dangling_trace_stub_xcrossing_walkback_tiers_and_exemptions(self):
+        board = {
+            "units": "mm",
+            "diffPairs": [{"name": "USB3_TX", "pos": "USB3_TX_P", "neg": "USB3_TX_N"}],
+            "pours": [
+                # Foreign GND pour on Bottom surrounding BAT -> MUST NOT exempt BAT stub
+                {"id": "pour_gnd", "net": "GND", "layer": "Bottom", "bbox": [-15, -5, 15, 15]},
+                # Same-net +3V3 polygon pour on Top -> MUST exempt +3V3 trace terminating inside it
+                {
+                    "id": "pour_3v3",
+                    "net": "+3V3",
+                    "layer": "Top",
+                    "polygon": [[20, 0], [30, 0], [30, 10], [20, 10]],
+                },
+            ],
+            "vias": [
+                _via("v_bat1", "BAT", 0.0, 10.0),
+                _via("v_bat2", "BAT", 10.0, 0.0),
+                _via("v_led1", "LED_CTRL", 0.0, 20.0),
+                _via("v_led2", "LED_CTRL", 10.0, 20.0),
+                _via("v_aux1", "PWR_AUX", 0.0, 30.0),
+                _via("v_aux2", "PWR_AUX", 10.0, 30.0),
+                _via("v_u3_1", "USB3_TX_P", 0.0, 40.0),
+                _via("v_u3_2", "USB3_TX_P", 10.0, 40.0),
+                _via("v_rf1", "RF_FEED", 0.0, 50.0),
+                _via("v_rf2", "RF_FEED", 10.0, 50.0),
+                _via("v_ant", "BLE_ANT", 0.0, 60.0),
+                _via("v_tp", "TP_STUB_1", 0.0, 70.0),
+            ],
+            "pads": [
+                _pad("p_bat_in", "BAT", "Bottom", -10.0, 5.0),
+                _pad("p_3v3_in", "+3V3", "Top", 15.0, 5.0),
+            ],
+            "tracks": [
+                # 1) BAT X-crossing overshoot (2.5 mm >= 1.5 mm) surrounded by foreign GND pour -> ERROR
+                _seg("bat_diag", "BAT", "Bottom", 0.0, 10.0, 10.0, 0.0, 0.40),
+                _seg("bat_horiz", "BAT", "Bottom", -10.0, 5.0, 7.5, 5.0, 0.40),
+                # 2) LED_CTRL short T-stub (0.8 mm < 1.5 mm) -> WARN
+                _seg("led_main", "LED_CTRL", "Top", 0.0, 20.0, 10.0, 20.0, 0.20),
+                _seg("led_stub", "LED_CTRL", "Top", 5.0, 20.0, 5.0, 20.8, 0.20),
+                # 3) PWR_AUX 2-segment bent stub (1.0 + 1.0 = 2.0 mm >= 1.5 mm) -> ERROR with both seg IDs
+                _seg("aux_main", "PWR_AUX", "Top", 0.0, 30.0, 10.0, 30.0, 0.30),
+                _seg("aux_s1", "PWR_AUX", "Top", 5.0, 30.0, 5.0, 31.0, 0.30),
+                _seg("aux_s2", "PWR_AUX", "Top", 5.0, 31.0, 6.0, 31.0, 0.30),
+                # 4) USB3_TX_P high-speed T-stub (0.5 mm > 0.25 mm) -> ERROR
+                _seg("u3_main", "USB3_TX_P", "Top", 0.0, 40.0, 10.0, 40.0, 0.12),
+                _seg("u3_stub", "USB3_TX_P", "Top", 5.0, 40.0, 5.0, 40.5, 0.12),
+                # 5) RF_FEED stub (0.4 mm > 0.25 mm) -> ERROR (feedline is NOT an open antenna)
+                _seg("rf_main", "RF_FEED", "Top", 0.0, 50.0, 10.0, 50.0, 0.25),
+                _seg("rf_stub", "RF_FEED", "Top", 5.0, 50.0, 5.0, 50.4, 0.25),
+                # 6) +3V3 trace terminating inside same-net +3V3 pour -> EXEMPT (0 findings)
+                _seg("v3_ok", "+3V3", "Top", 15.0, 5.0, 25.0, 5.0, 0.40),
+                # 7) BLE_ANT open-ended PCB antenna -> EXEMPT by RF_ANTENNA_STUB_EXEMPT_RE
+                _seg("ant_arm", "BLE_ANT", "Top", 0.0, 60.0, 15.0, 60.0, 0.50),
+                # 8) TP_STUB_1 open trace -> EXEMPT via dangling_stub_exempt_patterns
+                _seg("tp_arm", "TP_STUB_1", "Top", 0.0, 70.0, 4.0, 70.0, 0.20),
+            ],
+        }
+        r = gc.run_audit(
+            board,
+            gc.CheckConfig(
+                enabled_checks=("dangling_trace_stub",),
+                dangling_stub_exempt_patterns=["TP_STUB_*"],
+            ),
+        )
+        by_net = {f["net"]: f for f in r["findings"]}
+        self.assertEqual(set(by_net.keys()), {"BAT", "LED_CTRL", "PWR_AUX", "USB3_TX_P", "RF_FEED"})
+
+        # BAT X-crossing overshoot
+        self.assertEqual(by_net["BAT"]["severity"], "ERROR")
+        self.assertEqual(by_net["BAT"]["details"]["kind"], "dangling_branch_stub")
+        self.assertAlmostEqual(by_net["BAT"]["details"]["stub_length_mm"], 2.5, places=2)
+        self.assertEqual(by_net["BAT"]["details"]["tip_mm"], [7.5, 5.0])
+        self.assertEqual(by_net["BAT"]["details"]["root_mm"], [5.0, 5.0])
+        self.assertEqual(by_net["BAT"]["details"]["segment_ids"], ["bat_horiz"])
+
+        # LED_CTRL short normal stub -> WARN
+        self.assertEqual(by_net["LED_CTRL"]["severity"], "WARN")
+        self.assertAlmostEqual(by_net["LED_CTRL"]["details"]["stub_length_mm"], 0.8, places=2)
+
+        # PWR_AUX bent 2-segment stub -> ERROR with full walkback length and both segment IDs
+        self.assertEqual(by_net["PWR_AUX"]["severity"], "ERROR")
+        self.assertAlmostEqual(by_net["PWR_AUX"]["details"]["stub_length_mm"], 2.0, places=2)
+        self.assertEqual(set(by_net["PWR_AUX"]["details"]["segment_ids"]), {"aux_s1", "aux_s2"})
+
+        # USB3_TX_P and RF_FEED -> ERROR (> 0.25 mm)
+        self.assertEqual(by_net["USB3_TX_P"]["severity"], "ERROR")
+        self.assertTrue(by_net["USB3_TX_P"]["details"]["is_critical_net"])
+        self.assertEqual(by_net["RF_FEED"]["severity"], "ERROR")
+
 import math  # noqa: E402
 
 if __name__ == "__main__":

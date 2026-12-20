@@ -3,7 +3,7 @@
 
 Zero third-party dependencies (Python 3 standard library only). Reads an
 EDA-exported PCB JSON snapshot (tracks/lines, vias, pads, diffPairs, optional
-pours/planes, mounting_holes/holes, components) and runs twenty deterministic
+pours/planes, mounting_holes/holes, components) and runs twenty-one deterministic
 geometry and topology checks:
 
 1. closed_loop               -- Closed loops / redundant parallel branches (same-layer trace-only on ALL nets incl. GND/power; multi-layer via/pad loops on signal/diff-pair nets)
@@ -26,6 +26,7 @@ geometry and topology checks:
 18. sw_bst_via_check         -- Switching-power SW/BST nets: single-layer and 0 vias
 19. same_net_overlap         -- Same-net same-layer overlapping/duplicate copper traces across ALL nets (incl. power & GND)
 20. mounting_hole_screw_head_clearance -- Mounting hole / screw-head & washer 3D keepout vs. exposed pads, outer-layer traces, and component bodies
+21. dangling_trace_stub      -- Unconnected dead-end trace stubs (T/X-junction overshoots and unanchored trace ends)
 """
 
 from __future__ import annotations
@@ -66,6 +67,7 @@ ALL_CHECKS = (
     "sw_bst_via_check",
     "same_net_overlap",
     "mounting_hole_screw_head_clearance",
+    "dangling_trace_stub",
 )
 
 CHECK_GROUPS: dict[str, tuple[str, ...]] = {
@@ -100,6 +102,7 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "bad_angle",
         "same_net_overlap",
         "mounting_hole_screw_head_clearance",
+        "dangling_trace_stub",
     ),
     "mechanical": ("mounting_hole_screw_head_clearance",),
     "geometry": (
@@ -109,6 +112,7 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "trace_width_uniformity",
         "micro_segment_staircase",
         "same_net_overlap",
+        "dangling_trace_stub",
     ),
     "crystal": ("crystal_layout_check",),
 }
@@ -139,6 +143,7 @@ DEFAULT_RF_EXEMPT_CHECKS: tuple[str, ...] = (
     "bad_angle",
     "micro_segment_staircase",
     "gnd_stitching_via_distance",
+    "dangling_trace_stub",
 )
 
 DEFAULT_KEEPOUT_EXEMPT_CHECKS: tuple[str, ...] = (
@@ -147,6 +152,7 @@ DEFAULT_KEEPOUT_EXEMPT_CHECKS: tuple[str, ...] = (
     "micro_segment_staircase",
     "gnd_stitching_via_distance",
     "closed_loop",
+    "dangling_trace_stub",
 )
 
 # Default protocol-aligned diff-pair skew & length limits (references/protocol-profiles.md)
@@ -219,6 +225,12 @@ HIGH_SPEED_NET_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Intentional open-ended PCB antennas, coils, or RF tuning stubs exempt from dangling_trace_stub
+RF_ANTENNA_STUB_EXEMPT_RE = re.compile(
+    r"(?:^|[_-])(?:ANT|ANTENNA|PCB_ANT|BLE_ANT|WIFI_ANT|GPS_ANT|GNSS_ANT|NFC_ANT|LF_ANT|HF_ANT|COIL|NFC_COIL|HF_COIL|LOOP_ANT|OPEN_STUB|TUNING_STUB)(?:$|[_-]|[0-9])",
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True)
 class Segment:
@@ -275,6 +287,8 @@ class Pour:
     net: str
     layer: str
     name: str = ""
+    bbox: tuple[float, float, float, float] | None = None
+    polygon: tuple[tuple[float, float], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -376,6 +390,10 @@ class CheckConfig:
     screw_include_washer: bool = False
     screw_head_scale: float = 1.9
     mounting_hole_min_drill_mm: float = 1.80
+    dangling_stub_hs_error_mm: float = 0.25
+    dangling_stub_normal_error_mm: float = 1.5
+    dangling_stub_min_warn_mm: float = 0.05
+    dangling_stub_exempt_patterns: list[str] = field(default_factory=list)
     report_info: bool = False
     enabled_checks: tuple[str, ...] = ALL_CHECKS
     rules_manifest: dict[str, Any] | None = None
@@ -2450,7 +2468,40 @@ def check_close_redundant_vias(
     return findings
 
 
-def parse_pours(raw: dict[str, Any]) -> list[Pour]:
+def _parse_pour_polygon(raw_pts: Any, scale: float) -> tuple[tuple[float, float], ...] | None:
+    if not isinstance(raw_pts, list) or len(raw_pts) < 3:
+        return None
+    pts: list[tuple[float, float]] = []
+    for pt in raw_pts:
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            pts.append((_to_float(pt[0]) * scale, _to_float(pt[1]) * scale))
+        elif isinstance(pt, dict) and "x" in pt and "y" in pt:
+            pts.append((_to_float(pt.get("x")) * scale, _to_float(pt.get("y")) * scale))
+    return tuple(pts) if len(pts) >= 3 else None
+
+
+def _parse_pour_bbox(raw_bbox: Any, scale: float) -> tuple[float, float, float, float] | None:
+    if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) >= 4:
+        x0, y0, x1, y1 = (
+            _to_float(raw_bbox[0]) * scale,
+            _to_float(raw_bbox[1]) * scale,
+            _to_float(raw_bbox[2]) * scale,
+            _to_float(raw_bbox[3]) * scale,
+        )
+        return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+    if isinstance(raw_bbox, dict):
+        xmin = _first_present(raw_bbox, ("xmin", "x0", "minX", "left"))
+        ymin = _first_present(raw_bbox, ("ymin", "y0", "minY", "bottom"))
+        xmax = _first_present(raw_bbox, ("xmax", "x1", "maxX", "right"))
+        ymax = _first_present(raw_bbox, ("ymax", "y1", "maxY", "top"))
+        if xmin is not None and ymin is not None and xmax is not None and ymax is not None:
+            x0, y0 = _to_float(xmin) * scale, _to_float(ymin) * scale
+            x1, y1 = _to_float(xmax) * scale, _to_float(ymax) * scale
+            return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+    return None
+
+
+def parse_pours(raw: dict[str, Any], scale: float = 1.0) -> list[Pour]:
     """Parse optional pours/planes entries from an exported PCB JSON snapshot."""
     raw_pours = raw.get("pours")
     if raw_pours is None:
@@ -2464,12 +2515,23 @@ def parse_pours(raw: dict[str, Any]) -> list[Pour]:
         net = str(pr.get("net") or "").strip()
         if not net:
             continue
+        poly = _parse_pour_polygon(
+            _first_present(pr, ("polygon", "points", "outline")),
+            scale,
+        )
+        bbox = _parse_pour_bbox(pr.get("bbox"), scale)
+        if bbox is None and poly is not None:
+            xs = [pt[0] for pt in poly]
+            ys = [pt[1] for pt in poly]
+            bbox = (min(xs), min(ys), max(xs), max(ys))
         pours.append(
             Pour(
                 pour_id=str(pr.get("id") or f"pour_{idx}"),
                 net=net,
                 layer=_norm_layer(pr.get("layer")),
                 name=str(pr.get("name") or ""),
+                bbox=bbox,
+                polygon=poly,
             )
         )
     return pours
@@ -3977,6 +4039,407 @@ def check_mounting_hole_screw_head_clearance(
 
 
 # ---------------------------------------------------------------------------
+# Check 21: Dangling trace stubs (dead-end branches / unanchored trace ends)
+# ---------------------------------------------------------------------------
+
+def _pt_in_polygon(x: float, y: float, poly: tuple[tuple[float, float], ...]) -> bool:
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > y) != (yj > y)) and (
+            x < (xj - xi) * (y - yi) / ((yj - yi) if abs(yj - yi) > 1e-12 else 1e-12) + xi
+        ):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _pt_in_same_net_pour(
+    x: float,
+    y: float,
+    layer: str,
+    net_pours: list[Pour],
+    tol: float,
+) -> bool:
+    for pr in net_pours:
+        if pr.layer != layer:
+            continue
+        if pr.polygon is not None:
+            if pr.bbox is not None:
+                x0, y0, x1, y1 = pr.bbox
+                if x < x0 - tol or x > x1 + tol or y < y0 - tol or y > y1 + tol:
+                    continue
+            if _pt_in_polygon(x, y, pr.polygon):
+                return True
+            # Also accept endpoints touching the polygon boundary within tol
+            n = len(pr.polygon)
+            tol2 = tol * tol
+            for i in range(n):
+                ax, ay = pr.polygon[i]
+                bx, by = pr.polygon[(i + 1) % n]
+                edge_seg = Segment("_e", "", layer, ax, ay, bx, by, 0.0)
+                if _pt_to_seg_dist_sq(x, y, edge_seg)[0] <= tol2:
+                    return True
+        elif pr.bbox is not None:
+            x0, y0, x1, y1 = pr.bbox
+            if x0 - tol <= x <= x1 + tol and y0 - tol <= y <= y1 + tol:
+                return True
+        else:
+            # Whole-layer plane declaration without explicit geometry
+            return True
+    return False
+
+
+def _split_segments_t_and_x(
+    segs: list[Segment],
+    tol: float,
+) -> list[tuple[Segment, str]]:
+    """Split same-net same-layer segments at both T-junctions and interior X-crossings.
+
+    Returns ``(sub_segment, original_seg_id)`` tuples so findings report original EDA IDs.
+    """
+    if len(segs) <= 1:
+        return [(s, s.seg_id) for s in segs]
+
+    tol2 = tol * tol
+    split_params: dict[int, list[float]] = defaultdict(list)
+
+    cell = max(tol * 20.0, 1.0)
+    grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+    bboxes: list[tuple[float, float, float, float]] = []
+    for idx, s in enumerate(segs):
+        x0 = min(s.sx, s.ex) - tol
+        x1 = max(s.sx, s.ex) + tol
+        y0 = min(s.sy, s.ey) - tol
+        y1 = max(s.sy, s.ey) + tol
+        bboxes.append((x0, y0, x1, y1))
+        for gx in range(int(math.floor(x0 / cell)), int(math.floor(x1 / cell)) + 1):
+            for gy in range(int(math.floor(y0 / cell)), int(math.floor(y1 / cell)) + 1):
+                grid[(gx, gy)].append(idx)
+
+    # Pass 1: T-junction splits (endpoint of one segment landing on interior of another)
+    for idx, s in enumerate(segs):
+        for px, py in ((s.sx, s.sy), (s.ex, s.ey)):
+            key = (int(math.floor(px / cell)), int(math.floor(py / cell)))
+            for other_idx in grid.get(key, ()):
+                if other_idx == idx:
+                    continue
+                other = segs[other_idx]
+                d2, _, _, t = _pt_to_seg_dist_sq(px, py, other)
+                if d2 <= tol2 and 0.0 < t < 1.0:
+                    if t * other.length > tol and (1.0 - t) * other.length > tol:
+                        split_params[other_idx].append(t)
+
+    # Pass 2: X-crossing splits (strict interior-to-interior intersection)
+    checked_pairs: set[tuple[int, int]] = set()
+    for bucket in grid.values():
+        if len(bucket) < 2:
+            continue
+        for i_pos in range(len(bucket)):
+            i = bucket[i_pos]
+            ax0, ay0, ax1, ay1 = bboxes[i]
+            s1 = segs[i]
+            for j_pos in range(i_pos + 1, len(bucket)):
+                j = bucket[j_pos]
+                pair = (i, j) if i < j else (j, i)
+                if pair in checked_pairs:
+                    continue
+                checked_pairs.add(pair)
+                bx0, by0, bx1, by1 = bboxes[j]
+                if ax1 < bx0 or bx1 < ax0 or ay1 < by0 or by1 < ay0:
+                    continue
+                s2 = segs[j]
+                denom = s1.dx * s2.dy - s1.dy * s2.dx
+                if abs(denom) <= 1e-9:
+                    continue
+                rx = s2.sx - s1.sx
+                ry = s2.sy - s1.sy
+                t1 = (rx * s2.dy - ry * s2.dx) / denom
+                t2 = (rx * s1.dy - ry * s1.dx) / denom
+                if 0.0 < t1 < 1.0 and 0.0 < t2 < 1.0:
+                    if (
+                        t1 * s1.length > tol
+                        and (1.0 - t1) * s1.length > tol
+                        and t2 * s2.length > tol
+                        and (1.0 - t2) * s2.length > tol
+                    ):
+                        split_params[i].append(t1)
+                        split_params[j].append(t2)
+
+    if not split_params:
+        return [(s, s.seg_id) for s in segs]
+
+    out: list[tuple[Segment, str]] = []
+    for idx, s in enumerate(segs):
+        ts = split_params.get(idx)
+        if not ts:
+            out.append((s, s.seg_id))
+            continue
+        dedup_ts: list[float] = []
+        for t in sorted(ts):
+            if not dedup_ts or (t - dedup_ts[-1]) * s.length > tol:
+                dedup_ts.append(t)
+        prev_t = 0.0
+        for sub_i, t in enumerate(dedup_ts + [1.0]):
+            x1 = s.sx + prev_t * s.dx
+            y1 = s.sy + prev_t * s.dy
+            x2 = s.sx + t * s.dx
+            y2 = s.sy + t * s.dy
+            if math.hypot(x2 - x1, y2 - y1) > 1e-4:
+                out.append(
+                    (
+                        Segment(
+                            seg_id=f"{s.seg_id}_p{sub_i}",
+                            net=s.net,
+                            layer=s.layer,
+                            sx=x1,
+                            sy=y1,
+                            ex=x2,
+                            ey=y2,
+                            width=s.width,
+                        ),
+                        s.seg_id,
+                    )
+                )
+            prev_t = t
+    return out
+
+
+def _is_dangling_stub_exempt_net(net: str, config: CheckConfig) -> bool:
+    if RF_ANTENNA_STUB_EXEMPT_RE.search(net):
+        return True
+    for pat in config.dangling_stub_exempt_patterns:
+        if fnmatch.fnmatch(net.lower(), pat.lower()):
+            return True
+    return False
+
+
+def _node_anchor_type(
+    x: float,
+    y: float,
+    seg_w: float,
+    layer: str,
+    net_pads: list[Pad],
+    net_vias: list[Via],
+    net_pours: list[Pour],
+    snap: float,
+) -> str | None:
+    """Return anchor kind ('pad', 'via', 'pour') if (x, y) on `layer` terminates legally."""
+    tol = max(snap, seg_w * 0.5, 0.05)
+    for p in net_pads:
+        if not p.is_through_hole and p.layer != layer:
+            continue
+        rx = max(p.width * 0.5, 0.15) + tol
+        ry = max(p.height * 0.5, 0.15) + tol
+        if abs(x - p.x) <= rx and abs(y - p.y) <= ry:
+            return "pad"
+    for v in net_vias:
+        r = max(v.diameter * 0.5, 0.15) + tol
+        if math.hypot(x - v.x, y - v.y) <= r:
+            return "via"
+    if net_pours and _pt_in_same_net_pour(x, y, layer, net_pours, tol):
+        return "pour"
+    return None
+
+
+def check_dangling_trace_stub(
+    segments_by_net: dict[str, list[Segment]],
+    vias_by_net: dict[str, list[Via]],
+    pads_by_net: dict[str, list[Pad]],
+    pours: list[Pour],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Detect dead-end dangling trace stubs (T/X-junction overshoots and unanchored ends)."""
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+    split_tol = max(snap, 0.025)
+
+    pours_by_net: dict[str, list[Pour]] = defaultdict(list)
+    for pr in pours:
+        pours_by_net[pr.net].append(pr)
+
+    has_board_anchors = bool(
+        any(pads_by_net.values()) or any(vias_by_net.values()) or pours
+    )
+
+    for net, net_segs in sorted(segments_by_net.items()):
+        if not net_segs or _is_dangling_stub_exempt_net(net, config):
+            continue
+
+        is_crit = is_high_speed_or_rf(net, diff_net_set)
+        net_pads = pads_by_net.get(net, [])
+        net_vias = vias_by_net.get(net, [])
+        net_pours = pours_by_net.get(net, [])
+
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in net_segs:
+            if s.length > 1e-4:
+                segs_by_layer[s.layer].append(s)
+
+        for layer, layer_segs in sorted(segs_by_layer.items()):
+            split_items = _split_segments_t_and_x(layer_segs, split_tol)
+            if not split_items:
+                continue
+
+            # Cluster endpoints into graph nodes
+            nodes: list[tuple[float, float]] = []
+            node_max_w: list[float] = []
+            buckets: dict[tuple[int, int], list[int]] = defaultdict(list)
+            adj: dict[int, list[tuple[int, int, Segment, str]]] = defaultdict(list)
+
+            def get_node(x: float, y: float, w: float) -> int:
+                gx = int(round(x / snap))
+                gy = int(round(y / snap))
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for nid in buckets.get((gx + dx, gy + dy), ()):
+                            nx, ny = nodes[nid]
+                            if math.hypot(nx - x, ny - y) <= snap:
+                                if w > node_max_w[nid]:
+                                    node_max_w[nid] = w
+                                return nid
+                nid = len(nodes)
+                nodes.append((x, y))
+                node_max_w.append(w)
+                buckets[(gx, gy)].append(nid)
+                return nid
+
+            for eid, (seg, orig_id) in enumerate(split_items):
+                u = get_node(seg.sx, seg.sy, seg.width)
+                v = get_node(seg.ex, seg.ey, seg.width)
+                if u == v:
+                    continue
+                adj[u].append((v, eid, seg, orig_id))
+                adj[v].append((u, eid, seg, orig_id))
+
+            # Precompute anchor status per node
+            anchors: list[str | None] = [
+                _node_anchor_type(
+                    nodes[nid][0],
+                    nodes[nid][1],
+                    node_max_w[nid],
+                    layer,
+                    net_pads,
+                    net_vias,
+                    net_pours,
+                    snap,
+                )
+                for nid in range(len(nodes))
+            ]
+
+            visited_eids: set[int] = set()
+            for tip_nid in range(len(nodes)):
+                if len(adj[tip_nid]) != 1:
+                    continue
+                if anchors[tip_nid] is not None:
+                    continue
+                _, first_eid, _, _ = adj[tip_nid][0]
+                if first_eid in visited_eids:
+                    continue
+
+                # Walk back along degree-2 chain until hitting a junction, anchor, or other end
+                cur = tip_nid
+                prev_eid = -1
+                stub_len = 0.0
+                orig_ids: list[str] = []
+                seen_orig: set[str] = set()
+                chain_eids: list[int] = []
+                stopped_at = "floating"
+                root_nid = tip_nid
+
+                while True:
+                    next_edge = None
+                    for nxt, eid, seg, orig_id in adj[cur]:
+                        if eid == prev_eid:
+                            continue
+                        next_edge = (nxt, eid, seg, orig_id)
+                        break
+                    if next_edge is None:
+                        stopped_at = "floating"
+                        root_nid = cur
+                        break
+
+                    nxt, eid, seg, orig_id = next_edge
+                    if eid in visited_eids:
+                        stopped_at = "junction"
+                        root_nid = cur
+                        break
+                    chain_eids.append(eid)
+                    visited_eids.add(eid)
+                    stub_len += seg.length
+                    if orig_id not in seen_orig:
+                        seen_orig.add(orig_id)
+                        orig_ids.append(orig_id)
+
+                    root_nid = nxt
+                    if anchors[nxt] is not None:
+                        stopped_at = f"anchor_{anchors[nxt]}"
+                        break
+                    deg_nxt = len(adj[nxt])
+                    if deg_nxt >= 3:
+                        stopped_at = "junction"
+                        break
+                    if deg_nxt == 1:
+                        stopped_at = "floating"
+                        break
+                    cur = nxt
+                    prev_eid = eid
+
+                # In tracks-only boards (no pads/vias/pours), only report provable T/X-junction stubs
+                if not has_board_anchors and stopped_at == "floating":
+                    continue
+                if stub_len < config.dangling_stub_min_warn_mm:
+                    continue
+
+                if stopped_at == "junction":
+                    kind = "dangling_branch_stub"
+                elif stopped_at.startswith("anchor_"):
+                    kind = "dangling_end_stub"
+                else:
+                    kind = "floating_isolated_trace"
+
+                if is_crit:
+                    sev = "ERROR" if stub_len > config.dangling_stub_hs_error_mm else "WARN"
+                    threshold = config.dangling_stub_hs_error_mm
+                else:
+                    sev = "ERROR" if stub_len >= config.dangling_stub_normal_error_mm else "WARN"
+                    threshold = config.dangling_stub_normal_error_mm
+
+                tx, ty = nodes[tip_nid]
+                rx, ry = nodes[root_nid]
+                findings.append(
+                    Finding(
+                        check="dangling_trace_stub",
+                        severity=sev,
+                        net=net,
+                        layer=layer,
+                        message=(
+                            f"Dangling trace stub ({kind}) on net {net} layer {layer}: "
+                            f"length={stub_len:.2f} mm, dead-end tip at ({tx:.2f}, {ty:.2f}) mm "
+                            f"(root at ({rx:.2f}, {ry:.2f}) mm, {len(orig_ids)} seg(s))"
+                        ),
+                        coords_mm=[_round_pt(tx, ty), _round_pt(rx, ry)],
+                        details={
+                            "kind": kind,
+                            "stub_length_mm": round(stub_len, 4),
+                            "tip_mm": _round_pt(tx, ty),
+                            "root_mm": _round_pt(rx, ry),
+                            "stopped_at": stopped_at,
+                            "is_critical_net": is_crit,
+                            "error_threshold_mm": threshold,
+                            "segment_ids": orig_ids,
+                        },
+                    )
+                )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Orchestration & CLI
 # ---------------------------------------------------------------------------
 
@@ -4000,7 +4463,8 @@ def _parse_via_count_limits_json(raw: dict[str, Any]) -> list[tuple[str, int]]:
 def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[str, Any]:
     cfg = _apply_manifest_to_config(config or CheckConfig())
     segments, vias, pads, diff_pairs, units = parse_board(raw, cfg)
-    pours = parse_pours(raw)
+    scale = MIL_TO_MM if units == "mil" else 1.0
+    pours = parse_pours(raw, scale=scale)
 
     # Merge JSON via_count_limits (CLI overrides take precedence over JSON)
     json_limits = _parse_via_count_limits_json(raw)
@@ -4083,11 +4547,16 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
         findings.extend(check_same_net_overlap(segments_by_net, cfg))
     mounting_hole_count = 0
     if "mounting_hole_screw_head_clearance" in enabled:
-        scale = MIL_TO_MM if units == "mil" else 1.0
         mh_findings, mounting_hole_count = check_mounting_hole_screw_head_clearance(
             raw, segments, scale, cfg
         )
         findings.extend(mh_findings)
+    if "dangling_trace_stub" in enabled:
+        findings.extend(
+            check_dangling_trace_stub(
+                segments_by_net, vias_by_net, pads_by_net, pours, diff_net_set, cfg
+            )
+        )
 
     findings = _apply_manifest_exemptions(findings, cfg)
 
@@ -4210,6 +4679,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--screw-include-washer", action="store_true", help="Use ISO 7089 / DIN 125 flat-washer outer diameter instead of bare pan-head diameter")
     p.add_argument("--screw-head-scale", type=float, default=1.9, help="Fallback screw-head-to-drill diameter ratio for non-standard hole sizes (default 1.9)")
     p.add_argument("--mounting-hole-min-drill-mm", type=float, default=1.80, help="Min drill diameter in mm to auto-detect unlabelled mounting holes from pads/holes (default 1.80 mm)")
+    p.add_argument("--dangling-stub-hs-error-mm", type=float, default=0.25, help="Max dangling trace stub length on high-speed/clock/diff/RF nets before ERROR (default 0.25 mm)")
+    p.add_argument("--dangling-stub-normal-error-mm", type=float, default=1.5, help="Max dangling trace stub length on normal signal/power nets before ERROR (default 1.5 mm; shorter stubs report WARN)")
+    p.add_argument("--dangling-stub-exempt-nets", default="", help="Comma-separated net glob patterns exempt from dangling_trace_stub check (e.g. open RF tuning stubs)")
     p.add_argument("--include-power-loops", action="store_true", help="Also check multi-layer via/pad-bridged loops on power nets")
     p.add_argument("--strict-power-loops", action="store_true", help="Promote GND/power same-layer trace-only loops from WARN to ERROR")
     p.add_argument("--max-per-check", type=int, default=5, help="Max findings printed per check in grouped text mode (default 5; 0 = unlimited)")
@@ -4399,6 +4871,11 @@ def main(argv: list[str] | None = None) -> int:
         screw_include_washer=args.screw_include_washer,
         screw_head_scale=args.screw_head_scale,
         mounting_hole_min_drill_mm=args.mounting_hole_min_drill_mm,
+        dangling_stub_hs_error_mm=args.dangling_stub_hs_error_mm,
+        dangling_stub_normal_error_mm=args.dangling_stub_normal_error_mm,
+        dangling_stub_exempt_patterns=[
+            x.strip() for x in args.dangling_stub_exempt_nets.split(",") if x.strip()
+        ],
         report_info=args.report_info,
         enabled_checks=enabled,
         include_power_loops=args.include_power_loops,
