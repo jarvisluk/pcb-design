@@ -245,6 +245,157 @@ class AuditOutputParityTests(unittest.TestCase):
             finally:
                 spill_path.unlink(missing_ok=True)
 
+    def test_si_default_text_mode_does_not_crash_on_defaultdict(self) -> None:
+        board = {
+            "units": "mm",
+            "diffPairs": [{"name": "USB3_TX", "pos": "USB3_TX_P", "neg": "USB3_TX_N", "data_rate_gbps": 5.0}],
+            "tracks": [
+                {"id": "p1", "net": "USB3_TX_P", "layer": "Top", "sx": 0, "sy": 0, "ex": 60, "ey": 0, "w": 0.12},
+                {"id": "n1", "net": "USB3_TX_N", "layer": "Top", "sx": 0, "sy": -0.3, "ex": 60, "ey": -0.3, "w": 0.12},
+            ],
+        }
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "pcb_si_check.py"), "-", "--only", "fiber_weave_skew_risk"],
+            input=json.dumps(board),
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("[fiber_weave_skew_risk] (1 finding(s))", proc.stdout)
+
+    def test_sch_check_cli_parity_summary_filter_and_out_json(self) -> None:
+        sch = {
+            "sch_components": [
+                {"ref": "U1", "value": "MCU", "x": 0, "y": 0},
+                {"ref": "C1", "value": "100nF", "x": 200, "y": 0},
+            ],
+            "sch_pins": [
+                {"ref": "U1", "pin": "1", "name": "VDD", "net": "VCC3V3", "x": 10, "y": 0},
+                {"ref": "U1", "pin": "2", "name": "GND", "net": "GND", "x": 10, "y": -10},
+                {"ref": "C1", "pin": "1", "name": "1", "net": "VCC3V3", "x": 200, "y": 0},
+                {"ref": "C1", "pin": "2", "name": "2", "net": "GND", "x": 200, "y": -10},
+            ],
+            "netlist": {"VCC3V3": ["U1.1", "C1.1"], "GND": ["U1.2", "C1.2"]},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "sch_out.json"
+            proc = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "pcb_sch_check.py"), "-",
+                    "--only", "decoupling_proximity",
+                    "--summary-only", "--net", "VCC*",
+                    "--out-json", str(out_path),
+                ],
+                input=json.dumps(sch),
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertTrue(out_path.exists())
+            self.assertIn("Full untruncated JSON written to:", proc.stdout)
+            self.assertIn("Display filter (net=VCC*):", proc.stdout)
+
+    def test_filtered_spillover_preserves_display_filter_banner(self) -> None:
+        # 55 GPIO_* + 5 SIG_* bad_angle findings -> filter --net GPIO_* still exceeds 50
+        tracks = []
+        for i in range(55):
+            y = i * 5
+            tracks.append({"id": f"ga{i}", "net": f"GPIO_{i}", "layer": "Top", "sx": 0, "sy": y, "ex": 5, "ey": y, "w": 0.2})
+            tracks.append({"id": f"gb{i}", "net": f"GPIO_{i}", "layer": "Top", "sx": 5, "sy": y, "ex": 5, "ey": y + 3, "w": 0.2})
+        for i in range(5):
+            y = 400 + i * 5
+            tracks.append({"id": f"sa{i}", "net": f"SIG_{i}", "layer": "Top", "sx": 0, "sy": y, "ex": 5, "ey": y, "w": 0.2})
+            tracks.append({"id": f"sb{i}", "net": f"SIG_{i}", "layer": "Top", "sx": 5, "sy": y, "ex": 5, "ey": y + 3, "w": 0.2})
+
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "pcb_geom_check.py"), "-", "--only", "bad_angle", "--net", "GPIO_*"],
+            input=json.dumps({"units": "mm", "tracks": tracks}),
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("Display filter (net=GPIO_*): showing 55/60 findings", proc.stdout)
+        self.assertIn("Adaptive spillover active (55 matched/60 total findings > 50)", proc.stdout)
+        for line in proc.stdout.splitlines():
+            if line.startswith("Full untruncated JSON written to: "):
+                Path(line.split("Full untruncated JSON written to: ", 1)[1].strip()).unlink(missing_ok=True)
+
+    def test_unknown_only_check_exits_2_across_all_5_scripts(self) -> None:
+        scripts = [
+            "pcb_geom_check.py",
+            "pcb_si_check.py",
+            "pcb_sch_check.py",
+            "pcb_silkscreen_check.py",
+            "pcb_antenna_check.py",
+        ]
+        for name in scripts:
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / name), "-", "--only", "no_such_check_xyz"],
+                input=json.dumps({"units": "mm"}),
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 2, msg=f"{name} stderr={proc.stderr}")
+            self.assertIn("Unknown check(s):", proc.stderr, msg=name)
+            self.assertNotIn("Traceback", proc.stderr, msg=name)
+
+    def test_negative_cap_flags_rejected_and_count_spillover_short_circuits(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "pcb_geom_check.py"), "-", "--max-print", "-1"],
+            input=json.dumps({"units": "mm"}),
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        try:
+            import _audit_output
+            calls: list[bool] = []
+
+            def fake_format(report, **kwargs):
+                calls.append(bool(kwargs.get("summary_only")))
+                return "SUMMARY" if kwargs.get("summary_only") else "FULL"
+
+            report = {
+                "summary": {"totals": {"ERROR": 0, "WARN": 60, "INFO": 0}, "passed": True},
+                "findings": [{"severity": "WARN", "check": "c", "net": f"N{i}"} for i in range(60)],
+            }
+            with tempfile.TemporaryDirectory() as td:
+                out_path = str(Path(td) / "reused.json")
+                rendered = _audit_output.render_adaptive_text_report(
+                    report,
+                    script_name="test_short_circuit",
+                    format_fn=fake_format,
+                    out_json_path=out_path,
+                    spillover_threshold=50,
+                )
+            self.assertEqual(calls, [True])
+            self.assertIn("Adaptive spillover active", rendered)
+        finally:
+            if str(SCRIPTS_DIR) in sys.path:
+                sys.path.remove(str(SCRIPTS_DIR))
+
+    def test_spillover_oserror_falls_back_to_full_stdout(self) -> None:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        try:
+            import _audit_output
+            from unittest import mock
+
+            def fake_format(report, **kwargs):
+                return "SUMMARY" if kwargs.get("summary_only") else "FULL_FALLBACK_TEXT"
+
+            report = {
+                "summary": {"totals": {"ERROR": 0, "WARN": 60, "INFO": 0}, "passed": True},
+                "findings": [{"severity": "WARN", "check": "c", "net": f"N{i}"} for i in range(60)],
+            }
+            with mock.patch.object(_audit_output, "write_spillover_json", side_effect=OSError("read-only tmp")):
+                rendered = _audit_output.render_adaptive_text_report(
+                    report,
+                    script_name="test_fallback",
+                    format_fn=fake_format,
+                    spillover_threshold=50,
+                )
+            self.assertEqual(rendered, "FULL_FALLBACK_TEXT")
+        finally:
+            if str(SCRIPTS_DIR) in sys.path:
+                sys.path.remove(str(SCRIPTS_DIR))
+
 
 if __name__ == "__main__":
     unittest.main()

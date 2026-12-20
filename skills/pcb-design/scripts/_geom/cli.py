@@ -288,8 +288,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dangling-stub-exempt-nets", default="", help="Comma-separated net glob patterns exempt from dangling_trace_stub check (e.g. open RF tuning stubs)")
     p.add_argument("--include-power-loops", action="store_true", help="Also check multi-layer via/pad-bridged loops on power nets")
     p.add_argument("--strict-power-loops", action="store_true", help="Promote GND/power same-layer trace-only loops from WARN to ERROR")
-    p.add_argument("--max-per-check", type=int, default=0, help="Max findings printed per check in grouped text mode (default 0 = unlimited)")
-    p.add_argument("--max-print", type=int, default=0, help="Legacy flat global cap in text mode (default 0 = unlimited)")
+    p.add_argument("--max-per-check", type=_audit_output.non_negative_int, default=0, help="Max findings printed per check in grouped text mode (default 0 = unlimited)")
+    p.add_argument("--max-print", type=_audit_output.non_negative_int, default=0, help="Legacy flat global cap in text mode (default 0 = unlimited)")
     _audit_output.add_output_filter_args(p)
     return p
 
@@ -352,9 +352,6 @@ def format_text_report(
         lines.append("")
         lines.extend(_audit_output.format_root_cause_groups(all_findings, top_k=10, primary_key="net"))
 
-    if summary_only:
-        return "\n".join(lines)
-
     findings, active_filters = _audit_output.filter_findings_for_display(
         all_findings,
         min_severity=min_severity,
@@ -368,6 +365,9 @@ def format_text_report(
                 len(findings), len(all_findings), active_filters, totals
             )
         )
+
+    if summary_only:
+        return "\n".join(lines)
 
     if findings:
         if max_print > 0:

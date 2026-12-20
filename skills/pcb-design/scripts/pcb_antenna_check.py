@@ -1247,9 +1247,6 @@ def _format_text_report(
         lines.append("")
         lines.extend(_audit_output.format_root_cause_groups(all_findings, top_k=10, primary_key="zone_id"))
 
-    if summary_only:
-        return "\n".join(lines)
-
     findings, active_filters = _audit_output.filter_findings_for_display(
         all_findings,
         min_severity=min_severity,
@@ -1263,6 +1260,9 @@ def _format_text_report(
                 len(findings), len(all_findings), active_filters, totals
             )
         )
+
+    if summary_only:
+        return "\n".join(lines)
 
     sev_key = lambda f: (_audit_output.SEVERITY_RANK.get(f.get("severity", ""), 3), f.get("check", ""), f.get("zone_id", ""))
     ordered = sorted(findings, key=sev_key)
@@ -1308,9 +1308,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Write full untruncated JSON report to the specified file path.")
     p.add_argument("--only", default=None,
                    help=f"Comma-separated subset of checks: {','.join(ALL_CHECKS)}")
-    p.add_argument("--max-per-check", type=int, default=0,
+    p.add_argument("--max-per-check", type=_audit_output.non_negative_int, default=0,
                    help="Maximum findings printed per check in text mode (0 = unlimited, default: 0; never truncates JSON).")
-    p.add_argument("--max-print", type=int, default=0,
+    p.add_argument("--max-print", type=_audit_output.non_negative_int, default=0,
                    help="Legacy flat global cap in text mode (0 = unlimited, default: 0; never truncates JSON).")
     p.add_argument("--fail-on-warn", action="store_true",
                    help="Exit non-zero on WARN as well as ERROR.")
@@ -1348,6 +1348,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             data = json.load(fh)
 
     only_checks = [c.strip() for c in args.only.split(",") if c.strip()] if args.only else None
+    if only_checks is not None:
+        unknown = [c for c in only_checks if c not in ALL_CHECKS]
+        if unknown:
+            print(f"Unknown check(s): {', '.join(unknown)}", file=sys.stderr)
+            return 2
     # Always collect 100% untruncated findings for JSON / --out-json; display capping applies only to text mode.
     report = run_checks(
         data,

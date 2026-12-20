@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -230,9 +231,6 @@ def format_text_report(
         lines.append("")
         lines.extend(_audit_output.format_root_cause_groups(all_findings, top_k=10, primary_key="net"))
 
-    if summary_only:
-        return "\n".join(lines)
-
     findings, active_filters = _audit_output.filter_findings_for_display(
         all_findings,
         min_severity=min_severity,
@@ -246,6 +244,9 @@ def format_text_report(
                 len(findings), len(all_findings), active_filters, totals
             )
         )
+
+    if summary_only:
+        return "\n".join(lines)
 
     sev_key = lambda f: (_audit_output.SEVERITY_RANK.get(f.get("severity", ""), 3), f.get("check", ""), f.get("net", ""))
     if max_print > 0 and findings:
@@ -282,8 +283,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="Print full JSON report to stdout.")
     p.add_argument("--out-json", default=None, help="Write full JSON report to file path.")
     p.add_argument("--only", default=None, help="Comma-separated subset of checks to run.")
-    p.add_argument("--max-per-check", type=int, default=0, help="Max findings printed per check (default 0 = unlimited).")
-    p.add_argument("--max-print", type=int, default=0, help="Legacy flat global cap in text mode (default 0 = unlimited).")
+    p.add_argument("--max-per-check", type=_audit_output.non_negative_int, default=0, help="Max findings printed per check (default 0 = unlimited).")
+    p.add_argument("--max-print", type=_audit_output.non_negative_int, default=0, help="Legacy flat global cap in text mode (default 0 = unlimited).")
     p.add_argument("--fail-on-warn", action="store_true", help="Exit non-zero on WARN as well as ERROR.")
     p.add_argument("--report-info", action="store_true", help="Include INFO findings (e.g. 20H, skipped checks).")
     p.add_argument("--local-skew-max-mm", type=float, default=None, help="Override diff_pair_local_skew threshold (mm).")
@@ -304,6 +305,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.only
         else ALL_CHECKS
     )
+    unknown = [c for c in enabled if c not in ALL_CHECKS]
+    if unknown:
+        print(f"Unknown check(s): {', '.join(unknown)}", file=sys.stderr)
+        return 2
     cfg = SIConfig(
         report_info=args.report_info,
         enabled_checks=enabled,

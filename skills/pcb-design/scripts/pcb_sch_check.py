@@ -1212,9 +1212,6 @@ def format_text_report(
         lines.append("")
         lines.extend(_audit_output.format_root_cause_groups(all_findings, top_k=10, primary_key="net"))
 
-    if summary_only:
-        return "\n".join(lines)
-
     findings, active_filters = _audit_output.filter_findings_for_display(
         all_findings,
         min_severity=min_severity,
@@ -1228,6 +1225,9 @@ def format_text_report(
                 len(findings), len(all_findings), active_filters, totals
             )
         )
+
+    if summary_only:
+        return "\n".join(lines)
 
     if findings:
         sev_order = {"ERROR": 0, "WARN": 1, "INFO": 2}
@@ -1272,8 +1272,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-json", default=None, help="Write full untruncated JSON report to this file path")
     p.add_argument("--only", default="", help="Comma-separated exact check names to run")
     p.add_argument("--checks", default=",".join(ALL_CHECKS), help="Comma-separated checks to run")
-    p.add_argument("--max-per-check", type=int, default=0, help="Max findings printed per check in grouped text mode (default 0 = unlimited)")
-    p.add_argument("--max-print", type=int, default=0, help="Legacy flat global cap in text mode (default 0 = unlimited)")
+    p.add_argument("--max-per-check", type=_audit_output.non_negative_int, default=0, help="Max findings printed per check in grouped text mode (default 0 = unlimited)")
+    p.add_argument("--max-print", type=_audit_output.non_negative_int, default=0, help="Legacy flat global cap in text mode (default 0 = unlimited)")
     p.add_argument("--fail-on-warn", action="store_true", help="Exit non-zero on WARN as well as ERROR")
     p.add_argument("--report-info", action="store_true", help="Include INFO items in report")
     p.add_argument("--rules-manifest", default=None, help="Path to unified per-board JSON rules manifest")

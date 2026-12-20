@@ -25,7 +25,7 @@ DEFAULT_SPILLOVER_THRESHOLD: int = 50
 DEFAULT_SPILLOVER_MAX_BYTES: int = 16 * 1024
 
 
-def _non_negative_int(val: str) -> int:
+def non_negative_int(val: str) -> int:
     try:
         parsed = int(val)
     except ValueError as exc:
@@ -33,6 +33,9 @@ def _non_negative_int(val: str) -> int:
     if parsed < 0:
         raise argparse.ArgumentTypeError(f"Expected non-negative integer, got {parsed}")
     return parsed
+
+
+_non_negative_int = non_negative_int
 
 
 def parse_csv_patterns(raw: str | None) -> tuple[str, ...]:
@@ -189,14 +192,45 @@ def format_display_filter_banner(
 
 
 def write_out_json(report: dict[str, Any], out_json_path: str) -> Path:
-    """Write full untruncated JSON report to disk, creating parent directories if needed."""
+    """Atomically write full untruncated JSON report to disk, creating parent directories if needed."""
     out_path = Path(out_json_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
+    payload = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_path_str = tempfile.mkstemp(
+        prefix=f".{out_path.name}.",
+        suffix=".tmp",
+        dir=str(out_path.parent),
     )
+    tmp_path = Path(tmp_path_str)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return out_path
+
+
+def _prune_stale_spillover_files(tmp_dir: Path, max_age_sec: int = 86400) -> None:
+    """Best-effort cleanup of stale pcb_audit_*.json spillover files owned by current user."""
+    now = time.time()
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    try:
+        for p in tmp_dir.glob("pcb_audit_*.json"):
+            try:
+                st = p.stat()
+                if uid is not None and st.st_uid != uid:
+                    continue
+                if now - st.st_mtime > max_age_sec:
+                    p.unlink(missing_ok=True)
+            except OSError:
+                continue
+    except OSError:
+        pass
 
 
 def write_spillover_json(report: dict[str, Any], script_name: str) -> Path:
@@ -206,6 +240,7 @@ def write_spillover_json(report: dict[str, Any], script_name: str) -> Path:
     prefix = f"pcb_audit_{safe_name}_{ts}_{os.getpid()}_"
     tmp_dir = Path(tempfile.gettempdir())
     tmp_dir.mkdir(parents=True, exist_ok=True)
+    _prune_stale_spillover_files(tmp_dir)
     fd, tmp_path_str = tempfile.mkstemp(prefix=prefix, suffix=".json", dir=str(tmp_dir))
     tmp_path = Path(tmp_path_str)
     try:
@@ -241,9 +276,9 @@ def render_adaptive_text_report(
       printed full inline to stdout with zero extra files.
     - Large outputs (exceeding either threshold, when spillover_threshold > 0 and no explicit
       --summary-only / --max-print / --max-per-check cap is set):
-      writes 100% untruncated JSON to tempfile.gettempdir() (or reuses explicit --out-json
-      without creating a duplicate temp file) and switches stdout to compact summary + Top-10
-      root-cause groups + file path notice.
+      short-circuits count overflow before rendering full text, writes 100% untruncated JSON
+      to tempfile.gettempdir() (or reuses explicit --out-json without creating a duplicate temp
+      file), and switches stdout to compact summary + Top-10 root-cause groups + file path.
     - If temp file write fails (e.g. read-only /tmp), warns on stderr and falls back to full stdout.
     """
     common_kwargs: dict[str, Any] = {
@@ -256,22 +291,27 @@ def render_adaptive_text_report(
     if summary_only:
         return format_fn(report, **common_kwargs, summary_only=True, out_json_path=out_json_path)
 
-    full_text = format_fn(report, **common_kwargs, summary_only=False, out_json_path=out_json_path)
-
     if spillover_threshold <= 0 or max_print > 0 or max_per_check > 0:
-        return full_text
+        return format_fn(report, **common_kwargs, summary_only=False, out_json_path=out_json_path)
 
-    display_findings, _ = filter_findings_for_display(
-        report.get("findings", []),
+    all_findings = report.get("findings", [])
+    display_findings, active_filters = filter_findings_for_display(
+        all_findings,
         min_severity=min_severity,
         net_patterns=net_patterns,
         layer_patterns=layer_patterns,
     )
-    text_bytes = len(full_text.encode("utf-8"))
     exceeds_count = len(display_findings) > spillover_threshold
-    exceeds_bytes = text_bytes > spillover_max_bytes
-    if not (exceeds_count or exceeds_bytes):
-        return full_text
+    full_text: str | None = None
+    text_bytes = 0
+    exceeds_bytes = False
+
+    if not exceeds_count:
+        full_text = format_fn(report, **common_kwargs, summary_only=False, out_json_path=out_json_path)
+        text_bytes = len(full_text.encode("utf-8"))
+        exceeds_bytes = text_bytes > spillover_max_bytes
+        if not exceeds_bytes:
+            return full_text
 
     target_json_path = out_json_path
     if not target_json_path:
@@ -282,11 +322,18 @@ def render_adaptive_text_report(
                 f"[WARN] Adaptive spillover failed ({exc}); falling back to full stdout.",
                 file=sys.stderr,
             )
-            return full_text
+            if full_text is not None:
+                return full_text
+            return format_fn(report, **common_kwargs, summary_only=False, out_json_path=out_json_path)
 
     reasons: list[str] = []
     if exceeds_count:
-        reasons.append(f"{len(display_findings)} findings > {spillover_threshold}")
+        if active_filters:
+            reasons.append(
+                f"{len(display_findings)} matched/{len(all_findings)} total findings > {spillover_threshold}"
+            )
+        else:
+            reasons.append(f"{len(display_findings)} findings > {spillover_threshold}")
     if exceeds_bytes:
         reasons.append(f"{text_bytes} bytes > {spillover_max_bytes} bytes")
 

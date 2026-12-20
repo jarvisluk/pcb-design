@@ -1695,8 +1695,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-owner-dist-mm", type=float, default=2.0, help="Max designator distance to owning component bbox before WARN (default 2.0 mm)")
     p.add_argument("--owner-ambiguity-margin-mm", type=float, default=0.15, help="Margin before flagging designator closer to another component (default 0.15 mm)")
     p.add_argument("--orientation-tol-deg", type=float, default=2.0, help="Angle tolerance around 0/90 deg for designator reading orientation (default 2.0 deg)")
-    p.add_argument("--max-per-check", type=int, default=0, help="Max findings printed per check in grouped text mode (default 0 = unlimited)")
-    p.add_argument("--max-print", type=int, default=0, help="Max findings printed in text mode (default 0 = unlimited)")
+    p.add_argument("--max-per-check", type=_audit_output.non_negative_int, default=0, help="Max findings printed per check in grouped text mode (default 0 = unlimited)")
+    p.add_argument("--max-print", type=_audit_output.non_negative_int, default=0, help="Max findings printed in text mode (default 0 = unlimited)")
     _audit_output.add_output_filter_args(p)
     return p
 
@@ -1737,9 +1737,6 @@ def format_text_report(
         lines.append("")
         lines.extend(_audit_output.format_root_cause_groups(all_findings, top_k=10, primary_key="layer"))
 
-    if summary_only:
-        return "\n".join(lines)
-
     findings, active_filters = _audit_output.filter_findings_for_display(
         all_findings,
         min_severity=min_severity,
@@ -1753,6 +1750,9 @@ def format_text_report(
                 len(findings), len(all_findings), active_filters, totals
             )
         )
+
+    if summary_only:
+        return "\n".join(lines)
 
     sev_key = lambda f: (_audit_output.SEVERITY_RANK.get(f.get("severity", ""), 3), f.get("check", ""), f.get("layer", ""))
     if findings:
