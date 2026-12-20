@@ -11,6 +11,7 @@ from .geometry import (
     bbox_to_polygon,
     point_in_polygon,
     point_to_point_distance,
+    point_to_polygon_edge_distance,
     point_to_segment_distance,
     segment_intersects_polygon,
     segments_intersect,
@@ -23,6 +24,8 @@ from .models import (
     Finding,
     MIL_TO_MM,
     Pad,
+    Point,
+    Polygon,
     SIConfig,
     Track,
     Via,
@@ -31,6 +34,7 @@ from .models import (
     is_high_speed_net,
     is_power_net,
 )
+from .parsing import _as_polygon
 
 
 _TVS_REF_RE = re.compile(r"^(?:TVS|ESD|D_ESD|U_ESD|PESD|TPD)", re.IGNORECASE)

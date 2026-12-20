@@ -7,7 +7,7 @@ import math
 import re
 import statistics
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .geometry import bbox_to_polygon, point_to_point_distance, polygon_bbox
 from .models import (
@@ -30,6 +30,8 @@ from .models import (
     _P2TrackSegment,
     _P2Via,
     canonical_layer_name,
+    is_ground_net,
+    is_power_net,
 )
 
 

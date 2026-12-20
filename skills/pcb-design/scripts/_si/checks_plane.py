@@ -24,6 +24,7 @@ from .geometry import (
 from .models import (
     BoardData,
     Component,
+    DiffPair,
     EPS,
     Point,
     Pour,
@@ -992,15 +993,6 @@ def run_si_part1_checks(
     findings.extend(check_ref_plane_transition_return(board, config))
     findings.extend(check_plane_edge_clearance(board, config))
     findings.extend(check_antipad_slot_crossing(board, config))
-
-    if "esd_tvs_path_via_and_stub" in enabled:
-        findings.extend(_check_esd_tvs_path_via_and_stub(board1, raw, cfg))
-    if "isolation_barrier_and_hv_clearance" in enabled:
-        findings.extend(_check_isolation_barrier_and_hv_clearance(board1, raw, cfg))
-    if "kelvin_sense_noise_crossing" in enabled:
-        findings.extend(_check_kelvin_sense_noise_crossing(board1, cfg))
-    if "fiber_weave_skew_risk" in enabled:
-        findings.extend(_check_fiber_weave_skew_risk(board1, raw, cfg))
 
     sev_rank = {"ERROR": 0, "WARN": 1, "INFO": 2}
     findings.sort(
