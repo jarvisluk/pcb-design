@@ -824,6 +824,9 @@ class PcbGeomCheckTests(unittest.TestCase):
             },
             "findings": findings,
         }
+        txt_full = gc.format_text_report(report)
+        self.assertIn("[bad_angle] (60/60 shown):", txt_full)
+        self.assertNotIn("more in bad_angle", txt_full)
         txt = gc.format_text_report(report, max_print=0, max_per_check=3)
         self.assertIn("[same_net_overlap] (1/1 shown):", txt)
         self.assertIn("[bad_angle] (3/60 shown):", txt)

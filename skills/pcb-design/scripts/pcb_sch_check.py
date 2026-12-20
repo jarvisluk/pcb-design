@@ -1173,7 +1173,7 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
     }
 
 
-def format_text_report(report: dict[str, Any], max_print: int = 0, max_per_check: int = 5) -> str:
+def format_text_report(report: dict[str, Any], max_print: int = 0, max_per_check: int = 0) -> str:
     stats = report["stats"]
     totals = report["summary"]["totals"]
     mode = "schematic+pcb" if report.get("has_pcb_coords") else "schematic-only"
@@ -1235,8 +1235,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-json", default=None, help="Write full untruncated JSON report to this file path")
     p.add_argument("--only", default="", help="Comma-separated exact check names to run")
     p.add_argument("--checks", default=",".join(ALL_CHECKS), help="Comma-separated checks to run")
-    p.add_argument("--max-per-check", type=int, default=5, help="Max findings printed per check in grouped text mode (default 5; 0 = unlimited)")
-    p.add_argument("--max-print", type=int, default=0, help="Legacy flat global cap in text mode (default 0 = disabled)")
+    p.add_argument("--max-per-check", type=int, default=0, help="Max findings printed per check in grouped text mode (default 0 = unlimited)")
+    p.add_argument("--max-print", type=int, default=0, help="Legacy flat global cap in text mode (default 0 = unlimited)")
     p.add_argument("--fail-on-warn", action="store_true", help="Exit non-zero on WARN as well as ERROR")
     p.add_argument("--report-info", action="store_true", help="Include INFO items in report")
     p.add_argument("--rules-manifest", default=None, help="Path to unified per-board JSON rules manifest")

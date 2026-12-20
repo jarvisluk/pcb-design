@@ -1672,7 +1672,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("input", help="Path to PCB export JSON file (or '-' for stdin)")
     p.add_argument("--units", choices=("auto", "mm", "mil"), default="auto")
-    p.add_argument("--json", action="store_true", help="Output machine-readable JSON report")
+    p.add_argument("--json", action="store_true", help="Output full untruncated machine-readable JSON report to stdout")
+    p.add_argument("--out-json", default=None, help="Write full untruncated JSON report to this file path")
     p.add_argument("--fail-on-warn", action="store_true", help="Exit non-zero on WARN as well as ERROR")
     p.add_argument("--report-info", action="store_true", help="Include INFO items in report")
     p.add_argument("--checks", default=",".join(ALL_CHECKS), help="Comma-separated checks to run")
@@ -1691,11 +1692,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-owner-dist-mm", type=float, default=2.0, help="Max designator distance to owning component bbox before WARN (default 2.0 mm)")
     p.add_argument("--owner-ambiguity-margin-mm", type=float, default=0.15, help="Margin before flagging designator closer to another component (default 0.15 mm)")
     p.add_argument("--orientation-tol-deg", type=float, default=2.0, help="Angle tolerance around 0/90 deg for designator reading orientation (default 2.0 deg)")
-    p.add_argument("--max-print", type=int, default=50, help="Max findings printed in text mode (0 = all)")
+    p.add_argument("--max-print", type=int, default=0, help="Max findings printed in text mode (default 0 = unlimited)")
     return p
 
 
-def format_text_report(report: dict[str, Any], max_print: int = 50) -> str:
+def format_text_report(report: dict[str, Any], max_print: int = 0) -> str:
     stats = report["stats"]
     totals = report["summary"]["totals"]
     lines = [
@@ -1759,8 +1760,13 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     report = run_audit(raw, cfg)
+    json_payload = json.dumps(report, ensure_ascii=False, indent=2)
+    if args.out_json:
+        out_path = Path(args.out_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json_payload + "\n", encoding="utf-8")
     if args.json:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        print(json_payload)
     else:
         print(format_text_report(report, max_print=args.max_print))
 

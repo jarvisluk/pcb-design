@@ -1169,14 +1169,14 @@ def check_closed_loops(
                             f"Same-layer trace-only closed loop on {net_class} net {net} "
                             f"layer {layer} ({len(cycle_segs)} segments, perimeter {perimeter:.2f} mm)"
                         ),
-                        coords_mm=coords[:12],
+                        coords_mm=coords,
                         details={
                             "loop_type": "same_layer_trace_loop",
                             "net_class": net_class,
                             "segment_count": len(cycle_segs),
                             "perimeter_mm": round(perimeter, 3),
                             "layers": [layer],
-                            "segment_ids": [cs.seg_id for cs in cycle_segs[:12]],
+                            "segment_ids": [cs.seg_id for cs in cycle_segs],
                         },
                     )
                 )
@@ -1358,7 +1358,7 @@ def check_closed_loops(
                             f"max branch {w_max:.3f} mm, nominal {pwr_nominal_w:.3f} mm, "
                             f"perimeter {perimeter:.2f} mm)"
                         ),
-                        coords_mm=coords[:12],
+                        coords_mm=coords,
                         details={
                             "loop_type": "parallel_power_width_mismatch_loop",
                             "net_class": net_class,
@@ -1370,7 +1370,7 @@ def check_closed_loops(
                             "nominal_width_mm": round(pwr_nominal_w, 4),
                             "width_ratio": round(w_min / max(w_max, 1e-9), 4),
                             "branch_min_widths_mm": {k: round(v, 4) for k, v in sorted(branch_min_w.items())},
-                            "segment_ids": [cs.seg_id for cs in cycle_segs[:12]],
+                            "segment_ids": [cs.seg_id for cs in cycle_segs],
                         },
                     )
                 )
@@ -1387,14 +1387,14 @@ def check_closed_loops(
                         f"({len(cycle_segs)} segments, perimeter {perimeter:.2f} mm, "
                         f"layers {','.join(cycle_layers)})"
                     ),
-                    coords_mm=coords[:12],
+                    coords_mm=coords,
                     details={
                         "loop_type": "multilayer_or_pad_loop",
                         "net_class": net_class,
                         "segment_count": len(cycle_segs),
                         "perimeter_mm": round(perimeter, 3),
                         "layers": cycle_layers,
-                        "segment_ids": [cs.seg_id for cs in cycle_segs[:12]],
+                        "segment_ids": [cs.seg_id for cs in cycle_segs],
                     },
                 )
             )
@@ -2342,7 +2342,7 @@ def check_trace_width_uniformity(
                                 "run_length_mm": round(run_len, 3),
                                 "severity_score": round(abs(w_val - nominal_w) * run_len, 4),
                                 "segment_count": len(run),
-                                "segment_ids": [s.seg_id for s in run[:12]],
+                                "segment_ids": [s.seg_id for s in run],
                                 "explicit_min_width_mm": explicit_min_w,
                             },
                         )
@@ -2592,7 +2592,7 @@ def check_diff_pair_via_asymmetry(
 
         # 1. Via count mismatch
         if len(p_vias) != len(n_vias):
-            all_coords = [_round_pt(v.x, v.y) for v in (p_vias + n_vias)[:12]]
+            all_coords = [_round_pt(v.x, v.y) for v in (p_vias + n_vias)]
             findings.append(
                 Finding(
                     check="diff_pair_via_asymmetry",
@@ -2751,7 +2751,7 @@ def check_signal_via_count_limit(
                         f"Net {net} has {len(vias)} vias, exceeding limit of {limit} "
                         f"(rule={rule_name})"
                     ),
-                    coords_mm=[_round_pt(v.x, v.y) for v in vias[:12]],
+                    coords_mm=[_round_pt(v.x, v.y) for v in vias],
                     details={
                         "via_count": len(vias),
                         "max_vias": limit,
@@ -3029,8 +3029,8 @@ def check_micro_segment_staircase(
                         details={
                             "segment_count": len(group),
                             "total_length_mm": round(total_len, 3),
-                            "segment_lengths_mm": [round(s.length, 3) for s in group[:12]],
-                            "segment_ids": [s.seg_id for s in group[:12]],
+                            "segment_lengths_mm": [round(s.length, 3) for s in group],
+                            "segment_ids": [s.seg_id for s in group],
                             "is_critical_net": is_critical,
                         },
                     )
@@ -3345,7 +3345,7 @@ def check_crystal_layout(
                     net=net,
                     layer="ALL",
                     message=f"Crystal/oscillator net {net} has {len(net_vias)} via(s) (must be 0 vias)",
-                    coords_mm=[_round_pt(v.x, v.y) for v in net_vias[:12]],
+                    coords_mm=[_round_pt(v.x, v.y) for v in net_vias],
                     details={"kind": "crystal_via", "via_count": len(net_vias), "via_ids": [v.via_id for v in net_vias]},
                 )
             )
@@ -3390,7 +3390,7 @@ def check_sw_bst_vias(
                     net=net,
                     layer="ALL",
                     message=f"Switching node/bootstrap net {net} has {len(net_vias)} via(s) (keep single-layer, 0 vias)",
-                    coords_mm=[_round_pt(v.x, v.y) for v in net_vias[:12]],
+                    coords_mm=[_round_pt(v.x, v.y) for v in net_vias],
                     details={"kind": "sw_bst_via", "via_count": len(net_vias), "via_ids": [v.via_id for v in net_vias]},
                 )
             )
@@ -4685,8 +4685,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dangling-stub-exempt-nets", default="", help="Comma-separated net glob patterns exempt from dangling_trace_stub check (e.g. open RF tuning stubs)")
     p.add_argument("--include-power-loops", action="store_true", help="Also check multi-layer via/pad-bridged loops on power nets")
     p.add_argument("--strict-power-loops", action="store_true", help="Promote GND/power same-layer trace-only loops from WARN to ERROR")
-    p.add_argument("--max-per-check", type=int, default=5, help="Max findings printed per check in grouped text mode (default 5; 0 = unlimited)")
-    p.add_argument("--max-print", type=int, default=0, help="Legacy flat global cap in text mode (default 0 = disabled, use grouped --max-per-check)")
+    p.add_argument("--max-per-check", type=int, default=0, help="Max findings printed per check in grouped text mode (default 0 = unlimited)")
+    p.add_argument("--max-print", type=int, default=0, help="Legacy flat global cap in text mode (default 0 = unlimited)")
     return p
 
 
@@ -4712,7 +4712,7 @@ def _finding_sort_key(f: dict[str, Any]) -> tuple[int, int, float, str]:
     return (sev_rank, sub_rank, -impact, f.get("check", ""))
 
 
-def format_text_report(report: dict[str, Any], max_print: int = 0, max_per_check: int = 5) -> str:
+def format_text_report(report: dict[str, Any], max_print: int = 0, max_per_check: int = 0) -> str:
     stats = report["stats"]
     totals = report["summary"]["totals"]
     lines = [

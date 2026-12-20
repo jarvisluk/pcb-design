@@ -274,6 +274,8 @@ class TestAntennaCheck(unittest.TestCase):
         board = _base_board()
         for i in range(8):
             board["vias"].append({"x": 21.0 + i * 0.8, "y": 37.0, "od": 0.4, "net": "SIG"})
+        r_default = pac.run_checks(board, only=["antenna_via_pad_intrusion"])
+        self.assertEqual(len(r_default["findings"]), 8)
         r_cap = pac.run_checks(board, only=["antenna_via_pad_intrusion"], max_per_check=3)
         self.assertEqual(r_cap["summary"]["total_findings"], 8)
         self.assertEqual(len(r_cap["findings"]), 3)

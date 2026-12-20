@@ -716,7 +716,7 @@ def run_checks(
     *,
     units: str = "auto",
     only: Optional[Sequence[str]] = None,
-    max_per_check: int = 5,
+    max_per_check: int = 0,
     strict: bool = False,
     aggressor_clearance_mm: float = 5.0,
     edge_max_inset_mm: float = 1.0,
@@ -1237,8 +1237,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Write JSON report to the specified file path.")
     p.add_argument("--only", default=None,
                    help=f"Comma-separated subset of checks: {','.join(ALL_CHECKS)}")
-    p.add_argument("--max-per-check", type=int, default=5,
-                   help="Maximum findings emitted per check (0 = unlimited, default: 5).")
+    p.add_argument("--max-per-check", type=int, default=0,
+                   help="Maximum findings emitted per check (0 = unlimited, default: 0).")
     p.add_argument("--strict", action="store_true",
                    help="Upgrade key WARN findings to ERROR.")
     p.add_argument("--aggressor-clearance-mm", type=float, default=5.0,
