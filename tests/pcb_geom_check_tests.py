@@ -1422,6 +1422,27 @@ class PcbGeomCheckTests(unittest.TestCase):
         self.assertTrue(by_net["USB3_TX_P"]["details"]["is_critical_net"])
         self.assertEqual(by_net["RF_FEED"]["severity"], "ERROR")
 
+    def test_power_net_re_matches_bat_vcc_suffixes(self) -> None:
+        for net in ("BAT", "BAT+", "BAT-", "BATT", "VBAT", "VCC5V", "VCC3.3V", "3.3V", "+5V", "LF_AMP_PWR", "SYS_VDD"):
+            self.assertTrue(gc.is_power_net(net, []), f"expected power net: {net}")
+        for net in ("KEY_A", "LED1", "SPI_MOSI", "USB_DP", "COIL_A", "BLE_ANT", "DEC4_6"):
+            self.assertFalse(gc.is_power_net(net, []), f"expected non-power net: {net}")
+
+        # BAT width drop must now be classified as power ERROR (not signal WARN)
+        board = {
+            "units": "mm",
+            "tracks": [
+                _seg("b1", "BAT", 1, 0.0, 0.0, 10.0, 0.0, 0.305),
+                _seg("b2", "BAT", 1, 10.0, 0.0, 13.0, 0.0, 0.152),
+            ],
+            "vias": [],
+            "pads": [],
+        }
+        report = gc.run_audit(board, gc.CheckConfig(enabled_checks=("trace_width_uniformity",)))
+        self.assertEqual(report["summary"]["totals"]["ERROR"], 1)
+        self.assertEqual(report["findings"][0]["details"]["net_class"], "power")
+
+
 import math  # noqa: E402
 
 if __name__ == "__main__":

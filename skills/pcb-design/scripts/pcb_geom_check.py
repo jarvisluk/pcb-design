@@ -213,9 +213,10 @@ GND_NET_RE = re.compile(
 
 POWER_NET_RE = re.compile(
     r"^(?:"
-    r"[+-]?\d+V\d*(?:[_-].*)?"
-    r"|[+-]?V(?:BUS|BAT|CC|DD|DDA|DDD|DDA|IN|OUT|SYS|REG|CORE|IO|BAT|BST|SW|REF|PWR)\d*(?:[_-].*)?"
-    r"|(?:AVDD|DVDD|PVDD|CVDD|PWR|POWER|BUCK_SW|LDO_OUT)\d*(?:[_-].*)?"
+    r"[+-]?\d+(?:\.\d+)?V\d*(?:[_-].*)?"
+    r"|[+-]?V(?:BUS|BAT|CC|DD|DDA|DDD|IN|OUT|SYS|REG|CORE|IO|BST|SW|REF|PWR)(?:\d+(?:\.\d+)?V?)?(?:[+-]|[_-].*)?"
+    r"|(?:AVDD|DVDD|PVDD|CVDD|BAT|BATT|PWR|POWER|BUCK_SW|LDO_OUT)(?:\d+(?:\.\d+)?V?)?(?:[+-]|[_-].*)?"
+    r"|[A-Z0-9_]+_(?:PWR|POWER|VCC|VDD|VBAT|VBUS|VIN|VOUT)(?:\d+(?:\.\d+)?V?)?(?:[+-]|[_-].*)?"
     r")$",
     re.IGNORECASE,
 )
