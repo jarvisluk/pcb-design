@@ -28,6 +28,7 @@ from _geom.checks_topology import (
     check_micro_segment_staircase,
     check_narrow_serpentine,
     check_same_net_overlap,
+    check_staircase_routing,
 )
 from _geom.checks_via_special import (
     check_close_redundant_vias,
@@ -96,6 +97,7 @@ __all__ = [
     "check_same_net_overlap",
     "check_signal_via_count_limit",
     "check_single_layer_via_stub",
+    "check_staircase_routing",
     "check_sw_bst_vias",
     "check_trace_width_uniformity",
     "check_via_dfm_limits",

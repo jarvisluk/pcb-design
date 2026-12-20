@@ -1610,6 +1610,72 @@ class PcbGeomCheckTests(unittest.TestCase):
         r_cl = gc.run_audit(cross_layer_stub_board, gc.CheckConfig(enabled_checks=("dangling_trace_stub",)))
         self.assertEqual(r_cl["findings"][0]["severity"], "ERROR")
 
+    # ------------------------------------------------------------------
+    # 22. Staircase / micro-jog routing chains (staircase_routing)
+    # ------------------------------------------------------------------
+    def test_staircase_routing_detection_and_exemptions(self):
+        board = {
+            "units": "mm",
+            "diffPairs": [
+                {"name": "USB", "positiveNet": "USB_DP", "negativeNet": "USB_DM"},
+            ],
+            "pads": [
+                _pad("p_fan", "BGA_SIG", 1, 0.0, 0.0, 0.3, 0.3),
+            ],
+            "tracks": [
+                # (a) Genuine 135-deg staircase / micro-jog chain -> MUST TRIGGER (WARN)
+                _seg("s1", "SPI_SIG", 2, 10.00, 10.00, 10.30, 10.00, 0.12),
+                _seg("s2", "SPI_SIG", 2, 10.30, 10.00, 10.45, 9.85, 0.12),
+                _seg("s3", "SPI_SIG", 2, 10.45, 9.85, 10.60, 9.85, 0.12),
+                _seg("s4", "SPI_SIG", 2, 10.60, 9.85, 10.75, 9.70, 0.12),
+                _seg("s5", "SPI_SIG", 2, 10.75, 9.70, 10.90, 9.70, 0.12),
+                _seg("s6", "SPI_SIG", 2, 10.90, 9.70, 11.05, 9.55, 0.12),
+                # (b) Clean 3-segment 45-deg route -> MUST NOT TRIGGER
+                _seg("c1", "CLEAN_45", 1, 0.0, 20.0, 2.0, 20.0, 0.15),
+                _seg("c2", "CLEAN_45", 1, 2.0, 20.0, 2.5, 20.5, 0.15),
+                _seg("c3", "CLEAN_45", 1, 2.5, 20.5, 6.0, 20.5, 0.15),
+                # (c) Short 2-segment BGA fanout stub -> MUST NOT TRIGGER
+                _seg("f1", "BGA_SIG", 1, 0.0, 0.0, 0.25, 0.0, 0.12),
+                _seg("f2", "BGA_SIG", 1, 0.25, 0.0, 0.45, 0.20, 0.12),
+                # (d) Fragmented chain with 1.5 mm bridge -> MUST TRIGGER as fragmented_chain
+                _seg("b1", "FRAG_NET", 2, 20.0, 0.0, 20.2, 0.0, 0.12),
+                _seg("b2", "FRAG_NET", 2, 20.2, 0.0, 20.35, 0.15, 0.12),
+                _seg("b3", "FRAG_NET", 2, 20.35, 0.15, 20.55, 0.15, 0.12),
+                _seg("b4", "FRAG_NET", 2, 20.55, 0.15, 21.60, 1.20, 0.12),  # ~1.48 mm bridge
+                _seg("b5", "FRAG_NET", 2, 21.60, 1.20, 21.80, 1.20, 0.12),
+                _seg("b6", "FRAG_NET", 2, 21.80, 1.20, 21.95, 1.35, 0.12),
+                _seg("b7", "FRAG_NET", 2, 21.95, 1.35, 22.15, 1.35, 0.12),
+                # (e) Regular periodic diff-pair meander -> MUST NOT TRIGGER
+                _seg("m1", "USB_DP", 1, 30.0, 0.0, 30.4, 0.0, 0.15),
+                _seg("m2", "USB_DP", 1, 30.4, 0.0, 30.4, 0.5, 0.15),
+                _seg("m3", "USB_DP", 1, 30.4, 0.5, 30.8, 0.5, 0.15),
+                _seg("m4", "USB_DP", 1, 30.8, 0.5, 30.8, 0.0, 0.15),
+                _seg("m5", "USB_DP", 1, 30.8, 0.0, 31.2, 0.0, 0.15),
+                _seg("m6", "USB_DP", 1, 31.2, 0.0, 31.2, 0.5, 0.15),
+                _seg("m7", "USB_DP", 1, 31.2, 0.5, 31.6, 0.5, 0.15),
+                # (f) RF antenna net -> MUST NOT TRIGGER
+                _seg("a1", "BLE_ANT", 1, 40.0, 0.0, 40.3, 0.0, 0.25),
+                _seg("a2", "BLE_ANT", 1, 40.3, 0.0, 40.3, 0.3, 0.25),
+                _seg("a3", "BLE_ANT", 1, 40.3, 0.3, 40.6, 0.3, 0.25),
+                _seg("a4", "BLE_ANT", 1, 40.6, 0.3, 40.6, 0.0, 0.25),
+                _seg("a5", "BLE_ANT", 1, 40.6, 0.0, 40.9, 0.0, 0.25),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("staircase_routing",)))
+        by_net = {f["net"]: f for f in r["findings"]}
+        self.assertIn("SPI_SIG", by_net)
+        self.assertEqual(by_net["SPI_SIG"]["severity"], "WARN")
+        self.assertEqual(by_net["SPI_SIG"]["details"]["segment_count"], 6)
+        self.assertEqual(by_net["SPI_SIG"]["details"]["turn_135_count"], 5)
+        self.assertGreater(by_net["SPI_SIG"]["details"]["total_length_mil"], 30.0)
+        self.assertIn("FRAG_NET", by_net)
+        self.assertEqual(by_net["FRAG_NET"]["details"]["kind"], "fragmented_chain")
+        self.assertEqual(by_net["FRAG_NET"]["details"]["segment_count"], 7)
+        self.assertNotIn("CLEAN_45", by_net)
+        self.assertNotIn("BGA_SIG", by_net)
+        self.assertNotIn("USB_DP", by_net)
+        self.assertNotIn("BLE_ANT", by_net)
+
 
 import math  # noqa: E402
 

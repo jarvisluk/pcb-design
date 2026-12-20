@@ -25,6 +25,7 @@ from .checks_topology import (
     check_micro_segment_staircase,
     check_narrow_serpentine,
     check_same_net_overlap,
+    check_staircase_routing,
 )
 from .checks_via_special import (
     check_close_redundant_vias,
@@ -131,6 +132,8 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
         )
     if "micro_segment_staircase" in enabled:
         findings.extend(check_micro_segment_staircase(segments_by_net, vias_by_net, pads_by_net, diff_net_set, cfg))
+    if "staircase_routing" in enabled:
+        findings.extend(check_staircase_routing(segments_by_net, vias_by_net, pads_by_net, diff_net_set, cfg))
     if "diff_pair_skew" in enabled:
         findings.extend(check_diff_pair_skew(segments_by_net, diff_pairs, cfg))
     if "diff_pair_length_limit" in enabled:
@@ -269,6 +272,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--micro-seg-min-mm", type=float, default=0.35, help="Min segment length floor for micro-segment staircase check (default 0.35 mm)")
     p.add_argument("--micro-seg-w-mult", type=float, default=1.5, help="Width multiplier for micro-segment staircase check (default 1.5x W)")
     p.add_argument("--micro-seg-run-len", type=int, default=2, help="Consecutive micro-segments before flagging (default 2)")
+    p.add_argument("--staircase-short-seg-mm", type=float, default=0.762, help="Short segment threshold for staircase_routing check (default 0.762 mm / 30 mil)")
+    p.add_argument("--staircase-min-run-len", type=int, default=4, help="Consecutive short segments before flagging staircase_routing (default 4)")
+    p.add_argument("--staircase-density-min-short", type=int, default=6, help="Min short segments for fragmented_chain density hit (default 6)")
+    p.add_argument("--staircase-density-median-mm", type=float, default=0.635, help="Max median segment length for fragmented_chain density hit (default 0.635 mm / 25 mil)")
     p.add_argument("--diff-skew-max-mm", type=float, default=None, help="Override max diff-pair P/N length skew in mm")
     p.add_argument("--diff-length-max-mm", type=float, default=None, help="Override max diff-pair leg length in mm")
     p.add_argument("--via-pad-clearance-mm", type=float, default=0.15, help="Min ordinary via copper-to-pad clearance in mm (default 0.15 mm)")
@@ -497,6 +504,10 @@ def main(argv: list[str] | None = None) -> int:
         micro_seg_min_mm=args.micro_seg_min_mm,
         micro_seg_w_mult=args.micro_seg_w_mult,
         micro_seg_run_len=args.micro_seg_run_len,
+        staircase_short_seg_mm=args.staircase_short_seg_mm,
+        staircase_min_run_len=args.staircase_min_run_len,
+        staircase_density_min_short=args.staircase_density_min_short,
+        staircase_density_median_mm=args.staircase_density_median_mm,
         diff_skew_max_mm=args.diff_skew_max_mm,
         diff_length_max_mm=args.diff_length_max_mm,
         via_pad_clearance_mm=args.via_pad_clearance_mm,

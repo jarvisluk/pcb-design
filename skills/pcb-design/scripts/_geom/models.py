@@ -27,6 +27,7 @@ ALL_CHECKS = (
     "single_layer_via_stub",
     "power_plane_via_transition",
     "micro_segment_staircase",
+    "staircase_routing",
     "diff_pair_skew",
     "diff_pair_length_limit",
     "via_pad_clearance",
@@ -80,6 +81,7 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "narrow_serpentine",
         "trace_width_uniformity",
         "micro_segment_staircase",
+        "staircase_routing",
         "same_net_overlap",
         "dangling_trace_stub",
     ),
@@ -113,6 +115,7 @@ DEFAULT_RF_EXEMPT_CHECKS: tuple[str, ...] = (
     "narrow_serpentine",
     "bad_angle",
     "micro_segment_staircase",
+    "staircase_routing",
     "gnd_stitching_via_distance",
     "dangling_trace_stub",
 )
@@ -122,6 +125,7 @@ DEFAULT_KEEPOUT_EXEMPT_CHECKS: tuple[str, ...] = (
     "narrow_serpentine",
     "bad_angle",
     "micro_segment_staircase",
+    "staircase_routing",
     "gnd_stitching_via_distance",
     "closed_loop",
     "dangling_trace_stub",
@@ -359,6 +363,10 @@ class CheckConfig:
     micro_seg_min_mm: float = 0.35
     micro_seg_w_mult: float = 1.5
     micro_seg_run_len: int = 2
+    staircase_short_seg_mm: float = 0.762  # 30 mil
+    staircase_min_run_len: int = 4
+    staircase_density_min_short: int = 6
+    staircase_density_median_mm: float = 0.635  # 25 mil
     diff_skew_max_mm: float | None = None
     diff_length_max_mm: float | None = None
     via_pad_clearance_mm: float = 0.15

@@ -19,7 +19,7 @@ from .geometry import (
     _split_t_junctions,
     _weighted_median_width,
 )
-from .models import CheckConfig, EPS, Finding, Pad, Pour, RF_ANTENNA_STUB_EXEMPT_RE, Segment, Via
+from .models import CheckConfig, EPS, Finding, MIL_TO_MM, Pad, Pour, RF_ANTENNA_STUB_EXEMPT_RE, Segment, Via
 from .nets import _manifest_net_classes, is_gnd_net, is_high_speed_or_rf, is_power_net
 
 
@@ -1551,5 +1551,313 @@ def check_dangling_trace_stub(
                         details=details_obj,
                     )
                 )
+
+    return findings
+
+
+def _build_unbranched_chains(
+    layer_segs: list[Segment],
+    layer: str,
+    net_pads: list[Pad],
+    net_vias: list[Via],
+    snap: float,
+) -> list[list[tuple[Segment, tuple[float, float], tuple[float, float]]]]:
+    """Build ordered unbranched same-layer track chains, breaking at pads/vias/T-junctions."""
+    if not layer_segs:
+        return []
+
+    nodes: list[tuple[float, float]] = []
+
+    def _node_id(x: float, y: float) -> int:
+        for idx, (nx, ny) in enumerate(nodes):
+            if math.hypot(x - nx, y - ny) <= snap:
+                return idx
+        nodes.append((x, y))
+        return len(nodes) - 1
+
+    adj: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    edges: list[tuple[int, int, Segment]] = []
+    for s in layer_segs:
+        if s.length <= EPS:
+            continue
+        u = _node_id(s.sx, s.sy)
+        v = _node_id(s.ex, s.ey)
+        if u == v:
+            continue
+        eid = len(edges)
+        edges.append((u, v, s))
+        adj[u].append((eid, v))
+        adj[v].append((eid, u))
+
+    if not edges:
+        return []
+
+    # Break chains at endpoints, T-junctions/branches (deg != 2), pads, and vias
+    break_nodes: set[int] = set()
+    for nid, (nx, ny) in enumerate(nodes):
+        if len(adj[nid]) != 2:
+            break_nodes.add(nid)
+            continue
+        if _pt_near_pad(nx, ny, layer, net_pads, snap):
+            break_nodes.add(nid)
+            continue
+        if _pt_near_any_via(nx, ny, net_vias, snap):
+            break_nodes.add(nid)
+
+    visited: set[int] = set()
+    chains: list[list[tuple[Segment, tuple[float, float], tuple[float, float]]]] = []
+
+    def _walk(start_node: int, first_eid: int) -> None:
+        chain: list[tuple[Segment, tuple[float, float], tuple[float, float]]] = []
+        curr = start_node
+        eid = first_eid
+        while eid not in visited:
+            visited.add(eid)
+            u, v, s = edges[eid]
+            nxt = v if curr == u else u
+            chain.append((s, nodes[curr], nodes[nxt]))
+            curr = nxt
+            if curr in break_nodes:
+                break
+            next_edge = None
+            for cand_eid, _ in adj[curr]:
+                if cand_eid not in visited:
+                    next_edge = cand_eid
+                    break
+            if next_edge is None:
+                break
+            eid = next_edge
+        if chain:
+            chains.append(chain)
+
+    # First walk from every break node so chains are ordered end-to-end
+    for bn in sorted(break_nodes):
+        for eid, _ in adj[bn]:
+            if eid not in visited:
+                _walk(bn, eid)
+
+    # Then any remaining pure closed loops
+    for eid, (u, _, _) in enumerate(edges):
+        if eid not in visited:
+            _walk(u, eid)
+
+    return chains
+
+
+def _chain_bend_metrics(
+    chain: list[tuple[Segment, tuple[float, float], tuple[float, float]]],
+) -> tuple[list[float], list[int]]:
+    """Return interior bend angles (deg, 180=straight, 135=45deg chamfer) and turn signs."""
+    angles: list[float] = []
+    signs: list[int] = []
+    for i in range(len(chain) - 1):
+        _, p0, p1 = chain[i]
+        _, _, p2 = chain[i + 1]
+        v1x, v1y = p0[0] - p1[0], p0[1] - p1[1]
+        v2x, v2y = p2[0] - p1[0], p2[1] - p1[1]
+        l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+        if l1 <= EPS or l2 <= EPS:
+            angles.append(180.0)
+            signs.append(0)
+            continue
+        dot = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+        ang = math.degrees(math.acos(dot))
+        angles.append(ang)
+        cross = (-v1x) * v2y - (-v1y) * v2x
+        if abs(cross) > 1e-9:
+            signs.append(1 if cross > 0 else -1)
+        else:
+            signs.append(0)
+    return angles, signs
+
+
+def _is_periodic_diff_meander(
+    lengths: list[float],
+    angles: list[float],
+    signs: list[int],
+) -> bool:
+    """Return True if a differential-pair chain looks like a regular periodic trombone meander."""
+    if len(lengths) < 5 or len(angles) < 4:
+        return False
+    # Regular meanders use mostly 90 deg or 135 deg bends with alternating pair turns
+    nz_signs = [s for s in signs if s != 0]
+    if len(nz_signs) < 4:
+        return False
+    sign_flips = sum(1 for i in range(len(nz_signs) - 1) if nz_signs[i] != nz_signs[i + 1])
+    if sign_flips < 2:
+        return False
+    # Check amplitude/spacing regularity: interior odd/even step lengths should have low CV
+    evens = [lengths[i] for i in range(1, len(lengths) - 1, 2)]
+    odds = [lengths[i] for i in range(2, len(lengths) - 1, 2)]
+    for group in (evens, odds):
+        if len(group) >= 2:
+            mean = sum(group) / len(group)
+            if mean <= EPS:
+                return False
+            var = sum((x - mean) ** 2 for x in group) / len(group)
+            cv = math.sqrt(var) / mean
+            if cv > 0.25:
+                return False
+    # Bends should cluster tightly near 90 deg or 135 deg
+    regular_bends = sum(
+        1 for a in angles if abs(a - 90.0) <= 10.0 or abs(a - 135.0) <= 10.0
+    )
+    return regular_bends >= max(3, int(0.8 * len(angles)))
+
+
+def check_staircase_routing(
+    segments_by_net: dict[str, list[Segment]],
+    vias_by_net: dict[str, list[Via]],
+    pads_by_net: dict[str, list[Pad]],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Detect fragmented staircase / sawtooth / micro-jog routing chains.
+
+    Builds unbranched same-layer, same-net track chains (breaking at pads, vias,
+    and T-junctions) and flags:
+      1. Consecutive short-segment staircase runs (>= staircase_min_run_len
+         segments each < staircase_short_seg_mm with >= 2 bends, including
+         135 deg obtuse turns ignored by bad_angle).
+      2. High-density fragmented chains (>= staircase_density_min_short short
+         segments, median length < staircase_density_median_mm, high bend count),
+         consolidating chains bridged by 1-2 short/moderate segments.
+    Excludes GND nets, RF antenna/coil nets, <=2-segment pad fanout stubs,
+    and regular periodic differential-pair length-matching meanders.
+    """
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+    short_mm = config.staircase_short_seg_mm
+    short_mil = short_mm / MIL_TO_MM
+    min_run = max(3, config.staircase_min_run_len)
+    dens_min_short = max(4, config.staircase_density_min_short)
+    dens_median_mm = config.staircase_density_median_mm
+
+    for net, net_segs in sorted(segments_by_net.items()):
+        if is_gnd_net(net):
+            continue
+        if RF_ANTENNA_STUB_EXEMPT_RE.search(net):
+            continue
+        is_critical = is_high_speed_or_rf(net, diff_net_set)
+        is_diff = net in diff_net_set
+        net_pads = pads_by_net.get(net, [])
+        net_vias = vias_by_net.get(net, [])
+
+        by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in net_segs:
+            by_layer[s.layer].append(s)
+
+        for layer, raw_layer_segs in sorted(by_layer.items()):
+            layer_segs = _merge_collinear_segments(
+                raw_layer_segs, snap, config.angle_tol_deg, config.width_tol_mm
+            )
+            chains = _build_unbranched_chains(layer_segs, layer, net_pads, net_vias, snap)
+
+            for chain in chains:
+                if len(chain) <= 2:
+                    continue
+                lengths = [s.length for s, _, _ in chain]
+                angles, signs = _chain_bend_metrics(chain)
+                bend_count = sum(1 for a in angles if a <= 172.0)
+                short_indices = [i for i, L in enumerate(lengths) if L < short_mm]
+                short_count = len(short_indices)
+                sorted_lens = sorted(lengths)
+                n_len = len(sorted_lens)
+                median_mm = (
+                    sorted_lens[n_len // 2]
+                    if n_len % 2 == 1
+                    else 0.5 * (sorted_lens[n_len // 2 - 1] + sorted_lens[n_len // 2])
+                )
+
+                # Mode 1: whole-chain high-density fragmented staircase
+                # (catches chains like SPI_NSS with 21 short segs + 1-2 short bridges)
+                chain_density_hit = (
+                    short_count >= dens_min_short
+                    and median_mm < dens_median_mm
+                    and bend_count >= max(4, short_count - 1)
+                )
+
+                matched_ranges: list[tuple[int, int, str]] = []
+                if chain_density_hit:
+                    if not (is_diff and _is_periodic_diff_meander(lengths, angles, signs)):
+                        matched_ranges.append((0, len(chain), "fragmented_chain"))
+                else:
+                    # Mode 2: contiguous sub-runs of >= min_run short segments with >= 2 bends
+                    i = 0
+                    while i < len(chain):
+                        if lengths[i] >= short_mm:
+                            i += 1
+                            continue
+                        j = i
+                        while j < len(chain) and lengths[j] < short_mm:
+                            j += 1
+                        if j - i >= min_run:
+                            sub_lens = lengths[i:j]
+                            sub_angles = angles[i : j - 1]
+                            sub_signs = signs[i : j - 1]
+                            sub_bends = sum(1 for a in sub_angles if a <= 172.0)
+                            if sub_bends >= 2 and not (
+                                is_diff and _is_periodic_diff_meander(sub_lens, sub_angles, sub_signs)
+                            ):
+                                matched_ranges.append((i, j, "consecutive_micro_jog"))
+                        i = j
+
+                for start_i, end_i, kind in matched_ranges:
+                    sub = chain[start_i:end_i]
+                    sub_lens = lengths[start_i:end_i]
+                    sub_angles = angles[start_i : end_i - 1]
+                    sub_signs = signs[start_i : end_i - 1]
+                    sub_short = sum(1 for L in sub_lens if L < short_mm)
+                    sub_bends = sum(1 for a in sub_angles if a <= 172.0)
+                    turn_135_count = sum(1 for a in sub_angles if 125.0 <= a <= 145.0)
+                    nz_signs = [s for s in sub_signs if s != 0]
+                    alt_turns = sum(
+                        1 for k in range(len(nz_signs) - 1) if nz_signs[k] != nz_signs[k + 1]
+                    )
+                    total_mm = sum(sub_lens)
+                    total_mil = total_mm / MIL_TO_MM
+                    s_sorted = sorted(sub_lens)
+                    m_len = len(s_sorted)
+                    med_mm = (
+                        s_sorted[m_len // 2]
+                        if m_len % 2 == 1
+                        else 0.5 * (s_sorted[m_len // 2 - 1] + s_sorted[m_len // 2])
+                    )
+                    med_mil = med_mm / MIL_TO_MM
+                    sx, sy = sub[0][1]
+                    ex, ey = sub[-1][2]
+                    sev = "ERROR" if is_critical else "WARN"
+                    findings.append(
+                        Finding(
+                            check="staircase_routing",
+                            severity=sev,
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"Staircase/micro-jog chain ({kind}) on net {net} layer {layer}: "
+                                f"{len(sub)} segments ({sub_short} < {short_mil:.0f} mil), "
+                                f"total {total_mm:.2f} mm ({total_mil:.1f} mil), "
+                                f"median {med_mil:.1f} mil, {sub_bends} bends "
+                                f"({sx:.2f}, {sy:.2f}) -> ({ex:.2f}, {ey:.2f}) mm"
+                            ),
+                            coords_mm=[_round_pt(sx, sy), _round_pt(ex, ey)],
+                            details={
+                                "kind": kind,
+                                "segment_count": len(sub),
+                                "short_segment_count": sub_short,
+                                "total_length_mm": round(total_mm, 3),
+                                "total_length_mil": round(total_mil, 1),
+                                "median_length_mm": round(med_mm, 3),
+                                "median_length_mil": round(med_mil, 1),
+                                "bend_count": sub_bends,
+                                "turn_135_count": turn_135_count,
+                                "alternating_turns": alt_turns,
+                                "start_mm": _round_pt(sx, sy),
+                                "end_mm": _round_pt(ex, ey),
+                                "segment_ids": [seg.seg_id for seg, _, _ in sub],
+                                "is_critical_net": is_critical,
+                            },
+                        )
+                    )
 
     return findings
