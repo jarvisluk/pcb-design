@@ -27,6 +27,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+import _audit_output
+
 MIL_TO_MM = 0.0254
 EPS = 1e-6
 
@@ -1677,6 +1679,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fail-on-warn", action="store_true", help="Exit non-zero on WARN as well as ERROR")
     p.add_argument("--report-info", action="store_true", help="Include INFO items in report")
     p.add_argument("--checks", default=",".join(ALL_CHECKS), help="Comma-separated checks to run")
+    p.add_argument("--only", default="", help="Comma-separated exact check names to run (overrides --checks)")
     p.add_argument("--silk-gap-mm", type=float, default=0.0, help="Min gap between silkscreen texts (default 0.0 mm)")
     p.add_argument("--pad-clearance-mm", type=float, default=0.15, help="Min silkscreen-to-pad clearance (default 0.15 mm)")
     p.add_argument("--hole-clearance-mm", type=float, default=0.15, help="Min silkscreen-to-hole/via clearance (default 0.15 mm)")
@@ -1692,11 +1695,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-owner-dist-mm", type=float, default=2.0, help="Max designator distance to owning component bbox before WARN (default 2.0 mm)")
     p.add_argument("--owner-ambiguity-margin-mm", type=float, default=0.15, help="Margin before flagging designator closer to another component (default 0.15 mm)")
     p.add_argument("--orientation-tol-deg", type=float, default=2.0, help="Angle tolerance around 0/90 deg for designator reading orientation (default 2.0 deg)")
+    p.add_argument("--max-per-check", type=int, default=0, help="Max findings printed per check in grouped text mode (default 0 = unlimited)")
     p.add_argument("--max-print", type=int, default=0, help="Max findings printed in text mode (default 0 = unlimited)")
+    _audit_output.add_output_filter_args(p)
     return p
 
 
-def format_text_report(report: dict[str, Any], max_print: int = 0) -> str:
+def format_text_report(
+    report: dict[str, Any],
+    max_print: int = 0,
+    max_per_check: int = 0,
+    *,
+    summary_only: bool = False,
+    min_severity: str = "",
+    net_patterns: tuple[str, ...] = (),
+    layer_patterns: tuple[str, ...] = (),
+    out_json_path: str | None = None,
+) -> str:
     stats = report["stats"]
     totals = report["summary"]["totals"]
     lines = [
@@ -1713,15 +1728,67 @@ def format_text_report(report: dict[str, Any], max_print: int = 0) -> str:
             f"  - {cname:<16} ERROR={counts['ERROR']:<4} WARN={counts['WARN']:<4} INFO={counts['INFO']}"
         )
 
-    findings = report["findings"]
+    all_findings = report["findings"]
+    if out_json_path:
+        lines.append("")
+        lines.append(f"Full untruncated JSON written to: {out_json_path}")
+
+    if all_findings and (summary_only or len(all_findings) >= 10):
+        lines.append("")
+        lines.extend(_audit_output.format_root_cause_groups(all_findings, top_k=10, primary_key="layer"))
+
+    if summary_only:
+        return "\n".join(lines)
+
+    findings, active_filters = _audit_output.filter_findings_for_display(
+        all_findings,
+        min_severity=min_severity,
+        net_patterns=net_patterns,
+        layer_patterns=layer_patterns,
+    )
+    if active_filters:
+        lines.append("")
+        lines.append(
+            _audit_output.format_display_filter_banner(
+                len(findings), len(all_findings), active_filters, totals
+            )
+        )
+
+    sev_key = lambda f: (_audit_output.SEVERITY_RANK.get(f.get("severity", ""), 3), f.get("check", ""), f.get("layer", ""))
     if findings:
         lines.append("")
-        shown = findings if max_print <= 0 else findings[:max_print]
-        lines.append(f"Findings ({len(shown)}/{len(findings)} shown):")
-        for f in shown:
-            lines.append(f"  [{f['severity']}] [{f['check']}] {f['message']}")
-        if max_print > 0 and len(findings) > max_print:
-            lines.append(f"  ... ({len(findings) - max_print} more findings; pass --max-print 0 or --json)")
+        if max_print > 0:
+            ordered = sorted(findings, key=sev_key)
+            shown = ordered[:max_print]
+            lines.append(f"Findings ({len(shown)}/{len(findings)} shown):")
+            for f in shown:
+                lines.append(f"  [{f['severity']}] [{f['check']}] {f['message']}")
+            if len(findings) > max_print:
+                lines.append(f"  ... ({len(findings) - max_print} more findings; pass --max-print 0 or --out-json <path>)")
+        elif max_per_check > 0:
+            grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for f in findings:
+                grouped[f["check"]].append(f)
+            total_shown = 0
+            section_lines: list[str] = []
+            for cname in sorted(grouped.keys()):
+                flist = sorted(grouped[cname], key=sev_key)
+                shown_group = flist[:max_per_check]
+                total_shown += len(shown_group)
+                section_lines.append(f"  [{cname}] ({len(shown_group)}/{len(flist)} shown):")
+                for f in shown_group:
+                    section_lines.append(f"    [{f['severity']}] [{f['check']}] {f['message']}")
+                if len(flist) > max_per_check:
+                    section_lines.append(
+                        f"    ... ({len(flist) - max_per_check} more in {cname}; pass --max-per-check 0 or --out-json <path>)"
+                    )
+            lines.append(f"Findings by check ({total_shown}/{len(findings)} shown):")
+            lines.extend(section_lines)
+        else:
+            ordered = sorted(findings, key=sev_key)
+            lines.append(f"Findings ({len(ordered)}/{len(findings)} shown):")
+            for f in ordered:
+                lines.append(f"  [{f['severity']}] [{f['check']}] {f['message']}")
     return "\n".join(lines)
 
 
@@ -1732,7 +1799,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
 
-    enabled = tuple(c.strip() for c in args.checks.split(",") if c.strip())
+    if args.only.strip():
+        enabled = tuple(c.strip() for c in args.only.split(",") if c.strip())
+    else:
+        enabled = tuple(c.strip() for c in args.checks.split(",") if c.strip())
     unknown = [c for c in enabled if c not in ALL_CHECKS]
     if unknown:
         print(f"Unknown check(s): {', '.join(unknown)}", file=sys.stderr)
@@ -1760,15 +1830,23 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     report = run_audit(raw, cfg)
-    json_payload = json.dumps(report, ensure_ascii=False, indent=2)
     if args.out_json:
-        out_path = Path(args.out_json)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json_payload + "\n", encoding="utf-8")
+        _audit_output.write_out_json(report, args.out_json)
     if args.json:
-        print(json_payload)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
-        print(format_text_report(report, max_print=args.max_print))
+        print(
+            format_text_report(
+                report,
+                max_print=args.max_print,
+                max_per_check=args.max_per_check,
+                summary_only=args.summary_only,
+                min_severity=args.min_severity,
+                net_patterns=_audit_output.parse_csv_patterns(args.net),
+                layer_patterns=_audit_output.parse_csv_patterns(args.layer),
+                out_json_path=args.out_json,
+            )
+        )
 
     if report["summary"]["totals"]["ERROR"] > 0:
         return 1

@@ -43,6 +43,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+import _audit_output
+
 MIL_TO_MM = 0.0254
 EPS = 1e-6
 
@@ -4687,6 +4689,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--strict-power-loops", action="store_true", help="Promote GND/power same-layer trace-only loops from WARN to ERROR")
     p.add_argument("--max-per-check", type=int, default=0, help="Max findings printed per check in grouped text mode (default 0 = unlimited)")
     p.add_argument("--max-print", type=int, default=0, help="Legacy flat global cap in text mode (default 0 = unlimited)")
+    _audit_output.add_output_filter_args(p)
     return p
 
 
@@ -4712,7 +4715,17 @@ def _finding_sort_key(f: dict[str, Any]) -> tuple[int, int, float, str]:
     return (sev_rank, sub_rank, -impact, f.get("check", ""))
 
 
-def format_text_report(report: dict[str, Any], max_print: int = 0, max_per_check: int = 0) -> str:
+def format_text_report(
+    report: dict[str, Any],
+    max_print: int = 0,
+    max_per_check: int = 0,
+    *,
+    summary_only: bool = False,
+    min_severity: str = "",
+    net_patterns: tuple[str, ...] = (),
+    layer_patterns: tuple[str, ...] = (),
+    out_json_path: str | None = None,
+) -> str:
     stats = report["stats"]
     totals = report["summary"]["totals"]
     lines = [
@@ -4729,7 +4742,32 @@ def format_text_report(report: dict[str, Any], max_print: int = 0, max_per_check
             f"  - {cname:<28} ERROR={counts['ERROR']:<4} WARN={counts['WARN']:<4} INFO={counts['INFO']}"
         )
 
-    findings = report["findings"]
+    all_findings = report["findings"]
+    if out_json_path:
+        lines.append("")
+        lines.append(f"Full untruncated JSON written to: {out_json_path}")
+
+    if all_findings and (summary_only or len(all_findings) >= 10):
+        lines.append("")
+        lines.extend(_audit_output.format_root_cause_groups(all_findings, top_k=10, primary_key="net"))
+
+    if summary_only:
+        return "\n".join(lines)
+
+    findings, active_filters = _audit_output.filter_findings_for_display(
+        all_findings,
+        min_severity=min_severity,
+        net_patterns=net_patterns,
+        layer_patterns=layer_patterns,
+    )
+    if active_filters:
+        lines.append("")
+        lines.append(
+            _audit_output.format_display_filter_banner(
+                len(findings), len(all_findings), active_filters, totals
+            )
+        )
+
     if findings:
         if max_print > 0:
             ordered = sorted(findings, key=_finding_sort_key)
@@ -4885,15 +4923,23 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     report = run_audit(raw, cfg)
-    json_payload = json.dumps(report, ensure_ascii=False, indent=2)
     if args.out_json:
-        out_path = Path(args.out_json)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json_payload + "\n", encoding="utf-8")
+        _audit_output.write_out_json(report, args.out_json)
     if args.json:
-        print(json_payload)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
-        print(format_text_report(report, max_print=args.max_print, max_per_check=args.max_per_check))
+        print(
+            format_text_report(
+                report,
+                max_print=args.max_print,
+                max_per_check=args.max_per_check,
+                summary_only=args.summary_only,
+                min_severity=args.min_severity,
+                net_patterns=_audit_output.parse_csv_patterns(args.net),
+                layer_patterns=_audit_output.parse_csv_patterns(args.layer),
+                out_json_path=args.out_json,
+            )
+        )
 
     if report["summary"]["totals"]["ERROR"] > 0:
         return 1

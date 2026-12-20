@@ -34,6 +34,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+import _audit_output
+
 ALL_CHECKS = (
     "decoupling_proximity",
     "crystal_load_caps",
@@ -1173,7 +1175,17 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
     }
 
 
-def format_text_report(report: dict[str, Any], max_print: int = 0, max_per_check: int = 0) -> str:
+def format_text_report(
+    report: dict[str, Any],
+    max_print: int = 0,
+    max_per_check: int = 0,
+    *,
+    summary_only: bool = False,
+    min_severity: str = "",
+    net_patterns: tuple[str, ...] = (),
+    layer_patterns: tuple[str, ...] = (),
+    out_json_path: str | None = None,
+) -> str:
     stats = report["stats"]
     totals = report["summary"]["totals"]
     mode = "schematic+pcb" if report.get("has_pcb_coords") else "schematic-only"
@@ -1191,7 +1203,32 @@ def format_text_report(report: dict[str, Any], max_print: int = 0, max_per_check
             f"  - {cname:<28} ERROR={counts['ERROR']:<4} WARN={counts['WARN']:<4} INFO={counts['INFO']}"
         )
 
-    findings = report["findings"]
+    all_findings = report["findings"]
+    if out_json_path:
+        lines.append("")
+        lines.append(f"Full untruncated JSON written to: {out_json_path}")
+
+    if all_findings and (summary_only or len(all_findings) >= 10):
+        lines.append("")
+        lines.extend(_audit_output.format_root_cause_groups(all_findings, top_k=10, primary_key="net"))
+
+    if summary_only:
+        return "\n".join(lines)
+
+    findings, active_filters = _audit_output.filter_findings_for_display(
+        all_findings,
+        min_severity=min_severity,
+        net_patterns=net_patterns,
+        layer_patterns=layer_patterns,
+    )
+    if active_filters:
+        lines.append("")
+        lines.append(
+            _audit_output.format_display_filter_banner(
+                len(findings), len(all_findings), active_filters, totals
+            )
+        )
+
     if findings:
         sev_order = {"ERROR": 0, "WARN": 1, "INFO": 2}
         if max_print > 0:
@@ -1202,7 +1239,7 @@ def format_text_report(report: dict[str, Any], max_print: int = 0, max_per_check
             for f in shown:
                 lines.append(f"  [{f['severity']}] [{f['check']}] {f['message']}")
             if len(findings) > max_print:
-                lines.append(f"  ... ({len(findings) - max_print} more findings; pass --max-per-check 0 or --out-json <path>)")
+                lines.append(f"  ... ({len(findings) - max_print} more findings; pass --max-print 0, --max-per-check 0, or --out-json <path>)")
         else:
             grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for f in findings:
@@ -1248,6 +1285,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--esd-max-mm", type=float, default=5.0)
     p.add_argument("--bst-max-mm", type=float, default=3.0)
     p.add_argument("--fb-max-mm", type=float, default=4.0)
+    _audit_output.add_output_filter_args(p)
     return p
 
 
@@ -1286,15 +1324,23 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     report = run_audit(raw, cfg)
-    json_payload = json.dumps(report, ensure_ascii=False, indent=2)
     if args.out_json:
-        out_path = Path(args.out_json)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json_payload + "\n", encoding="utf-8")
+        _audit_output.write_out_json(report, args.out_json)
     if args.json:
-        print(json_payload)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
-        print(format_text_report(report, max_print=args.max_print, max_per_check=args.max_per_check))
+        print(
+            format_text_report(
+                report,
+                max_print=args.max_print,
+                max_per_check=args.max_per_check,
+                summary_only=args.summary_only,
+                min_severity=args.min_severity,
+                net_patterns=_audit_output.parse_csv_patterns(args.net),
+                layer_patterns=_audit_output.parse_csv_patterns(args.layer),
+                out_json_path=args.out_json,
+            )
+        )
 
     if report["summary"]["totals"]["ERROR"] > 0:
         return 1

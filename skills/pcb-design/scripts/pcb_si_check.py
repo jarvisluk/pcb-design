@@ -28,6 +28,8 @@ import re
 import sys
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+import _audit_output
+
 Point = Tuple[float, float]
 Polygon = List[Point]
 
@@ -3960,7 +3962,17 @@ def run_audit(raw: Dict[str, Any], config: Optional[SIConfig] = None) -> Dict[st
     }
 
 
-def format_text_report(report: Dict[str, Any], max_per_check: int = 0) -> str:
+def format_text_report(
+    report: Dict[str, Any],
+    max_per_check: int = 0,
+    max_print: int = 0,
+    *,
+    summary_only: bool = False,
+    min_severity: str = "",
+    net_patterns: tuple[str, ...] = (),
+    layer_patterns: tuple[str, ...] = (),
+    out_json_path: str | None = None,
+) -> str:
     totals = report["summary"]["totals"]
     status = "PASS" if report["summary"]["passed"] else "FAIL"
     lines: List[str] = [
@@ -3972,11 +3984,49 @@ def format_text_report(report: Dict[str, Any], max_per_check: int = 0) -> str:
     for chk, cnt in report["summary"]["by_check"].items():
         if cnt["ERROR"] or cnt["WARN"] or cnt["INFO"]:
             lines.append(f"  - {chk}: ERROR={cnt['ERROR']} WARN={cnt['WARN']} INFO={cnt['INFO']}")
+
+    all_findings = report["findings"]
+    if out_json_path:
+        lines.append("")
+        lines.append(f"Full untruncated JSON written to: {out_json_path}")
+
+    if all_findings and (summary_only or len(all_findings) >= 10):
+        lines.append("")
+        lines.extend(_audit_output.format_root_cause_groups(all_findings, top_k=10, primary_key="net"))
+
+    if summary_only:
+        return "\n".join(lines)
+
+    findings, active_filters = _audit_output.filter_findings_for_display(
+        all_findings,
+        min_severity=min_severity,
+        net_patterns=net_patterns,
+        layer_patterns=layer_patterns,
+    )
+    if active_filters:
+        lines.append("")
+        lines.append(
+            _audit_output.format_display_filter_banner(
+                len(findings), len(all_findings), active_filters, totals
+            )
+        )
+
+    sev_key = lambda f: (_audit_output.SEVERITY_RANK.get(f.get("severity", ""), 3), f.get("check", ""), f.get("net", ""))
+    if max_print > 0 and findings:
+        ordered = sorted(findings, key=sev_key)
+        shown = ordered[:max_print]
+        lines.append(f"\nFindings ({len(shown)}/{len(findings)} shown):")
+        for f in shown:
+            lines.append(f"  [{f['severity']}] [{f['check']}] net={f['net']} layer={f['layer']} - {f['message']}")
+        if len(findings) > max_print:
+            lines.append(f"  ... ({len(findings) - max_print} more omitted; use --max-print 0, --max-per-check 0, or --out-json)")
+        return "\n".join(lines)
+
     grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    for f in report["findings"]:
+    for f in findings:
         grouped[f["check"]].append(f)
     for chk in ALL_CHECKS:
-        items = grouped.get(chk, [])
+        items = sorted(grouped.get(chk, []), key=sev_key)
         if not items:
             continue
         lines.append(f"\n[{chk}] ({len(items)} finding(s))")
@@ -3984,7 +4034,7 @@ def format_text_report(report: Dict[str, Any], max_per_check: int = 0) -> str:
         for f in shown:
             lines.append(f"  [{f['severity']}] net={f['net']} layer={f['layer']} - {f['message']}")
         if max_per_check > 0 and len(items) > max_per_check:
-            lines.append(f"  ... ({len(items) - max_per_check} more omitted; use --max-per-check 0 or --json)")
+            lines.append(f"  ... ({len(items) - max_per_check} more omitted; use --max-per-check 0 or --out-json)")
     return "\n".join(lines)
 
 
@@ -3992,21 +4042,27 @@ def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Zero-dependency, EDA-agnostic PCB SI & return-path audit gate (11 checks)."
     )
-    p.add_argument("input_json", help="Path to exported PCB geometry JSON file.")
+    p.add_argument("input_json", help="Path to exported PCB geometry JSON file (or '-' for stdin).")
     p.add_argument("--json", action="store_true", help="Print full JSON report to stdout.")
     p.add_argument("--out-json", default=None, help="Write full JSON report to file path.")
     p.add_argument("--only", default=None, help="Comma-separated subset of checks to run.")
     p.add_argument("--max-per-check", type=int, default=0, help="Max findings printed per check (default 0 = unlimited).")
+    p.add_argument("--max-print", type=int, default=0, help="Legacy flat global cap in text mode (default 0 = unlimited).")
+    p.add_argument("--fail-on-warn", action="store_true", help="Exit non-zero on WARN as well as ERROR.")
     p.add_argument("--report-info", action="store_true", help="Include INFO findings (e.g. 20H, skipped checks).")
     p.add_argument("--local-skew-max-mm", type=float, default=None, help="Override diff_pair_local_skew threshold (mm).")
     p.add_argument("--edge-clearance-mm", type=float, default=0.5, help="Minimum plane/board edge clearance floor (mm).")
     p.add_argument("--min-parallel-len-mm", type=float, default=3.0, help="Minimum parallel overlap length for crosstalk (mm).")
+    _audit_output.add_output_filter_args(p)
     return p
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
-    raw = json.loads(Path(args.input_json).read_text(encoding="utf-8"))
+    if args.input_json == "-":
+        raw = json.load(sys.stdin)
+    else:
+        raw = json.loads(Path(args.input_json).read_text(encoding="utf-8"))
     enabled = (
         tuple(c.strip() for c in args.only.split(",") if c.strip())
         if args.only
@@ -4021,12 +4077,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     report = run_audit(raw, cfg)
     if args.out_json:
-        Path(args.out_json).write_text(json.dumps(report, indent=2), encoding="utf-8")
+        _audit_output.write_out_json(report, args.out_json)
     if args.json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
-        print(format_text_report(report, max_per_check=args.max_per_check))
-    return 0 if report["summary"]["passed"] else 1
+        print(
+            format_text_report(
+                report,
+                max_per_check=args.max_per_check,
+                max_print=args.max_print,
+                summary_only=args.summary_only,
+                min_severity=args.min_severity,
+                net_patterns=_audit_output.parse_csv_patterns(args.net),
+                layer_patterns=_audit_output.parse_csv_patterns(args.layer),
+                out_json_path=args.out_json,
+            )
+        )
+    if report["summary"]["totals"]["ERROR"] > 0:
+        return 1
+    if args.fail_on_warn and report["summary"]["totals"]["WARN"] > 0:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

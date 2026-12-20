@@ -23,6 +23,8 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+import _audit_output
+
 Point = Tuple[float, float]
 Polygon = List[Point]
 BBox = Tuple[float, float, float, float]
@@ -1201,6 +1203,8 @@ def run_checks(
             "ERROR": sev_counts["ERROR"],
             "WARN": sev_counts["WARN"],
             "INFO": sev_counts["INFO"],
+            "totals": dict(sev_counts),
+            "passed": sev_counts["ERROR"] == 0,
             "by_check": by_check_total,
             "units": resolved_units,
             "antenna_zones_checked": zones_checked,
@@ -1211,16 +1215,83 @@ def run_checks(
     }
 
 
-def _format_text_report(report: Dict[str, Any]) -> str:
+def _format_text_report(
+    report: Dict[str, Any],
+    *,
+    max_per_check: int = 0,
+    max_print: int = 0,
+    summary_only: bool = False,
+    min_severity: str = "",
+    net_patterns: tuple[str, ...] = (),
+    layer_patterns: tuple[str, ...] = (),
+    out_json_path: str | None = None,
+) -> str:
     s = report["summary"]
+    totals = s.get("totals") or {"ERROR": s["ERROR"], "WARN": s["WARN"], "INFO": s["INFO"]}
     lines = [
         f"Antenna Check Summary: {s['total_findings']} findings "
         f"(ERROR={s['ERROR']}, WARN={s['WARN']}, INFO={s['INFO']}) "
         f"| zones={s['antenna_zones_checked']} | units={s['units']}"
     ]
-    for f in report["findings"]:
-        coords = f" @ {f['coords_mm']}" if f.get("coords_mm") else ""
-        lines.append(f"[{f['severity']}] {f['check']} ({f['zone_id']}): {f['message']}{coords}")
+    if s.get("by_check"):
+        lines.append("By check:")
+        for cname, cnt in s["by_check"].items():
+            lines.append(f"  - {cname:<30} count={cnt}")
+
+    all_findings = report["findings"]
+    if out_json_path:
+        lines.append("")
+        lines.append(f"Full untruncated JSON written to: {out_json_path}")
+
+    if all_findings and (summary_only or len(all_findings) >= 10):
+        lines.append("")
+        lines.extend(_audit_output.format_root_cause_groups(all_findings, top_k=10, primary_key="zone_id"))
+
+    if summary_only:
+        return "\n".join(lines)
+
+    findings, active_filters = _audit_output.filter_findings_for_display(
+        all_findings,
+        min_severity=min_severity,
+        net_patterns=net_patterns,
+        layer_patterns=layer_patterns,
+    )
+    if active_filters:
+        lines.append("")
+        lines.append(
+            _audit_output.format_display_filter_banner(
+                len(findings), len(all_findings), active_filters, totals
+            )
+        )
+
+    sev_key = lambda f: (_audit_output.SEVERITY_RANK.get(f.get("severity", ""), 3), f.get("check", ""), f.get("zone_id", ""))
+    ordered = sorted(findings, key=sev_key)
+
+    if max_print > 0:
+        shown = ordered[:max_print]
+        for f in shown:
+            coords = f" @ {f['coords_mm']}" if f.get("coords_mm") else ""
+            lines.append(f"[{f['severity']}] {f['check']} ({f['zone_id']}): {f['message']}{coords}")
+        if len(ordered) > max_print:
+            lines.append(f"... ({len(ordered) - max_print} more findings; pass --max-print 0 or --out-json <path>)")
+    elif max_per_check > 0:
+        seen_per_check: Dict[str, int] = {}
+        omitted_per_check: Dict[str, int] = {}
+        for f in ordered:
+            c = f["check"]
+            cnt = seen_per_check.get(c, 0)
+            if cnt < max_per_check:
+                coords = f" @ {f['coords_mm']}" if f.get("coords_mm") else ""
+                lines.append(f"[{f['severity']}] {f['check']} ({f['zone_id']}): {f['message']}{coords}")
+                seen_per_check[c] = cnt + 1
+            else:
+                omitted_per_check[c] = omitted_per_check.get(c, 0) + 1
+        for c, om in omitted_per_check.items():
+            lines.append(f"... ({om} more in {c}; pass --max-per-check 0 or --out-json <path>)")
+    else:
+        for f in ordered:
+            coords = f" @ {f['coords_mm']}" if f.get("coords_mm") else ""
+            lines.append(f"[{f['severity']}] {f['check']} ({f['zone_id']}): {f['message']}{coords}")
     return "\n".join(lines)
 
 
@@ -1228,17 +1299,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="EDA-agnostic onboard antenna keepout & RF feedline checker (stdlib only)."
     )
-    p.add_argument("input_json", help="Path to normalized PCB board JSON file.")
+    p.add_argument("input_json", help="Path to normalized PCB board JSON file (or '-' for stdin).")
     p.add_argument("--units", choices=("auto", "mm", "mil"), default="auto",
                    help="Coordinate units (default: auto).")
     p.add_argument("--json", action="store_true", dest="as_json",
-                   help="Emit JSON report to stdout.")
+                   help="Emit full untruncated JSON report to stdout.")
     p.add_argument("--out-json", default=None,
-                   help="Write JSON report to the specified file path.")
+                   help="Write full untruncated JSON report to the specified file path.")
     p.add_argument("--only", default=None,
                    help=f"Comma-separated subset of checks: {','.join(ALL_CHECKS)}")
     p.add_argument("--max-per-check", type=int, default=0,
-                   help="Maximum findings emitted per check (0 = unlimited, default: 0).")
+                   help="Maximum findings printed per check in text mode (0 = unlimited, default: 0; never truncates JSON).")
+    p.add_argument("--max-print", type=int, default=0,
+                   help="Legacy flat global cap in text mode (0 = unlimited, default: 0; never truncates JSON).")
+    p.add_argument("--fail-on-warn", action="store_true",
+                   help="Exit non-zero on WARN as well as ERROR.")
     p.add_argument("--strict", action="store_true",
                    help="Upgrade key WARN findings to ERROR.")
     p.add_argument("--aggressor-clearance-mm", type=float, default=5.0,
@@ -1257,6 +1332,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Angle threshold in degrees for skewed orientation warning (default: 45.0).")
     p.add_argument("--orientation-error-deg", type=float, default=90.0,
                    help="Angle threshold in degrees for inward orientation error (default: 90.0).")
+    _audit_output.add_output_filter_args(p)
     return p
 
 
@@ -1264,16 +1340,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    input_path = Path(args.input_json)
-    with input_path.open("r", encoding="utf-8") as fh:
-        data = json.load(fh)
+    if args.input_json == "-":
+        data = json.load(sys.stdin)
+    else:
+        input_path = Path(args.input_json)
+        with input_path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
 
     only_checks = [c.strip() for c in args.only.split(",") if c.strip()] if args.only else None
+    # Always collect 100% untruncated findings for JSON / --out-json; display capping applies only to text mode.
     report = run_checks(
         data,
         units=args.units,
         only=only_checks,
-        max_per_check=args.max_per_check,
+        max_per_check=0,
         strict=args.strict,
         aggressor_clearance_mm=args.aggressor_clearance_mm,
         edge_max_inset_mm=args.edge_max_inset_mm,
@@ -1286,17 +1366,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     if args.out_json:
-        out_path = Path(args.out_json)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with out_path.open("w", encoding="utf-8") as fh:
-            json.dump(report, fh, indent=2, ensure_ascii=False)
+        _audit_output.write_out_json(report, args.out_json)
 
     if args.as_json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        print(_format_text_report(report))
+        print(
+            _format_text_report(
+                report,
+                max_per_check=args.max_per_check,
+                max_print=args.max_print,
+                summary_only=args.summary_only,
+                min_severity=args.min_severity,
+                net_patterns=_audit_output.parse_csv_patterns(args.net),
+                layer_patterns=_audit_output.parse_csv_patterns(args.layer),
+                out_json_path=args.out_json,
+            )
+        )
 
-    return 1 if report["summary"]["ERROR"] > 0 else 0
+    if report["summary"]["ERROR"] > 0:
+        return 1
+    if args.fail_on_warn and report["summary"]["WARN"] > 0:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
