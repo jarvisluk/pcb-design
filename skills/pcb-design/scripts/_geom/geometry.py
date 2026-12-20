@@ -5,25 +5,22 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 
+from _pcb_common import (
+    on_segment as _on_segment,
+    orient as _orient,
+    point_in_polygon as _pt_in_polygon,
+    point_to_segment_dist as _point_to_seg_dist,
+    point_to_segment_dist_sq as _point_to_seg_dist_sq_coords,
+    round_pt as _round_pt,
+    segments_intersect_coords as _segments_intersect_coords,
+)
+
 from .models import EPS, Pad, Pour, Segment, Via
 
 
 def _pt_to_seg_dist_sq(px: float, py: float, s: Segment) -> tuple[float, float, float, float]:
     """Return (dist_sq, proj_x, proj_y, t_clamped)."""
-    vx = s.ex - s.sx
-    vy = s.ey - s.sy
-    l2 = vx * vx + vy * vy
-    if l2 <= 1e-12:
-        dx = px - s.sx
-        dy = py - s.sy
-        return dx * dx + dy * dy, s.sx, s.sy, 0.0
-    t = ((px - s.sx) * vx + (py - s.sy) * vy) / l2
-    t_c = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
-    qx = s.sx + t_c * vx
-    qy = s.sy + t_c * vy
-    dx = px - qx
-    dy = py - qy
-    return dx * dx + dy * dy, qx, qy, t_c
+    return _point_to_seg_dist_sq_coords(px, py, s.sx, s.sy, s.ex, s.ey)
 
 
 def _seg_to_seg_dist(s1: Segment, s2: Segment) -> float:
@@ -38,35 +35,10 @@ def _seg_to_seg_dist(s1: Segment, s2: Segment) -> float:
     return math.sqrt(d2)
 
 
-def _orient(ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> float:
-    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-
-
-def _on_segment(ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> bool:
-    return (
-        min(ax, bx) - EPS <= cx <= max(ax, bx) + EPS
-        and min(ay, by) - EPS <= cy <= max(ay, by) + EPS
-    )
-
-
 def _segments_intersect(s1: Segment, s2: Segment) -> bool:
-    o1 = _orient(s1.sx, s1.sy, s1.ex, s1.ey, s2.sx, s2.sy)
-    o2 = _orient(s1.sx, s1.sy, s1.ex, s1.ey, s2.ex, s2.ey)
-    o3 = _orient(s2.sx, s2.sy, s2.ex, s2.ey, s1.sx, s1.sy)
-    o4 = _orient(s2.sx, s2.sy, s2.ex, s2.ey, s1.ex, s1.ey)
-    if (o1 > EPS and o2 < -EPS or o1 < -EPS and o2 > EPS) and (
-        o3 > EPS and o4 < -EPS or o3 < -EPS and o4 > EPS
-    ):
-        return True
-    if abs(o1) <= EPS and _on_segment(s1.sx, s1.sy, s1.ex, s1.ey, s2.sx, s2.sy):
-        return True
-    if abs(o2) <= EPS and _on_segment(s1.sx, s1.sy, s1.ex, s1.ey, s2.ex, s2.ey):
-        return True
-    if abs(o3) <= EPS and _on_segment(s2.sx, s2.sy, s2.ex, s2.ey, s1.sx, s1.sy):
-        return True
-    if abs(o4) <= EPS and _on_segment(s2.sx, s2.sy, s2.ex, s2.ey, s1.ex, s1.ey):
-        return True
-    return False
+    return _segments_intersect_coords(
+        s1.sx, s1.sy, s1.ex, s1.ey, s2.sx, s2.sy, s2.ex, s2.ey, EPS
+    )
 
 
 def _pt_near_pad(x: float, y: float, layer: str | None, pads: list[Pad], margin: float) -> bool:
@@ -79,10 +51,6 @@ def _pt_near_pad(x: float, y: float, layer: str | None, pads: list[Pad], margin:
             if math.hypot(x - p.x, y - p.y) <= max(rx, ry):
                 return True
     return False
-
-
-def _round_pt(x: float, y: float) -> list[float]:
-    return [round(x, 3), round(y, 3)]
 
 
 def _split_t_junctions(segs: list[Segment], tol: float) -> list[Segment]:
@@ -280,30 +248,6 @@ def _circle_to_rect_edge_dist(cx: float, cy: float, r: float, px: float, py: flo
     dx = max(abs(cx - px) - pw * 0.5, 0.0)
     dy = max(abs(cy - py) - ph * 0.5, 0.0)
     return math.hypot(dx, dy) - r
-
-
-def _point_to_seg_dist(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
-    dx, dy = bx - ax, by - ay
-    l2 = dx * dx + dy * dy
-    if l2 <= 1e-12:
-        return math.hypot(px - ax, py - ay)
-    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
-    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
-
-
-def _pt_in_polygon(x: float, y: float, poly: tuple[tuple[float, float], ...]) -> bool:
-    inside = False
-    n = len(poly)
-    j = n - 1
-    for i in range(n):
-        xi, yi = poly[i]
-        xj, yj = poly[j]
-        if ((yi > y) != (yj > y)) and (
-            x < (xj - xi) * (y - yi) / ((yj - yi) if abs(yj - yi) > 1e-12 else 1e-12) + xi
-        ):
-            inside = not inside
-        j = i
-    return inside
 
 
 def _pt_in_same_net_pour(

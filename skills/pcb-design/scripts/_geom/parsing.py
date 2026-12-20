@@ -6,24 +6,10 @@ import math
 import statistics
 from typing import Any
 
+from _pcb_common import first_present as _first_present
+from _pcb_common import to_float as _to_float
+
 from .models import CheckConfig, DiffPair, MIL_TO_MM, Pad, Pour, Segment, Via
-
-
-def _to_float(val: Any, default: float = 0.0) -> float:
-    if val is None:
-        return default
-    try:
-        num = float(val)
-        return num if math.isfinite(num) else default
-    except (TypeError, ValueError):
-        return default
-
-
-def _first_present(obj: dict[str, Any], keys: tuple[str, ...], default: Any = None) -> Any:
-    for k in keys:
-        if k in obj and obj[k] is not None:
-            return obj[k]
-    return default
 
 
 def _norm_layer(layer: Any) -> str:
