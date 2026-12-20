@@ -130,6 +130,121 @@ class AuditOutputParityTests(unittest.TestCase):
             saved = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["summary"]["totals"]["WARN"], 1)
 
+    def test_adaptive_spillover_count_disable_json_out_json_and_drilldown(self) -> None:
+        # 60 bad_angle findings: 1 ERROR on USB3_TX_P (Top), 59 WARNs on GPIO_* (Bottom)
+        tracks = [
+            {"id": "u1", "net": "USB3_TX_P", "layer": "Top", "sx": 0, "sy": 0, "ex": 5, "ey": 0, "w": 0.12},
+            {"id": "u2", "net": "USB3_TX_P", "layer": "Top", "sx": 5, "sy": 0, "ex": 5, "ey": 5, "w": 0.12},
+        ]
+        for i in range(59):
+            y = 10 + i * 5
+            tracks.append({"id": f"ga{i}", "net": f"GPIO_{i}", "layer": "Bottom", "sx": 0, "sy": y, "ex": 5, "ey": y, "w": 0.2})
+            tracks.append({"id": f"gb{i}", "net": f"GPIO_{i}", "layer": "Bottom", "sx": 5, "sy": y, "ex": 5, "ey": y + 3, "w": 0.2})
+
+        board = {"units": "mm", "tracks": tracks}
+        tmp_dir = Path(tempfile.gettempdir())
+        with tempfile.TemporaryDirectory() as td:
+            in_path = Path(td) / "large_board.json"
+            in_path.write_text(json.dumps(board), encoding="utf-8")
+
+            # 1) Default text run (>50 findings): auto-spills to tempfile.gettempdir() + compact stdout
+            p_auto = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "pcb_geom_check.py"), str(in_path), "--only", "bad_angle"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_auto.returncode, 1)
+            self.assertIn("Adaptive spillover active", p_auto.stdout)
+            self.assertIn("Top root-cause groups by (check, net)", p_auto.stdout)
+            self.assertNotIn("Findings by check", p_auto.stdout)
+            spill_path: Path | None = None
+            for line in p_auto.stdout.splitlines():
+                if line.startswith("Full untruncated JSON written to: "):
+                    spill_path = Path(line.split("Full untruncated JSON written to: ", 1)[1].strip())
+                    break
+            self.assertIsNotNone(spill_path)
+            assert spill_path is not None
+            try:
+                self.assertTrue(spill_path.exists())
+                self.assertEqual(spill_path.parent.resolve(), tmp_dir.resolve())
+                saved = json.loads(spill_path.read_text(encoding="utf-8"))
+                self.assertEqual(len(saved["findings"]), 60)
+            finally:
+                spill_path.unlink(missing_ok=True)
+
+            # 2) --spillover-threshold 0: disables auto-spillover and prints all 60 inline
+            p_off = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "pcb_geom_check.py"), str(in_path), "--only", "bad_angle", "--spillover-threshold", "0"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_off.returncode, 1)
+            self.assertNotIn("Adaptive spillover active", p_off.stdout)
+            self.assertIn("Findings by check (60/60 shown):", p_off.stdout)
+
+            # 3) --json: never triggers auto-spillover
+            p_json = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "pcb_geom_check.py"), str(in_path), "--only", "bad_angle", "--json"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_json.returncode, 1)
+            parsed = json.loads(p_json.stdout)
+            self.assertEqual(len(parsed["findings"]), 60)
+
+            # 4) Explicit --out-json: reuses target file, does NOT write a duplicate temp file
+            before_tmp = set(tmp_dir.glob("pcb_audit_pcb_geom_check_*.json"))
+            explicit_out = Path(td) / "explicit.json"
+            p_out = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "pcb_geom_check.py"), str(in_path), "--only", "bad_angle", "--out-json", str(explicit_out)],
+                capture_output=True, text=True, check=False,
+            )
+            after_tmp = set(tmp_dir.glob("pcb_audit_pcb_geom_check_*.json"))
+            self.assertEqual(p_out.returncode, 1)
+            self.assertEqual(after_tmp - before_tmp, set())
+            self.assertIn(f"Full untruncated JSON written to: {explicit_out}", p_out.stdout)
+            self.assertIn("Adaptive spillover active", p_out.stdout)
+            self.assertEqual(len(json.loads(explicit_out.read_text(encoding="utf-8"))["findings"]), 60)
+
+            # 5) Drill-down filter matching 1 finding stays inline (no spillover) while keeping audit truth
+            p_drill = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "pcb_geom_check.py"), str(in_path), "--only", "bad_angle", "--min-severity", "ERROR", "--net", "USB3*"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_drill.returncode, 1)
+            self.assertNotIn("Adaptive spillover active", p_drill.stdout)
+            self.assertIn("Display filter (min-severity=ERROR; net=USB3*): showing 1/60 findings (unfiltered totals: ERROR=1, WARN=59, INFO=0)", p_drill.stdout)
+
+    def test_adaptive_spillover_byte_threshold_under_50_findings(self) -> None:
+        # 20 findings (<50) with long net names so rendered text exceeds 16 KB
+        tracks = []
+        for i in range(20):
+            y = i * 5
+            long_net = f"LONG_SIGNAL_NET_{i:02d}_" + ("X" * 800)
+            tracks.append({"id": f"a{i}", "net": long_net, "layer": "Top", "sx": 0, "sy": y, "ex": 5, "ey": y, "w": 0.2})
+            tracks.append({"id": f"b{i}", "net": long_net, "layer": "Top", "sx": 5, "sy": y, "ex": 5, "ey": y + 3, "w": 0.2})
+
+        board = {"units": "mm", "tracks": tracks}
+        with tempfile.TemporaryDirectory() as td:
+            in_path = Path(td) / "wide_text.json"
+            in_path.write_text(json.dumps(board), encoding="utf-8")
+
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "pcb_geom_check.py"), str(in_path), "--only", "bad_angle"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("Adaptive spillover active", proc.stdout)
+            self.assertIn("bytes > 16384 bytes", proc.stdout)
+            spill_path: Path | None = None
+            for line in proc.stdout.splitlines():
+                if line.startswith("Full untruncated JSON written to: "):
+                    spill_path = Path(line.split("Full untruncated JSON written to: ", 1)[1].strip())
+                    break
+            self.assertIsNotNone(spill_path)
+            assert spill_path is not None
+            try:
+                self.assertEqual(len(json.loads(spill_path.read_text(encoding="utf-8"))["findings"]), 20)
+            finally:
+                spill_path.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

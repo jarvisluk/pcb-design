@@ -4082,8 +4082,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         print(
-            format_text_report(
+            _audit_output.render_adaptive_text_report(
                 report,
+                script_name="pcb_si_check",
+                format_fn=format_text_report,
                 max_per_check=args.max_per_check,
                 max_print=args.max_print,
                 summary_only=args.summary_only,
@@ -4091,6 +4093,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 net_patterns=_audit_output.parse_csv_patterns(args.net),
                 layer_patterns=_audit_output.parse_csv_patterns(args.layer),
                 out_json_path=args.out_json,
+                spillover_threshold=args.spillover_threshold,
             )
         )
     if report["summary"]["totals"]["ERROR"] > 0:

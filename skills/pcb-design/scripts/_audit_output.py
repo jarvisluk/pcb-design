@@ -12,11 +12,27 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import os
+import sys
+import tempfile
+import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 SEVERITY_RANK: dict[str, int] = {"ERROR": 0, "WARN": 1, "INFO": 2}
+DEFAULT_SPILLOVER_THRESHOLD: int = 50
+DEFAULT_SPILLOVER_MAX_BYTES: int = 16 * 1024
+
+
+def _non_negative_int(val: str) -> int:
+    try:
+        parsed = int(val)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected non-negative integer, got '{val}'") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"Expected non-negative integer, got {parsed}")
+    return parsed
 
 
 def parse_csv_patterns(raw: str | None) -> tuple[str, ...]:
@@ -58,6 +74,17 @@ def add_output_filter_args(parser: argparse.ArgumentParser) -> None:
         "--layer",
         default="",
         help="Display-only comma-separated layer glob filter for text output (e.g. 'Top,In1*'; does not alter totals, exit code, or --out-json)",
+    )
+    parser.add_argument(
+        "--spillover-threshold",
+        type=_non_negative_int,
+        default=DEFAULT_SPILLOVER_THRESHOLD,
+        help=(
+            f"Adaptive text-mode auto-spillover threshold (default: {DEFAULT_SPILLOVER_THRESHOLD} findings or "
+            f"{DEFAULT_SPILLOVER_MAX_BYTES // 1024} KB). When exceeded in text mode, writes full untruncated JSON "
+            "to a temp file (or reuses --out-json) and prints compact summary + Top-10 root-cause groups to stdout. "
+            "Set 0 to disable auto-spillover and always print full text inline."
+        ),
     )
 
 
@@ -170,3 +197,108 @@ def write_out_json(report: dict[str, Any], out_json_path: str) -> Path:
         encoding="utf-8",
     )
     return out_path
+
+
+def write_spillover_json(report: dict[str, Any], script_name: str) -> Path:
+    """Atomically write full untruncated JSON report to tempfile.gettempdir()."""
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    safe_name = "".join(c if (c.isalnum() or c in "_-") else "_" for c in script_name) or "audit"
+    prefix = f"pcb_audit_{safe_name}_{ts}_{os.getpid()}_"
+    tmp_dir = Path(tempfile.gettempdir())
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path_str = tempfile.mkstemp(prefix=prefix, suffix=".json", dir=str(tmp_dir))
+    tmp_path = Path(tmp_path_str)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return tmp_path
+
+
+def render_adaptive_text_report(
+    report: dict[str, Any],
+    *,
+    script_name: str,
+    format_fn: Callable[..., str],
+    max_print: int = 0,
+    max_per_check: int = 0,
+    summary_only: bool = False,
+    min_severity: str = "",
+    net_patterns: tuple[str, ...] = (),
+    layer_patterns: tuple[str, ...] = (),
+    out_json_path: str | None = None,
+    spillover_threshold: int = DEFAULT_SPILLOVER_THRESHOLD,
+    spillover_max_bytes: int = DEFAULT_SPILLOVER_MAX_BYTES,
+) -> str:
+    """Render text report with adaptive auto-spillover for large outputs.
+
+    - Small outputs (display findings <= spillover_threshold AND <= spillover_max_bytes):
+      printed full inline to stdout with zero extra files.
+    - Large outputs (exceeding either threshold, when spillover_threshold > 0 and no explicit
+      --summary-only / --max-print / --max-per-check cap is set):
+      writes 100% untruncated JSON to tempfile.gettempdir() (or reuses explicit --out-json
+      without creating a duplicate temp file) and switches stdout to compact summary + Top-10
+      root-cause groups + file path notice.
+    - If temp file write fails (e.g. read-only /tmp), warns on stderr and falls back to full stdout.
+    """
+    common_kwargs: dict[str, Any] = {
+        "max_print": max_print,
+        "max_per_check": max_per_check,
+        "min_severity": min_severity,
+        "net_patterns": net_patterns,
+        "layer_patterns": layer_patterns,
+    }
+    if summary_only:
+        return format_fn(report, **common_kwargs, summary_only=True, out_json_path=out_json_path)
+
+    full_text = format_fn(report, **common_kwargs, summary_only=False, out_json_path=out_json_path)
+
+    if spillover_threshold <= 0 or max_print > 0 or max_per_check > 0:
+        return full_text
+
+    display_findings, _ = filter_findings_for_display(
+        report.get("findings", []),
+        min_severity=min_severity,
+        net_patterns=net_patterns,
+        layer_patterns=layer_patterns,
+    )
+    text_bytes = len(full_text.encode("utf-8"))
+    exceeds_count = len(display_findings) > spillover_threshold
+    exceeds_bytes = text_bytes > spillover_max_bytes
+    if not (exceeds_count or exceeds_bytes):
+        return full_text
+
+    target_json_path = out_json_path
+    if not target_json_path:
+        try:
+            target_json_path = str(write_spillover_json(report, script_name))
+        except OSError as exc:
+            print(
+                f"[WARN] Adaptive spillover failed ({exc}); falling back to full stdout.",
+                file=sys.stderr,
+            )
+            return full_text
+
+    reasons: list[str] = []
+    if exceeds_count:
+        reasons.append(f"{len(display_findings)} findings > {spillover_threshold}")
+    if exceeds_bytes:
+        reasons.append(f"{text_bytes} bytes > {spillover_max_bytes} bytes")
+
+    summary_text = format_fn(
+        report,
+        **common_kwargs,
+        summary_only=True,
+        out_json_path=target_json_path,
+    )
+    footer = [
+        "",
+        f"Adaptive spillover active ({', '.join(reasons)}): stdout switched to compact summary to prevent buffer truncation.",
+        "Tip: inspect the JSON path above, drill down with --only / --min-severity / --net / --layer, or pass --spillover-threshold 0 for full stdout.",
+    ]
+    return summary_text + "\n".join(footer)
