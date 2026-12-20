@@ -1,0 +1,409 @@
+"""All-net trace width uniformity, neck-down, and teardrop checks."""
+
+from __future__ import annotations
+
+import fnmatch
+import math
+from collections import defaultdict
+
+from .geometry import (
+    _group_connected_segments,
+    _pt_near_pad,
+    _pt_near_via,
+    _round_pt,
+    _run_terminal_endpoints,
+    _via_near_any_pad,
+)
+from .models import CheckConfig, Finding, Pad, Segment, Via
+from .nets import _manifest_net_classes, is_gnd_net, is_high_speed_or_rf, is_power_net
+
+
+def _is_pad_neckdown_run(
+    run_segs: list[Segment],
+    layer: str,
+    net_pads: list[Pad],
+    max_len_mm: float,
+    snap: float,
+) -> bool:
+    total_len = sum(s.length for s in run_segs)
+    if total_len > max_len_mm:
+        return False
+    for s in run_segs:
+        if _pt_near_pad(s.sx, s.sy, layer, net_pads, snap * 4.0) or _pt_near_pad(
+            s.ex, s.ey, layer, net_pads, snap * 4.0
+        ):
+            return True
+    return False
+
+
+def _is_fanout_via(
+    via: Via,
+    net_pads: list[Pad],
+    all_vias: list[Via],
+    config: CheckConfig,
+) -> bool:
+    if _via_near_any_pad(via, net_pads, config.via_fanout_pad_radius_mm):
+        return True
+    crowd_r = config.via_fanout_crowd_radius_mm
+    min_neighbors = config.via_fanout_min_neighbors
+    if crowd_r > 0 and min_neighbors > 0 and all_vias:
+        neighbors = 0
+        for other in all_vias:
+            if other is via:
+                continue
+            dist = math.hypot(other.x - via.x, other.y - via.y)
+            if dist <= 1e-9:
+                continue
+            if dist <= crowd_r:
+                neighbors += 1
+                if neighbors >= min_neighbors:
+                    return True
+    return False
+
+
+def _is_teardrop_step_run(
+    run_segs: list[Segment],
+    layer: str,
+    net_pads: list[Pad],
+    net_vias: list[Via],
+    max_len_mm: float,
+    snap: float,
+) -> bool:
+    if max_len_mm <= 0 or not run_segs:
+        return False
+    if sum(s.length for s in run_segs) > max_len_mm:
+        return False
+    for x, y in _run_terminal_endpoints(run_segs, snap):
+        if _pt_near_pad(x, y, layer, net_pads, snap * 4.0):
+            return True
+        if any(_pt_near_via(x, y, v, snap * 4.0) for v in net_vias):
+            return True
+    return False
+
+
+def _is_via_fanout_neckdown_run(
+    run_segs: list[Segment],
+    w_val: float,
+    nominal_w: float,
+    layer_nominal_w: dict[str, float],
+    net_segs: list[Segment],
+    net_pads: list[Pad],
+    net_vias: list[Via],
+    all_vias: list[Via],
+    max_via_len_mm: float,
+    config: CheckConfig,
+    snap: float,
+) -> bool:
+    if max_via_len_mm <= 0 or not run_segs or not net_vias or nominal_w <= 0:
+        return False
+    if config.via_neckdown_min_ratio > 0 and w_val < nominal_w * config.via_neckdown_min_ratio - 1e-9:
+        return False
+    if sum(s.length for s in run_segs) > max_via_len_mm:
+        return False
+
+    terminals = _run_terminal_endpoints(run_segs, snap)
+    touching_via_indices: list[int] = []
+    for idx, v in enumerate(net_vias):
+        if any(_pt_near_via(x, y, v, snap * 4.0) for x, y in terminals):
+            if _is_fanout_via(v, net_pads, all_vias, config):
+                touching_via_indices.append(idx)
+    if not touching_via_indices:
+        return False
+
+    wtol = config.width_tol_mm
+
+    def _eff_nom(layer: str) -> float:
+        return layer_nominal_w.get(layer, nominal_w)
+
+    def _is_narrow_seg(seg: Segment) -> bool:
+        return seg.width < _eff_nom(seg.layer) - wtol
+
+    seg_by_id: dict[int, int] = {id(s): i for i, s in enumerate(net_segs)}
+    segs_by_layer: dict[str, list[int]] = defaultdict(list)
+    for i, s in enumerate(net_segs):
+        segs_by_layer[s.layer].append(i)
+
+    visited_segs: set[int] = set()
+    visited_vias: set[int] = set()
+    seg_queue: list[int] = []
+    total_narrow_len = 0.0
+    found_anchor_pad = False
+    found_normal_trunk = False
+
+    for s in run_segs:
+        si = seg_by_id.get(id(s))
+        if si is not None and si not in visited_segs:
+            visited_segs.add(si)
+            total_narrow_len += s.length
+            seg_queue.append(si)
+    if total_narrow_len > max_via_len_mm:
+        return False
+
+    def _visit_via(v_idx: int) -> bool:
+        nonlocal total_narrow_len, found_anchor_pad, found_normal_trunk
+        if v_idx in visited_vias:
+            return True
+        visited_vias.add(v_idx)
+        v = net_vias[v_idx]
+        if _via_near_any_pad(v, net_pads, config.via_fanout_pad_radius_mm):
+            found_anchor_pad = True
+        for i, s in enumerate(net_segs):
+            if _pt_near_via(s.sx, s.sy, v, snap * 4.0) or _pt_near_via(s.ex, s.ey, v, snap * 4.0):
+                if s.width >= _eff_nom(s.layer) - wtol:
+                    found_normal_trunk = True
+                elif i not in visited_segs:
+                    visited_segs.add(i)
+                    total_narrow_len += s.length
+                    if total_narrow_len > max_via_len_mm:
+                        return False
+                    seg_queue.append(i)
+        return True
+
+    for vi in touching_via_indices:
+        if not _visit_via(vi):
+            return False
+
+    while seg_queue:
+        curr_idx = seg_queue.pop(0)
+        curr = net_segs[curr_idx]
+        for px, py in ((curr.sx, curr.sy), (curr.ex, curr.ey)):
+            for other_idx in segs_by_layer.get(curr.layer, ()):
+                if other_idx in visited_segs:
+                    continue
+                other = net_segs[other_idx]
+                if (
+                    math.hypot(px - other.sx, py - other.sy) <= snap
+                    or math.hypot(px - other.ex, py - other.ey) <= snap
+                ):
+                    if not _is_narrow_seg(other):
+                        found_normal_trunk = True
+                        continue
+                    visited_segs.add(other_idx)
+                    total_narrow_len += other.length
+                    if total_narrow_len > max_via_len_mm:
+                        return False
+                    seg_queue.append(other_idx)
+            for vi, v in enumerate(net_vias):
+                if vi in visited_vias:
+                    continue
+                if _pt_near_via(px, py, v, snap * 4.0) and not _visit_via(vi):
+                    return False
+
+    if total_narrow_len > max_via_len_mm:
+        return False
+    if not found_anchor_pad and not found_normal_trunk:
+        return False
+    return True
+
+
+def check_trace_width_uniformity(
+    segments_by_net: dict[str, list[Segment]],
+    pads_by_net: dict[str, list[Pad]],
+    diff_net_set: set[str],
+    config: CheckConfig,
+    vias_by_net: dict[str, list[Via]] | None = None,
+    all_vias: list[Via] | None = None,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+    wtol = config.width_tol_mm
+    if all_vias is None:
+        all_vias_resolved: list[Via] = (
+            [v for vs in vias_by_net.values() for v in vs] if vias_by_net else []
+        )
+    else:
+        all_vias_resolved = list(all_vias)
+
+    for net, net_segs in sorted(segments_by_net.items()):
+        valid_segs = [s for s in net_segs if s.width > 0]
+        if not valid_segs:
+            continue
+
+        net_pads = pads_by_net.get(net, [])
+        net_vias = (vias_by_net or {}).get(net, [])
+        net_classes = _manifest_net_classes(config)
+        is_pwr = is_power_net(net, config.power_net_patterns, net_classes.get("signal")) or is_gnd_net(net, net_classes.get("gnd"))
+        is_hs = is_high_speed_or_rf(net, diff_net_set)
+        is_critical = is_pwr or is_hs
+
+        # Determine explicit minimum width rule if any
+        explicit_min_w: float | None = None
+        for pat, min_w in config.min_width_rules:
+            if fnmatch.fnmatchcase(net.upper(), pat.upper()):
+                explicit_min_w = max(explicit_min_w or 0.0, min_w)
+
+        # Decide whether to evaluate per-layer or whole-net
+        per_layer = (
+            config.allow_power_layer_width_change
+            if is_pwr
+            else config.allow_layer_width_change
+        )
+
+        scopes: list[tuple[str, list[Segment]]] = []
+        if per_layer:
+            by_l: dict[str, list[Segment]] = defaultdict(list)
+            for s in valid_segs:
+                by_l[s.layer].append(s)
+            scopes = sorted(by_l.items())
+        else:
+            scopes = [("ALL", valid_segs)]
+
+        # Precompute per-layer nominal widths so cross-via BFS knows nominal width on other layers
+        layer_nominal_w: dict[str, float] = {}
+        scope_nominals: list[tuple[str, list[Segment], float]] = []
+        for scope_label, scope_segs in scopes:
+            width_bins: dict[int, list[Segment]] = defaultdict(list)
+            for s in scope_segs:
+                b = int(round(s.width / max(wtol, 0.005)))
+                width_bins[b].append(s)
+            dom_bin = max(
+                width_bins.items(),
+                key=lambda kv: sum(seg.length for seg in kv[1]),
+            )[0]
+            dom_segs = width_bins[dom_bin]
+            nom = sum(s.width * s.length for s in dom_segs) / max(
+                sum(s.length for s in dom_segs), 1e-9
+            )
+            scope_nominals.append((scope_label, scope_segs, nom))
+            if per_layer:
+                layer_nominal_w[scope_label] = nom
+            else:
+                for s in scope_segs:
+                    layer_nominal_w[s.layer] = nom
+
+        via_max_len = (
+            config.power_via_neckdown_max_len_mm
+            if is_pwr
+            else (config.hs_via_neckdown_max_len_mm if is_hs else config.via_neckdown_max_len_mm)
+        )
+
+        for scope_label, scope_segs, nominal_w in scope_nominals:
+            # Collect anomalous segments (deviating from nominal_w or below explicit_min_w)
+            anomalies_by_layer_and_width: dict[tuple[str, float], list[Segment]] = defaultdict(list)
+            for s in scope_segs:
+                below_min = explicit_min_w is not None and (s.width + wtol < explicit_min_w)
+                differs_nom = abs(s.width - nominal_w) > wtol
+                if below_min or differs_nom:
+                    anomalies_by_layer_and_width[(s.layer, round(s.width, 3))].append(s)
+
+            for (layer, w_val), anom_segs in sorted(anomalies_by_layer_and_width.items()):
+                # Group connected anomalous segments so a multi-segment neck-down is measured as one run
+                for run in _group_connected_segments(anom_segs, snap):
+                    run_len = sum(s.length for s in run)
+                    max_neckdown_len = (
+                        config.power_neckdown_max_len_mm
+                        if is_pwr
+                        else config.neckdown_max_len_mm
+                    )
+                    below_min = explicit_min_w is not None and (w_val + wtol < explicit_min_w)
+
+                    exempt_reason: str | None = None
+                    if not below_min:
+                        if w_val < nominal_w:
+                            if _is_pad_neckdown_run(run, layer, net_pads, max_neckdown_len, snap):
+                                exempt_reason = "pad_neckdown"
+                            elif (
+                                not config.strict_width
+                                and via_max_len > 0
+                                and _is_via_fanout_neckdown_run(
+                                    run_segs=run,
+                                    w_val=w_val,
+                                    nominal_w=nominal_w,
+                                    layer_nominal_w=layer_nominal_w,
+                                    net_segs=valid_segs,
+                                    net_pads=net_pads,
+                                    net_vias=net_vias,
+                                    all_vias=all_vias_resolved,
+                                    max_via_len_mm=via_max_len,
+                                    config=config,
+                                    snap=snap,
+                                )
+                            ):
+                                exempt_reason = "via_fanout_neckdown"
+                        elif w_val > nominal_w:
+                            if (
+                                not config.strict_width
+                                and config.teardrop_max_len_mm > 0
+                                and _is_teardrop_step_run(
+                                    run_segs=run,
+                                    layer=layer,
+                                    net_pads=net_pads,
+                                    net_vias=net_vias,
+                                    max_len_mm=config.teardrop_max_len_mm,
+                                    snap=snap,
+                                )
+                            ):
+                                exempt_reason = "teardrop_step"
+
+                    if exempt_reason is not None:
+                        if config.report_info:
+                            findings.append(
+                                Finding(
+                                    check="trace_width_uniformity",
+                                    severity="INFO",
+                                    net=net,
+                                    layer=layer,
+                                    message=(
+                                        f"Exempt {exempt_reason} on net {net} layer {layer}: "
+                                        f"{w_val:.3f} mm vs nominal {nominal_w:.3f} mm (len {run_len:.2f} mm)"
+                                    ),
+                                    coords_mm=[_round_pt(run[0].sx, run[0].sy), _round_pt(run[-1].ex, run[-1].ey)],
+                                    details={
+                                        "nominal_width_mm": round(nominal_w, 4),
+                                        "segment_width_mm": round(w_val, 4),
+                                        "run_length_mm": round(run_len, 3),
+                                        "exempt_reason": exempt_reason,
+                                    },
+                                )
+                            )
+                        continue
+
+                    if below_min:
+                        sev = "ERROR"
+                        reason = f"below min-width rule {explicit_min_w:.3f} mm"
+                    elif is_critical or config.strict_width:
+                        sev = "ERROR"
+                        reason = "width drop" if w_val < nominal_w else "width step"
+                    else:
+                        sev = "WARN"
+                        reason = "width drop" if w_val < nominal_w else "width step"
+
+                    findings.append(
+                        Finding(
+                            check="trace_width_uniformity",
+                            severity=sev,
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"Trace {reason} on net {net} layer {layer}: "
+                                f"{w_val:.3f} mm vs nominal {nominal_w:.3f} mm "
+                                f"(run length {run_len:.2f} mm, {len(run)} segs)"
+                            ),
+                            coords_mm=[
+                                _round_pt(run[0].sx, run[0].sy),
+                                _round_pt(run[-1].ex, run[-1].ey),
+                            ],
+                            details={
+                                "net_class": "power" if is_pwr else ("high_speed" if is_hs else "signal"),
+                                "scope": scope_label,
+                                "nominal_width_mm": round(nominal_w, 4),
+                                "segment_width_mm": round(w_val, 4),
+                                "delta_mm": round(w_val - nominal_w, 4),
+                                "run_length_mm": round(run_len, 3),
+                                "severity_score": round(abs(w_val - nominal_w) * run_len, 4),
+                                "segment_count": len(run),
+                                "segment_ids": [s.seg_id for s in run],
+                                "explicit_min_width_mm": explicit_min_w,
+                            },
+                        )
+                    )
+
+    # Rank severe long neck-downs (|delta_mm| * run_length_mm) at the top.
+    findings.sort(
+        key=lambda f: (
+            -(abs(float(f.details.get("delta_mm", 0.0))) * float(f.details.get("run_length_mm", 0.0))),
+            {"ERROR": 0, "WARN": 1, "INFO": 2}.get(f.severity, 3),
+            f.net,
+        )
+    )
+    return findings

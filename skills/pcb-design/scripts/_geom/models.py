@@ -1,0 +1,382 @@
+"""Data models, constants, regex rules, and configuration for pcb_geom_check."""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+
+MIL_TO_MM = 0.0254
+
+
+EPS = 1e-6
+
+
+ALL_CHECKS = (
+    "closed_loop",
+    "bad_angle",
+    "diff_pair_uncoupled",
+    "narrow_serpentine",
+    "trace_width_uniformity",
+    "close_redundant_via",
+    "diff_pair_via_asymmetry",
+    "signal_via_count_limit",
+    "gnd_stitching_via_distance",
+    "single_layer_via_stub",
+    "power_plane_via_transition",
+    "micro_segment_staircase",
+    "diff_pair_skew",
+    "diff_pair_length_limit",
+    "via_pad_clearance",
+    "via_dfm_limits",
+    "crystal_layout_check",
+    "sw_bst_via_check",
+    "same_net_overlap",
+    "mounting_hole_screw_head_clearance",
+    "dangling_trace_stub",
+)
+
+
+CHECK_GROUPS: dict[str, tuple[str, ...]] = {
+    "power": (
+        "trace_width_uniformity",
+        "closed_loop",
+        "sw_bst_via_check",
+        "power_plane_via_transition",
+        "same_net_overlap",
+    ),
+    "overlap": ("same_net_overlap",),
+    "diff_pair": (
+        "diff_pair_uncoupled",
+        "diff_pair_via_asymmetry",
+        "diff_pair_skew",
+        "diff_pair_length_limit",
+        "narrow_serpentine",
+    ),
+    "via": (
+        "close_redundant_via",
+        "diff_pair_via_asymmetry",
+        "signal_via_count_limit",
+        "gnd_stitching_via_distance",
+        "single_layer_via_stub",
+        "power_plane_via_transition",
+        "via_pad_clearance",
+        "via_dfm_limits",
+    ),
+    "dfm": (
+        "via_dfm_limits",
+        "via_pad_clearance",
+        "bad_angle",
+        "same_net_overlap",
+        "mounting_hole_screw_head_clearance",
+        "dangling_trace_stub",
+    ),
+    "mechanical": ("mounting_hole_screw_head_clearance",),
+    "geometry": (
+        "closed_loop",
+        "bad_angle",
+        "narrow_serpentine",
+        "trace_width_uniformity",
+        "micro_segment_staircase",
+        "same_net_overlap",
+        "dangling_trace_stub",
+    ),
+    "crystal": ("crystal_layout_check",),
+}
+
+
+NON_USB3_DIFF_RE = re.compile(
+    r"(?:^|[_-])(?:CI522|RC522|MFRC\d*|FM175\d*|PN53\d|NFC|RFID|HF[_-]?COIL|UART\d*|USART\d*|RS485|RS232|CAN\d*|I2S|BLE|ANT|LORA|SUBG)(?:$|[_-]|[0-9])",
+    re.IGNORECASE,
+)
+
+
+EXPLICIT_SUPERSPEED_RE = re.compile(
+    r"(?:^|[_-])(?:SSTX|SSRX|PCIE|SATA|HDMI|TMDS|USB3)(?:$|[_-]|[PMN0-9])",
+    re.IGNORECASE,
+)
+
+
+NAMED_DIFF_CLASSES: dict[str, dict[str, float | int | None]] = {
+    "usb3_pcie_sata_hdmi": {"skew_max_mm": 0.127, "length_max_mm": 139.7, "max_vias": 2},
+    "hdmi": {"skew_max_mm": 0.127, "length_max_mm": 101.6, "max_vias": 2},
+    "usb2": {"skew_max_mm": 1.27, "length_max_mm": 304.8, "max_vias": 4},
+    "mipi": {"skew_max_mm": 0.5, "length_max_mm": 254.0, "max_vias": 2},
+    "nfc_13m56": {"skew_max_mm": 5.0, "length_max_mm": None, "max_vias": None},
+    "rf_antenna": {"skew_max_mm": None, "length_max_mm": None, "max_vias": None},
+}
+
+
+DEFAULT_RF_EXEMPT_CHECKS: tuple[str, ...] = (
+    "narrow_serpentine",
+    "bad_angle",
+    "micro_segment_staircase",
+    "gnd_stitching_via_distance",
+    "dangling_trace_stub",
+)
+
+
+DEFAULT_KEEPOUT_EXEMPT_CHECKS: tuple[str, ...] = (
+    "narrow_serpentine",
+    "bad_angle",
+    "micro_segment_staircase",
+    "gnd_stitching_via_distance",
+    "closed_loop",
+    "dangling_trace_stub",
+)
+
+
+DEFAULT_DIFF_SKEW_RULES: tuple[tuple[str, re.Pattern[str], float], ...] = (
+    (
+        "usb3_pcie_sata_hdmi",
+        re.compile(r"(?:^|[_-])(?:SSTX|SSRX|TX[12]|RX[12]|PCIE|SATA|HDMI|TMDS|USB3)(?:$|[_-]|[PMN0-9])", re.IGNORECASE),
+        0.127,  # 5 mil
+    ),
+    (
+        "usb2",
+        re.compile(r"(?:^|[_-])(?:USB2|D_P|D_N|DP|DM)(?:$|[_-]|[0-9])", re.IGNORECASE),
+        1.27,  # 50 mil
+    ),
+)
+
+
+DEFAULT_DIFF_LENGTH_RULES: tuple[tuple[str, re.Pattern[str], float], ...] = (
+    ("hdmi", re.compile(r"(?:HDMI|TMDS)", re.IGNORECASE), 101.6),  # 4000 mil
+    ("usb3_pcie_sata", re.compile(r"(?:USB3|SSTX|SSRX|PCIE|SATA)", re.IGNORECASE), 139.7),  # 5500 mil
+    ("mipi", re.compile(r"(?:MIPI|CSI|DSI)", re.IGNORECASE), 254.0),  # 10 in
+    ("usb2", re.compile(r"(?:USB2|D_P|D_N|DP|DM)", re.IGNORECASE), 304.8),  # 12000 mil
+)
+
+
+CRYSTAL_NET_RE = re.compile(
+    r"(?:^|[_-])(?:XTAL|OSC|HSE|LSE|XIN|XOUT|X_IN|X_OUT)(?:$|[_-]|[0-9]|IN|OUT)",
+    re.IGNORECASE,
+)
+
+
+SW_BST_NET_RE = re.compile(
+    r"^(?:SW|LX|PHASE|BST|BOOT|BUCK_SW)\d*(?:[_-].*)?$",
+    re.IGNORECASE,
+)
+
+
+DEFAULT_VIA_COUNT_RULES: tuple[tuple[str, re.Pattern[str], int], ...] = (
+    (
+        "usb3_pcie_hdmi_mipi",
+        re.compile(
+            r"(?:^|[_-])(?:SSTX|SSRX|TX[12]|RX[12]|PCIE|HDMI|TMDS|MIPI|USB3)(?:$|[_-]|[PMN]|[0-9])",
+            re.IGNORECASE,
+        ),
+        2,
+    ),
+    (
+        "usb2",
+        re.compile(
+            r"(?:^|[_-])(?:USB2|D_P|D_N|DP|DM)(?:$|[_-]|[0-9])",
+            re.IGNORECASE,
+        ),
+        4,
+    ),
+)
+
+
+GND_NET_RE = re.compile(
+    r"^(?:[ADPSC]|CHASSIS|SHIELD|POWER|EARTH)?_?(?:GND|VSS|AGND|DGND|PGND|SGND)\d*(?:[_-].*)?$",
+    re.IGNORECASE,
+)
+
+
+POWER_NET_RE = re.compile(
+    r"^(?:"
+    r"[+-]?\d+(?:\.\d+)?V\d*(?:[_-].*)?"
+    r"|[+-]?V(?:BUS|BAT|CC|DD|DDA|DDD|IN|OUT|SYS|REG|CORE|IO|BST|SW|REF|PWR)(?:\d+(?:\.\d+)?V?)?(?:[+-]|[_-].*)?"
+    r"|(?:AVDD|DVDD|PVDD|CVDD|BAT|BATT|PWR|POWER|BUCK_SW|LDO_OUT)(?:\d+(?:\.\d+)?V?)?(?:[+-]|[_-].*)?"
+    r"|[A-Z0-9_]+_(?:PWR|POWER|VCC|VDD|VBAT|VBUS|VIN|VOUT)(?:\d+(?:\.\d+)?V?)?(?:[+-]|[_-].*)?"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+HIGH_SPEED_NET_RE = re.compile(
+    r"(?:USB|SSTX|SSRX|PCIE|HDMI|TMDS|MIPI|LVDS|CLK|CLOCK|XTAL|OSC|RF_|_RF|ANT_|_ANT|ETH|RGMII|MDIO|SDIO|QSPI|DDR|DQS|SCLK|MCLK|BCLK|DP$|DM$)",
+    re.IGNORECASE,
+)
+
+
+RF_ANTENNA_STUB_EXEMPT_RE = re.compile(
+    r"(?:^|[_-])(?:ANT|ANTENNA|PCB_ANT|BLE_ANT|WIFI_ANT|GPS_ANT|GNSS_ANT|NFC_ANT|LF_ANT|HF_ANT|COIL|NFC_COIL|HF_COIL|LOOP_ANT|OPEN_STUB|TUNING_STUB)(?:$|[_-]|[0-9])",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class Segment:
+    seg_id: str
+    net: str
+    layer: str
+    sx: float
+    sy: float
+    ex: float
+    ey: float
+    width: float
+
+    @property
+    def length(self) -> float:
+        return math.hypot(self.ex - self.sx, self.ey - self.sy)
+
+    @property
+    def dx(self) -> float:
+        return self.ex - self.sx
+
+    @property
+    def dy(self) -> float:
+        return self.ey - self.sy
+
+
+@dataclass(frozen=True)
+class Via:
+    via_id: str
+    net: str
+    x: float
+    y: float
+    diameter: float
+    hole: float
+    layer_span: str = "through"
+
+
+@dataclass(frozen=True)
+class Pad:
+    pad_id: str
+    net: str
+    layer: str
+    x: float
+    y: float
+    width: float
+    height: float
+    is_through_hole: bool
+    comp: str = ""
+    num: str = ""
+
+
+@dataclass(frozen=True)
+class Pour:
+    pour_id: str
+    net: str
+    layer: str
+    name: str = ""
+    bbox: tuple[float, float, float, float] | None = None
+    polygon: tuple[tuple[float, float], ...] | None = None
+
+
+@dataclass(frozen=True)
+class DiffPair:
+    name: str
+    pos_net: str
+    neg_net: str
+    spacing_mm: float | None = None
+    width_mm: float | None = None
+
+
+@dataclass(frozen=True)
+class MountingHole:
+    hole_id: str
+    x: float
+    y: float
+    drill_mm: float
+    pad_diameter_mm: float
+    head_diameter_mm: float
+    screw_size: str
+    net: str = ""
+    plated: bool = False
+    sides: str = "both"  # "both", "top", "bottom"
+    comp: str = ""
+    source: str = "explicit"  # "explicit", "hole_array", "auto_pad"
+
+
+@dataclass
+class Finding:
+    check: str
+    severity: str  # ERROR, WARN, INFO
+    net: str
+    layer: str
+    message: str
+    coords_mm: list[list[float]] = field(default_factory=list)
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class CheckConfig:
+    units: str = "auto"
+    angle_tol_deg: float = 2.0
+    near_straight_angle_deg: float = 172.0
+    angle_fanout_mm: float = 0.6
+    strict_angles: bool = False
+    allow_fiber_weave_angles: bool = True
+    weave_angle_min_deg: float = 7.0
+    weave_angle_max_deg: float = 35.0
+    weave_min_bend_angle_deg: float = 110.0
+    min_angle_seg_mm: float = 0.05
+    snap_tol_mm: float = 0.025
+    min_loop_perimeter_mm: float = 0.2
+    include_power_loops: bool = False
+    strict_power_loops: bool = False
+    pad_fanout_mm: float = 1.5
+    diff_via_fanout_mm: float = 1.0
+    diff_sample_step_mm: float = 0.2
+    diff_spacing_mm: float | None = None
+    diff_max_dist_mm: float | None = None
+    extra_diff_pairs: list[tuple[str, str, str]] = field(default_factory=list)
+    serpentine_min_gap_w: float = 3.0
+    serpentine_parallel_deg: float = 15.0
+    neckdown_max_len_mm: float = 1.5
+    power_neckdown_max_len_mm: float = 0.8
+    via_neckdown_max_len_mm: float = 1.5
+    power_via_neckdown_max_len_mm: float = 0.0
+    hs_via_neckdown_max_len_mm: float = 0.0
+    via_fanout_pad_radius_mm: float = 2.0
+    via_fanout_crowd_radius_mm: float = 1.5
+    via_fanout_min_neighbors: int = 2
+    via_neckdown_min_ratio: float = 0.75
+    teardrop_max_len_mm: float = 0.8
+    overlap_angle_deg: float = 5.0
+    width_tol_mm: float = 0.02
+    strict_width: bool = False
+    allow_layer_width_change: bool = True
+    allow_power_layer_width_change: bool = False
+    power_net_patterns: list[str] = field(default_factory=list)
+    min_width_rules: list[tuple[str, float]] = field(default_factory=list)
+    via_dup_dist_mm: float = 1.5
+    thermal_pad_min_dim_mm: float = 1.5
+    allow_multi_via_patterns: list[str] = field(default_factory=list)
+    diff_via_pair_max_dist_mm: float = 2.0
+    diff_via_pair_usb2_max_dist_mm: float = 3.5
+    via_count_limits: list[tuple[str, int]] = field(default_factory=list)
+    gnd_stitch_error_mm: float = 5.08  # 200 mil baseline (TI SPRAAR7)
+    gnd_stitch_hs_warn_mm: float = 2.54  # 100 mil HS/diff target
+    gnd_stitch_exempt_patterns: list[str] = field(default_factory=list)
+    micro_seg_min_mm: float = 0.35
+    micro_seg_w_mult: float = 1.5
+    micro_seg_run_len: int = 2
+    diff_skew_max_mm: float | None = None
+    diff_length_max_mm: float | None = None
+    via_pad_clearance_mm: float = 0.15
+    min_via_drill_mm: float = 0.15
+    min_via_pad_mm: float = 0.25
+    min_annular_ring_mm: float = 0.10
+    annular_ring_tol_mm: float = 0.002
+    max_thermal_via_drill_mm: float = 0.30
+    crystal_max_len_mm: float = 8.0
+    screw_head_pad_clearance_mm: float = 0.50
+    screw_head_trace_clearance_mm: float = 0.30
+    screw_include_washer: bool = False
+    screw_head_scale: float = 1.9
+    mounting_hole_min_drill_mm: float = 1.80
+    dangling_stub_hs_error_mm: float = 0.25
+    dangling_stub_normal_error_mm: float = 1.5
+    dangling_stub_min_warn_mm: float = 0.05
+    dangling_stub_exempt_patterns: list[str] = field(default_factory=list)
+    report_info: bool = False
+    enabled_checks: tuple[str, ...] = ALL_CHECKS
+    rules_manifest: dict[str, Any] | None = None

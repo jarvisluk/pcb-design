@@ -1,0 +1,1555 @@
+"""Trace topology & geometry checks (closed_loop, bad_angle, narrow_serpentine, micro_segment_staircase, same_net_overlap, dangling_trace_stub)."""
+
+from __future__ import annotations
+
+import fnmatch
+import math
+from collections import defaultdict
+from typing import Any
+
+from .geometry import (
+    _group_connected_segments,
+    _pt_in_same_net_pour,
+    _pt_near_any_via,
+    _pt_near_pad,
+    _pt_to_seg_dist_sq,
+    _round_pt,
+    _run_terminal_endpoints,
+    _seg_to_seg_dist,
+    _split_t_junctions,
+    _weighted_median_width,
+)
+from .models import CheckConfig, EPS, Finding, Pad, Pour, RF_ANTENNA_STUB_EXEMPT_RE, Segment, Via
+from .nets import _manifest_net_classes, is_gnd_net, is_high_speed_or_rf, is_power_net
+
+
+def _extract_fundamental_cycles(
+    edges_list: list[tuple[int, int, Segment]],
+    node_coords: list[tuple[str, float, float]],
+    min_perimeter: float,
+) -> list[tuple[list[Segment], list[list[float]], float]]:
+    """Extract fundamental cycles from an undirected multigraph using BFS spanning tree."""
+    adj: dict[int, list[tuple[int, int, Segment]]] = defaultdict(list)
+    for eid, (u, v, s) in enumerate(edges_list):
+        adj[u].append((v, eid, s))
+        adj[v].append((u, eid, s))
+
+    visited: set[int] = set()
+    tree_parent: dict[int, tuple[int | None, int | None]] = {}
+    depth: dict[int, int] = {}
+    tree_edges: set[int] = set()
+
+    for start in list(adj.keys()):
+        if start in visited:
+            continue
+        queue = [start]
+        visited.add(start)
+        tree_parent[start] = (None, None)
+        depth[start] = 0
+        qi = 0
+        while qi < len(queue):
+            cur = queue[qi]
+            qi += 1
+            for nxt, eid, _ in adj[cur]:
+                if nxt not in visited:
+                    visited.add(nxt)
+                    tree_parent[nxt] = (cur, eid)
+                    depth[nxt] = depth[cur] + 1
+                    tree_edges.add(eid)
+                    queue.append(nxt)
+
+    cycles: list[tuple[list[Segment], list[list[float]], float]] = []
+    for eid, (u, v, _) in enumerate(edges_list):
+        if eid in tree_edges:
+            continue
+        path_u: list[tuple[int, int]] = []
+        path_v: list[tuple[int, int]] = []
+        a, b = u, v
+        while depth[a] > depth[b]:
+            pa, peid = tree_parent[a]
+            assert pa is not None and peid is not None
+            path_u.append((a, peid))
+            a = pa
+        while depth[b] > depth[a]:
+            pb, peid = tree_parent[b]
+            assert pb is not None and peid is not None
+            path_v.append((b, peid))
+            b = pb
+        while a != b:
+            pa, peid_a = tree_parent[a]
+            pb, peid_b = tree_parent[b]
+            assert pa is not None and peid_a is not None
+            assert pb is not None and peid_b is not None
+            path_u.append((a, peid_a))
+            path_v.append((b, peid_b))
+            a, b = pa, pb
+
+        cycle_eids = [eid] + [e for _, e in path_u] + [e for _, e in reversed(path_v)]
+        cycle_segs = [edges_list[e][2] for e in cycle_eids]
+        perimeter = sum(cs.length for cs in cycle_segs)
+        if perimeter < min_perimeter:
+            continue
+        cycle_nodes = [u] + [n for n, _ in path_u] + [a] + [n for n, _ in reversed(path_v)]
+        coords = [_round_pt(node_coords[n][1], node_coords[n][2]) for n in cycle_nodes]
+        cycles.append((cycle_segs, coords, perimeter))
+
+    return cycles
+
+
+def check_closed_loops(
+    segments_by_net: dict[str, list[Segment]],
+    vias_by_net: dict[str, list[Via]],
+    pads_by_net: dict[str, list[Pad]],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+
+    for net, raw_segs in sorted(segments_by_net.items()):
+        if len(raw_segs) < 2:
+            continue
+
+        net_classes = _manifest_net_classes(config)
+        net_is_gnd = is_gnd_net(net, net_classes.get("gnd"))
+        net_is_pwr = is_power_net(net, config.power_net_patterns, net_classes.get("signal"))
+        net_class = "gnd" if net_is_gnd else ("power" if net_is_pwr else "signal")
+
+        # Split T-junctions per layer once for both passes
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in raw_segs:
+            segs_by_layer[s.layer].append(s)
+        split_by_layer: dict[str, list[Segment]] = {
+            layer: _split_t_junctions(layer_segs, snap)
+            for layer, layer_segs in segs_by_layer.items()
+        }
+
+        # ------------------------------------------------------------------
+        # Pass A: Pure same-layer trace-only closed loops on ALL nets
+        # (including GND & power; ignores copper pours, vias, and pads)
+        # ------------------------------------------------------------------
+        same_layer_cycle_seg_sets: set[frozenset[str]] = set()
+        for layer, layer_segs in sorted(split_by_layer.items()):
+            if len(layer_segs) < 2:
+                continue
+            l_nodes: list[tuple[str, float, float]] = []
+            l_buckets: dict[tuple[int, int], list[int]] = defaultdict(list)
+
+            def get_layer_node(x: float, y: float) -> int:
+                gx = int(round(x / snap))
+                gy = int(round(y / snap))
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for nid in l_buckets.get((gx + dx, gy + dy), ()):
+                            _, nx, ny = l_nodes[nid]
+                            if math.hypot(nx - x, ny - y) <= snap:
+                                return nid
+                nid = len(l_nodes)
+                l_nodes.append((layer, x, y))
+                l_buckets[(gx, gy)].append(nid)
+                return nid
+
+            l_edges: list[tuple[int, int, Segment]] = []
+            for s in layer_segs:
+                u = get_layer_node(s.sx, s.sy)
+                v = get_layer_node(s.ex, s.ey)
+                if u != v:
+                    l_edges.append((u, v, s))
+
+            for cycle_segs, coords, perimeter in _extract_fundamental_cycles(
+                l_edges, l_nodes, config.min_loop_perimeter_mm
+            ):
+                same_layer_cycle_seg_sets.add(frozenset(cs.seg_id for cs in cycle_segs))
+                if net_class == "signal" or config.strict_power_loops:
+                    sev = "ERROR"
+                else:
+                    sev = "WARN"
+                findings.append(
+                    Finding(
+                        check="closed_loop",
+                        severity=sev,
+                        net=net,
+                        layer=layer,
+                        message=(
+                            f"Same-layer trace-only closed loop on {net_class} net {net} "
+                            f"layer {layer} ({len(cycle_segs)} segments, perimeter {perimeter:.2f} mm)"
+                        ),
+                        coords_mm=coords,
+                        details={
+                            "loop_type": "same_layer_trace_loop",
+                            "net_class": net_class,
+                            "segment_count": len(cycle_segs),
+                            "perimeter_mm": round(perimeter, 3),
+                            "layers": [layer],
+                            "segment_ids": [cs.seg_id for cs in cycle_segs],
+                        },
+                    )
+                )
+
+        # ------------------------------------------------------------------
+        # Pass B: Multi-layer via-bridged / pad-bridged closed loops
+        # (Signal & diff-pair nets by default; excludes GND so stitching
+        #  arrays never false-alarm. For power nets when --include-power-loops
+        #  is off, still detect 2-node via-bridged parallel power loops with
+        #  narrow/wide branch mismatch while keeping stitching arrays exempt.)
+        # ------------------------------------------------------------------
+        if net_is_gnd:
+            continue
+        pwr_mismatch_only = net_is_pwr and not config.include_power_loops
+
+        net_segs: list[Segment] = []
+        for layer_segs in split_by_layer.values():
+            net_segs.extend(layer_segs)
+
+        node_coords: list[tuple[str, float, float]] = []
+        layer_buckets: dict[tuple[str, int, int], list[int]] = defaultdict(list)
+
+        def get_node(layer: str, x: float, y: float) -> int:
+            gx = int(round(x / snap))
+            gy = int(round(y / snap))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for nid in layer_buckets.get((layer, gx + dx, gy + dy), ()):
+                        _, nx, ny = node_coords[nid]
+                        if math.hypot(nx - x, ny - y) <= snap:
+                            return nid
+            nid = len(node_coords)
+            node_coords.append((layer, x, y))
+            layer_buckets[(layer, gx, gy)].append(nid)
+            return nid
+
+        parent: list[int] = []
+
+        def ensure_uf() -> None:
+            while len(parent) < len(node_coords):
+                parent.append(len(parent))
+
+        def find(a: int) -> int:
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+
+        def union(a: int, b: int) -> None:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        raw_edges: list[tuple[int, int, Segment]] = []
+        for s in net_segs:
+            u = get_node(s.layer, s.sx, s.sy)
+            v = get_node(s.layer, s.ex, s.ey)
+            if u != v:
+                raw_edges.append((u, v, s))
+        ensure_uf()
+
+        # Connect nodes across layers at via locations
+        via_bridge_roots_raw: list[int] = []
+        for via in vias_by_net.get(net, []):
+            via_tol = max(snap * 2.0, via.diameter * 0.5)
+            matched: list[int] = []
+            for nid, (_, nx, ny) in enumerate(node_coords):
+                if math.hypot(nx - via.x, ny - via.y) <= via_tol:
+                    matched.append(nid)
+            if len(matched) >= 2:
+                via_bridge_roots_raw.append(matched[0])
+            for other in matched[1:]:
+                union(matched[0], other)
+
+        # Connect nodes landing on the same pad (catches pad-bridged loops)
+        for pad in pads_by_net.get(net, []):
+            rx = max(pad.width * 0.5, 0.15) + snap
+            ry = max(pad.height * 0.5, 0.15) + snap
+            matched = []
+            for nid, (nlayer, nx, ny) in enumerate(node_coords):
+                if not pad.is_through_hole and nlayer != pad.layer:
+                    continue
+                if abs(nx - pad.x) <= rx and abs(ny - pad.y) <= ry:
+                    matched.append(nid)
+            for other in matched[1:]:
+                union(matched[0], other)
+
+        via_bridge_roots = {find(nid) for nid in via_bridge_roots_raw}
+        edges_list: list[tuple[int, int, Segment]] = []
+        for u, v, s in raw_edges:
+            ru, rv = find(u), find(v)
+            if ru == rv:
+                continue
+            edges_list.append((ru, rv, s))
+
+        # Precompute connected-component via-bridge counts so 3+-via stitching meshes stay exempt
+        comp_parent: dict[int, int] = {}
+
+        def comp_find(x: int) -> int:
+            comp_parent.setdefault(x, x)
+            while comp_parent[x] != x:
+                comp_parent[x] = comp_parent[comp_parent[x]]
+                x = comp_parent[x]
+            return x
+
+        for ru, rv, _ in edges_list:
+            ra, rb = comp_find(ru), comp_find(rv)
+            if ra != rb:
+                comp_parent[rb] = ra
+
+        bridges_by_comp: dict[int, set[int]] = defaultdict(set)
+        for br in via_bridge_roots:
+            bridges_by_comp[comp_find(br)].add(br)
+
+        # Compute length-weighted nominal width for power net mismatch check
+        net_valid_segs = [s for s in raw_segs if s.width > 0]
+        pwr_nominal_w = _weighted_median_width(net_valid_segs) if (pwr_mismatch_only and net_valid_segs) else 0.0
+
+        for cycle_segs, coords, perimeter in _extract_fundamental_cycles(
+            edges_list, node_coords, config.min_loop_perimeter_mm
+        ):
+            seg_set = frozenset(cs.seg_id for cs in cycle_segs)
+            if seg_set in same_layer_cycle_seg_sets:
+                continue
+            cycle_layers = sorted({cs.layer for cs in cycle_segs})
+            # Skip single-layer cycles already covered by Pass A
+            if len(cycle_layers) == 1 and any(
+                prev <= seg_set or seg_set <= prev for prev in same_layer_cycle_seg_sets
+            ):
+                continue
+
+            if pwr_mismatch_only:
+                # Only flag 2-node via-bridged multi-layer parallel power loops
+                # with a narrow/wide branch width mismatch (stitching arrays stay exempt).
+                if len(cycle_layers) < 2:
+                    continue
+                # Find unique union-find roots touching via bridges in this cycle
+                cycle_seg_ids = seg_set
+                cycle_roots: set[int] = set()
+                for ru, rv, s in edges_list:
+                    if s.seg_id in cycle_seg_ids:
+                        cycle_roots.add(ru)
+                        cycle_roots.add(rv)
+                bridge_roots_in_cycle = cycle_roots & via_bridge_roots
+                if len(bridge_roots_in_cycle) != 2:
+                    continue
+                comp_id = comp_find(next(iter(bridge_roots_in_cycle)))
+                if len(bridges_by_comp.get(comp_id, set())) > 2:
+                    continue
+                # Group cycle segments by layer and compare branch widths
+                by_layer_w: dict[str, list[Segment]] = defaultdict(list)
+                for cs in cycle_segs:
+                    if cs.width > 0:
+                        by_layer_w[cs.layer].append(cs)
+                if len(by_layer_w) < 2:
+                    continue
+                branch_min_w: dict[str, float] = {
+                    ly: min(s.width for s in lsegs) for ly, lsegs in by_layer_w.items()
+                }
+                branch_avg_w: dict[str, float] = {
+                    ly: sum(s.width * s.length for s in lsegs) / max(sum(s.length for s in lsegs), 1e-9)
+                    for ly, lsegs in by_layer_w.items()
+                }
+                w_min = min(branch_min_w.values())
+                w_max = max(branch_avg_w.values())
+                below_ratio = w_max > 0 and w_min < 0.85 * w_max
+                below_nominal = pwr_nominal_w > 0 and (w_min + config.width_tol_mm < pwr_nominal_w)
+                if not (below_ratio or below_nominal):
+                    continue
+                findings.append(
+                    Finding(
+                        check="closed_loop",
+                        severity="WARN",
+                        net=net,
+                        layer=",".join(cycle_layers),
+                        message=(
+                            f"Parallel power width mismatch loop on {net} "
+                            f"(layers {','.join(cycle_layers)}, min branch {w_min:.3f} mm vs "
+                            f"max branch {w_max:.3f} mm, nominal {pwr_nominal_w:.3f} mm, "
+                            f"perimeter {perimeter:.2f} mm)"
+                        ),
+                        coords_mm=coords,
+                        details={
+                            "loop_type": "parallel_power_width_mismatch_loop",
+                            "net_class": net_class,
+                            "segment_count": len(cycle_segs),
+                            "perimeter_mm": round(perimeter, 3),
+                            "layers": cycle_layers,
+                            "min_branch_width_mm": round(w_min, 4),
+                            "max_branch_width_mm": round(w_max, 4),
+                            "nominal_width_mm": round(pwr_nominal_w, 4),
+                            "width_ratio": round(w_min / max(w_max, 1e-9), 4),
+                            "branch_min_widths_mm": {k: round(v, 4) for k, v in sorted(branch_min_w.items())},
+                            "segment_ids": [cs.seg_id for cs in cycle_segs],
+                        },
+                    )
+                )
+                continue
+
+            findings.append(
+                Finding(
+                    check="closed_loop",
+                    severity="ERROR",
+                    net=net,
+                    layer=",".join(cycle_layers),
+                    message=(
+                        f"Multi-layer/pad-bridged closed loop on {net_class} net {net} "
+                        f"({len(cycle_segs)} segments, perimeter {perimeter:.2f} mm, "
+                        f"layers {','.join(cycle_layers)})"
+                    ),
+                    coords_mm=coords,
+                    details={
+                        "loop_type": "multilayer_or_pad_loop",
+                        "net_class": net_class,
+                        "segment_count": len(cycle_segs),
+                        "perimeter_mm": round(perimeter, 3),
+                        "layers": cycle_layers,
+                        "segment_ids": [cs.seg_id for cs in cycle_segs],
+                    },
+                )
+            )
+
+    return findings
+
+
+def _seg_axis_deviation_deg(s: Segment) -> float:
+    """Angle in [0, 45] deg from the nearest orthogonal (0/90 deg) axis."""
+    ang = abs(math.degrees(math.atan2(s.ey - s.sy, s.ex - s.sx))) % 90.0
+    return min(ang, 90.0 - ang)
+
+
+def _is_fiber_weave_mitigation_bend(
+    s1: Segment,
+    s2: Segment,
+    angle_deg: float,
+    is_critical: bool,
+    config: CheckConfig,
+) -> bool:
+    if not (config.allow_fiber_weave_angles and is_critical):
+        return False
+    if angle_deg < config.weave_min_bend_angle_deg - EPS:
+        return False
+    a1 = _seg_axis_deviation_deg(s1)
+    a2 = _seg_axis_deviation_deg(s2)
+    w_min = config.weave_angle_min_deg - config.angle_tol_deg
+    w_max = config.weave_angle_max_deg + config.angle_tol_deg
+    in_weave_1 = w_min <= a1 <= w_max
+    in_weave_2 = w_min <= a2 <= w_max
+    if not (in_weave_1 or in_weave_2):
+        return False
+    # Allow zig-zag (both in weave band) or transition from/to orthogonal/45 deg
+    def _ok_partner(a: float) -> bool:
+        return (w_min <= a <= w_max) or (a <= config.angle_tol_deg) or (abs(a - 45.0) <= config.angle_tol_deg)
+
+    return _ok_partner(a1) and _ok_partner(a2)
+
+
+def check_bad_angles(
+    segments_by_net: dict[str, list[Segment]],
+    diff_net_set: set[str],
+    config: CheckConfig,
+    pads_by_net: dict[str, list[Pad]] | None = None,
+    vias_by_net: dict[str, list[Via]] | None = None,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+    tol = config.angle_tol_deg
+    net_classes = _manifest_net_classes(config)
+
+    for net, raw_segs in sorted(segments_by_net.items()):
+        is_critical = is_high_speed_or_rf(net, diff_net_set)
+        is_dc_or_gnd = is_gnd_net(net, net_classes.get("gnd")) or is_power_net(
+            net, config.power_net_patterns, net_classes.get("signal")
+        )
+        net_pads = (pads_by_net or {}).get(net, [])
+        net_vias = (vias_by_net or {}).get(net, [])
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in raw_segs:
+            if s.length > 1e-5:
+                segs_by_layer[s.layer].append(s)
+
+        for layer, segs in sorted(segs_by_layer.items()):
+            # Group endpoints into vertices using ALL segments first so short segments
+            # don't distort a 3-way T-junction into a false 2-way bend.
+            nodes: list[tuple[float, float]] = []
+            node_vecs: list[list[tuple[float, float, Segment]]] = []
+            buckets: dict[tuple[int, int], list[int]] = defaultdict(list)
+
+            def add_endpoint(x: float, y: float, vx: float, vy: float, seg: Segment) -> None:
+                gx = int(round(x / snap))
+                gy = int(round(y / snap))
+                target = -1
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for nid in buckets.get((gx + dx, gy + dy), ()):
+                            nx, ny = nodes[nid]
+                            if math.hypot(nx - x, ny - y) <= snap:
+                                target = nid
+                                break
+                        if target >= 0:
+                            break
+                    if target >= 0:
+                        break
+                if target < 0:
+                    target = len(nodes)
+                    nodes.append((x, y))
+                    node_vecs.append([])
+                    buckets[(gx, gy)].append(target)
+                mag = math.hypot(vx, vy)
+                if mag > 1e-9:
+                    node_vecs[target].append((vx / mag, vy / mag, seg))
+
+            for s in segs:
+                add_endpoint(s.sx, s.sy, s.ex - s.sx, s.ey - s.sy, s)
+                add_endpoint(s.ex, s.ey, s.sx - s.ex, s.sy - s.ey, s)
+
+            for nid, vecs in enumerate(node_vecs):
+                if len(vecs) < 2:
+                    continue
+                nx, ny = nodes[nid]
+
+                if len(vecs) == 2:
+                    (u1x, u1y, s1), (u2x, u2y, s2) = vecs
+                    if s1.length < config.min_angle_seg_mm or s2.length < config.min_angle_seg_mm:
+                        continue
+                    dot = max(-1.0, min(1.0, u1x * u2x + u1y * u2y))
+                    angle = math.degrees(math.acos(dot))
+                    if abs(angle - 180.0) <= tol or abs(angle - 135.0) <= tol:
+                        continue
+                    if not config.strict_angles and angle >= config.near_straight_angle_deg - EPS:
+                        if config.report_info:
+                            findings.append(
+                                Finding(
+                                    check="bad_angle",
+                                    severity="INFO",
+                                    net=net,
+                                    layer=layer,
+                                    message=(
+                                        f"near_straight_bend ({angle:.1f} deg) on net {net} "
+                                        f"layer {layer} at ({nx:.2f}, {ny:.2f}) mm (exempt)"
+                                    ),
+                                    coords_mm=[_round_pt(nx, ny)],
+                                    details={
+                                        "angle_deg": round(angle, 2),
+                                        "kind": "near_straight_bend",
+                                        "exempt_reason": "near_straight_angle",
+                                        "is_critical_net": is_critical,
+                                        "segment_ids": [s1.seg_id, s2.seg_id],
+                                    },
+                                )
+                            )
+                        continue
+                    if _is_fiber_weave_mitigation_bend(s1, s2, angle, is_critical, config):
+                        if config.report_info:
+                            findings.append(
+                                Finding(
+                                    check="bad_angle",
+                                    severity="INFO",
+                                    net=net,
+                                    layer=layer,
+                                    message=(
+                                        f"fiber_weave_mitigation_angle ({angle:.1f} deg) on net {net} "
+                                        f"layer {layer} at ({nx:.2f}, {ny:.2f}) mm (exempt)"
+                                    ),
+                                    coords_mm=[_round_pt(nx, ny)],
+                                    details={
+                                        "angle_deg": round(angle, 2),
+                                        "kind": "fiber_weave_mitigation_angle",
+                                        "exempt_reason": "fiber_weave_mitigation",
+                                        "is_critical_net": is_critical,
+                                        "segment_ids": [s1.seg_id, s2.seg_id],
+                                    },
+                                )
+                            )
+                        continue
+                    # Exempt non-acute off-grid pad/via entry jogs inside angle_fanout_mm
+                    near_fanout_via = any(
+                        math.hypot(nx - v.x, ny - v.y) <= max(v.diameter * 0.5, config.angle_fanout_mm)
+                        for v in net_vias
+                    )
+                    if (
+                        not config.strict_angles
+                        and angle >= 90.0 - tol
+                        and config.angle_fanout_mm > 0
+                        and (
+                            _pt_near_pad(nx, ny, layer, net_pads, config.angle_fanout_mm)
+                            or near_fanout_via
+                        )
+                    ):
+                        if config.report_info:
+                            findings.append(
+                                Finding(
+                                    check="bad_angle",
+                                    severity="INFO",
+                                    net=net,
+                                    layer=layer,
+                                    message=(
+                                        f"fanout_angle_jog ({angle:.1f} deg) on net {net} "
+                                        f"layer {layer} at ({nx:.2f}, {ny:.2f}) mm (exempt)"
+                                    ),
+                                    coords_mm=[_round_pt(nx, ny)],
+                                    details={
+                                        "angle_deg": round(angle, 2),
+                                        "kind": "fanout_angle_jog",
+                                        "exempt_reason": "pad_or_via_fanout",
+                                        "is_critical_net": is_critical,
+                                        "segment_ids": [s1.seg_id, s2.seg_id],
+                                    },
+                                )
+                            )
+                        continue
+                    if angle < 90.0 - tol:
+                        kind = "acute_angle"
+                        sev = "ERROR"
+                    elif abs(angle - 90.0) <= tol:
+                        if is_dc_or_gnd and not config.strict_angles:
+                            if config.report_info:
+                                findings.append(
+                                    Finding(
+                                        check="bad_angle",
+                                        severity="INFO",
+                                        net=net,
+                                        layer=layer,
+                                        message=(
+                                            f"dc_gnd_right_angle_90 ({angle:.1f} deg) on net {net} "
+                                            f"layer {layer} at ({nx:.2f}, {ny:.2f}) mm (exempt)"
+                                        ),
+                                        coords_mm=[_round_pt(nx, ny)],
+                                        details={
+                                            "angle_deg": round(angle, 2),
+                                            "kind": "right_angle_90",
+                                            "exempt_reason": "dc_or_gnd_net",
+                                            "is_critical_net": is_critical,
+                                            "segment_ids": [s1.seg_id, s2.seg_id],
+                                        },
+                                    )
+                                )
+                            continue
+                        kind = "right_angle_90"
+                        sev = "ERROR" if (is_critical or config.strict_angles) else "WARN"
+                    else:
+                        kind = "non_45_bend"
+                        sev = "ERROR" if (is_critical or config.strict_angles) else "WARN"
+                    findings.append(
+                        Finding(
+                            check="bad_angle",
+                            severity=sev,
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"{kind} ({angle:.1f} deg) on net {net} layer {layer} "
+                                f"at ({nx:.2f}, {ny:.2f}) mm"
+                            ),
+                            coords_mm=[_round_pt(nx, ny)],
+                            details={
+                                "angle_deg": round(angle, 2),
+                                "kind": kind,
+                                "is_critical_net": is_critical,
+                                "segment_ids": [s1.seg_id, s2.seg_id],
+                            },
+                        )
+                    )
+                else:
+                    # Multi-way junction (T-junction or star): check cyclic adjacent pairs.
+                    # Allow clean 90-degree T-taps when a collinear 180-deg trunk exists.
+                    valid_vecs = [v for v in vecs if v[2].length >= config.min_angle_seg_mm]
+                    if len(valid_vecs) < 2:
+                        continue
+                    ordered = sorted(valid_vecs, key=lambda item: math.atan2(item[1], item[0]))
+                    has_collinear = False
+                    for i in range(len(ordered)):
+                        for j in range(i + 1, len(ordered)):
+                            d = max(-1.0, min(1.0, ordered[i][0] * ordered[j][0] + ordered[i][1] * ordered[j][1]))
+                            if abs(math.degrees(math.acos(d)) - 180.0) <= tol:
+                                has_collinear = True
+                                break
+                        if has_collinear:
+                            break
+                    for i in range(len(ordered)):
+                        u1x, u1y, s1 = ordered[i]
+                        u2x, u2y, s2 = ordered[(i + 1) % len(ordered)]
+                        a1 = math.atan2(u1y, u1x)
+                        a2 = math.atan2(u2y, u2x)
+                        diff = math.degrees((a2 - a1) % (2.0 * math.pi))
+                        if diff < 90.0 - tol and diff > 1.0:
+                            findings.append(
+                                Finding(
+                                    check="bad_angle",
+                                    severity="ERROR",
+                                    net=net,
+                                    layer=layer,
+                                    message=(
+                                        f"acute_junction ({diff:.1f} deg) on net {net} "
+                                        f"layer {layer} at ({nx:.2f}, {ny:.2f}) mm"
+                                    ),
+                                    coords_mm=[_round_pt(nx, ny)],
+                                    details={
+                                        "angle_deg": round(diff, 2),
+                                        "kind": "acute_junction",
+                                        "is_critical_net": is_critical,
+                                        "has_collinear_trunk": has_collinear,
+                                        "segment_ids": [s1.seg_id, s2.seg_id],
+                                    },
+                                )
+                            )
+
+    return findings
+
+
+def check_narrow_serpentine(
+    segments_by_net: dict[str, list[Segment]],
+    pads_by_net: dict[str, list[Pad]],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    cos_limit = math.cos(math.radians(config.serpentine_parallel_deg))
+    snap = config.snap_tol_mm
+
+    for net, raw_segs in sorted(segments_by_net.items()):
+        if is_gnd_net(net) or is_power_net(net, config.power_net_patterns):
+            continue
+        is_critical = is_high_speed_or_rf(net, diff_net_set)
+        net_pads = pads_by_net.get(net, [])
+
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in raw_segs:
+            if s.length >= 0.15:
+                segs_by_layer[s.layer].append(s)
+
+        for layer, segs in sorted(segs_by_layer.items()):
+            if len(segs) < 2:
+                continue
+            # Build simple adjacency (segments sharing an endpoint)
+            adj_pairs: set[tuple[int, int]] = set()
+            for i in range(len(segs)):
+                si = segs[i]
+                for j in range(i + 1, len(segs)):
+                    sj = segs[j]
+                    if (
+                        math.hypot(si.sx - sj.sx, si.sy - sj.sy) <= snap
+                        or math.hypot(si.sx - sj.ex, si.sy - sj.ey) <= snap
+                        or math.hypot(si.ex - sj.sx, si.ey - sj.sy) <= snap
+                        or math.hypot(si.ex - sj.ex, si.ey - sj.ey) <= snap
+                    ):
+                        adj_pairs.add((i, j))
+
+            for i in range(len(segs)):
+                si = segs[i]
+                li = si.length
+                uix, uiy = si.dx / li, si.dy / li
+                for j in range(i + 1, len(segs)):
+                    if (i, j) in adj_pairs:
+                        continue
+                    sj = segs[j]
+                    lj = sj.length
+                    ujx, ujy = sj.dx / lj, sj.dy / lj
+                    # Parallel or anti-parallel check
+                    if abs(uix * ujx + uiy * ujy) < cos_limit:
+                        continue
+
+                    w_avg = 0.5 * (si.width + sj.width) if (si.width > 0 and sj.width > 0) else max(si.width, sj.width, 0.12)
+                    max_center = (config.serpentine_min_gap_w + 1.0) * w_avg
+
+                    # Quick bounding-box reject
+                    if (
+                        max(si.sx, si.ex) + max_center < min(sj.sx, sj.ex)
+                        or max(sj.sx, sj.ex) + max_center < min(si.sx, si.ex)
+                        or max(si.sy, si.ey) + max_center < min(sj.sy, sj.ey)
+                        or max(sj.sy, sj.ey) + max_center < min(si.sy, si.ey)
+                    ):
+                        continue
+
+                    # Compute longitudinal overlap along si direction
+                    p1 = (sj.sx - si.sx) * uix + (sj.sy - si.sy) * uiy
+                    p2 = (sj.ex - si.sx) * uix + (sj.ey - si.sy) * uiy
+                    ov_lo = max(0.0, min(p1, p2))
+                    ov_hi = min(li, max(p1, p2))
+                    overlap = ov_hi - ov_lo
+                    if overlap < max(0.25, 1.5 * w_avg):
+                        continue
+
+                    center_dist = _seg_to_seg_dist(si, sj)
+                    edge_gap = center_dist - w_avg
+                    min_gap_mm = config.serpentine_min_gap_w * w_avg
+                    if edge_gap >= min_gap_mm:
+                        continue
+
+                    # Skip if both segments are entirely inside pad fanout zone
+                    mid_ix, mid_iy = 0.5 * (si.sx + si.ex), 0.5 * (si.sy + si.ey)
+                    mid_jx, mid_jy = 0.5 * (sj.sx + sj.ex), 0.5 * (sj.sy + sj.ey)
+                    if _pt_near_pad(mid_ix, mid_iy, layer, net_pads, config.pad_fanout_mm) and _pt_near_pad(
+                        mid_jx, mid_jy, layer, net_pads, config.pad_fanout_mm
+                    ):
+                        continue
+
+                    sev = "ERROR" if is_critical else "WARN"
+                    findings.append(
+                        Finding(
+                            check="narrow_serpentine",
+                            severity=sev,
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"Tight same-net parallel/serpentine coupling on net {net} layer {layer}: "
+                                f"edge gap {edge_gap:.3f} mm (< {config.serpentine_min_gap_w:g}W = {min_gap_mm:.3f} mm, "
+                                f"overlap {overlap:.2f} mm)"
+                            ),
+                            coords_mm=[_round_pt(mid_ix, mid_iy), _round_pt(mid_jx, mid_jy)],
+                            details={
+                                "edge_gap_mm": round(edge_gap, 4),
+                                "center_dist_mm": round(center_dist, 4),
+                                "trace_width_mm": round(w_avg, 4),
+                                "min_gap_mm": round(min_gap_mm, 4),
+                                "overlap_mm": round(overlap, 3),
+                                "segment_ids": [si.seg_id, sj.seg_id],
+                            },
+                        )
+                    )
+
+    return findings
+
+
+def _merge_collinear_segments(
+    segs: list[Segment],
+    snap: float,
+    angle_tol_deg: float,
+    width_tol_mm: float,
+) -> list[Segment]:
+    """Merge consecutive collinear same-width segments sharing degree-2 vertices."""
+    if len(segs) < 2:
+        return segs
+    cos_collinear = math.cos(math.radians(max(angle_tol_deg, 1.0)))
+    working = list(segs)
+    changed = True
+    while changed:
+        changed = False
+        nodes: list[tuple[float, float]] = []
+        buckets: dict[tuple[int, int], list[int]] = defaultdict(list)
+        adj: dict[int, list[tuple[int, int]]] = defaultdict(list)  # nid -> [(seg_idx, end_flag 0=s,1=e)]
+
+        def get_node(x: float, y: float) -> int:
+            gx = int(round(x / snap))
+            gy = int(round(y / snap))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for nid in buckets.get((gx + dx, gy + dy), ()):
+                        nx, ny = nodes[nid]
+                        if math.hypot(nx - x, ny - y) <= snap:
+                            return nid
+            nid = len(nodes)
+            nodes.append((x, y))
+            buckets[(gx, gy)].append(nid)
+            return nid
+
+        for idx, s in enumerate(working):
+            u = get_node(s.sx, s.sy)
+            v = get_node(s.ex, s.ey)
+            if u == v:
+                continue
+            adj[u].append((idx, 0))
+            adj[v].append((idx, 1))
+
+        merged_indices: set[int] = set()
+        new_segs: list[Segment] = []
+        for nid, inc in adj.items():
+            if len(inc) != 2:
+                continue
+            (i1, e1), (i2, e2) = inc
+            if i1 == i2 or i1 in merged_indices or i2 in merged_indices:
+                continue
+            s1, s2 = working[i1], working[i2]
+            if abs(s1.width - s2.width) > width_tol_mm:
+                continue
+            # Far endpoints relative to shared vertex nid
+            p1x, p1y = (s1.ex, s1.ey) if e1 == 0 else (s1.sx, s1.sy)
+            p2x, p2y = (s2.ex, s2.ey) if e2 == 0 else (s2.sx, s2.sy)
+            nx, ny = nodes[nid]
+            v1x, v1y = p1x - nx, p1y - ny
+            v2x, v2y = p2x - nx, p2y - ny
+            l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+            if l1 <= 1e-9 or l2 <= 1e-9:
+                continue
+            # Opposing unit vectors from shared vertex => 180 deg straight line
+            dot = (v1x * v2x + v1y * v2y) / (l1 * l2)
+            if dot <= -cos_collinear:
+                merged_indices.add(i1)
+                merged_indices.add(i2)
+                new_segs.append(
+                    Segment(
+                        seg_id=s1.seg_id,
+                        net=s1.net,
+                        layer=s1.layer,
+                        sx=p1x,
+                        sy=p1y,
+                        ex=p2x,
+                        ey=p2y,
+                        width=0.5 * (s1.width + s2.width),
+                    )
+                )
+                changed = True
+
+        if changed:
+            for idx, s in enumerate(working):
+                if idx not in merged_indices:
+                    new_segs.append(s)
+            working = new_segs
+    return working
+
+
+def _is_clean_45_bevel_group(
+    group: list[Segment],
+    all_layer_segs: list[Segment],
+    snap: float,
+    angle_tol_deg: float,
+    thresh_fn,
+) -> bool:
+    """Return True if a short <=3-segment group is a clean 135-deg chamfer/bump flanked by long trunks."""
+    if len(group) > 3:
+        return False
+    group_ids = {id(s) for s in group}
+    long_segs = [s for s in all_layer_segs if id(s) not in group_ids and s.length >= thresh_fn(s)]
+    if not long_segs:
+        return False
+
+    # Check both terminal endpoints of the micro-group touch a long trunk segment
+    # AND join smoothly (135 deg or 180 deg, never 90 deg or acute).
+    terminals = _run_terminal_endpoints(group, snap)
+    if len(terminals) != 2:
+        return False
+    ang_tol = max(angle_tol_deg, 3.0)
+    for tx, ty in terminals:
+        group_seg = next(
+            (
+                s for s in group
+                if math.hypot(tx - s.sx, ty - s.sy) <= snap or math.hypot(tx - s.ex, ty - s.ey) <= snap
+            ),
+            None,
+        )
+        if group_seg is None:
+            return False
+        g_far = (group_seg.ex, group_seg.ey) if math.hypot(tx - group_seg.sx, ty - group_seg.sy) <= snap else (group_seg.sx, group_seg.sy)
+        gvx, gvy = g_far[0] - tx, g_far[1] - ty
+        gl = math.hypot(gvx, gvy)
+        if gl <= 1e-9:
+            return False
+        matched_smooth_trunk = False
+        for ls in long_segs:
+            if math.hypot(tx - ls.sx, ty - ls.sy) <= snap:
+                l_far = (ls.ex, ls.ey)
+            elif math.hypot(tx - ls.ex, ty - ls.ey) <= snap:
+                l_far = (ls.sx, ls.sy)
+            else:
+                continue
+            lvx, lvy = l_far[0] - tx, l_far[1] - ty
+            ll = math.hypot(lvx, lvy)
+            if ll <= 1e-9:
+                continue
+            dot = max(-1.0, min(1.0, (gvx * lvx + gvy * lvy) / (gl * ll)))
+            join_ang = math.degrees(math.acos(dot))
+            if abs(join_ang - 135.0) <= ang_tol or abs(join_ang - 180.0) <= ang_tol:
+                matched_smooth_trunk = True
+                break
+        if not matched_smooth_trunk:
+            return False
+
+    # Verify all internal bends in the group are smooth 135-deg bends with consistent turn sign
+    turn_signs: list[int] = []
+    for i in range(len(group)):
+        s1 = group[i]
+        for j in range(i + 1, len(group)):
+            s2 = group[j]
+            shared: tuple[float, float] | None = None
+            if math.hypot(s1.sx - s2.sx, s1.sy - s2.sy) <= snap:
+                shared, p1, p2 = (s1.sx, s1.sy), (s1.ex, s1.ey), (s2.ex, s2.ey)
+            elif math.hypot(s1.sx - s2.ex, s1.sy - s2.ey) <= snap:
+                shared, p1, p2 = (s1.sx, s1.sy), (s1.ex, s1.ey), (s2.sx, s2.sy)
+            elif math.hypot(s1.ex - s2.sx, s1.ey - s2.sy) <= snap:
+                shared, p1, p2 = (s1.ex, s1.ey), (s1.sx, s1.sy), (s2.ex, s2.ey)
+            elif math.hypot(s1.ex - s2.ex, s1.ey - s2.ey) <= snap:
+                shared, p1, p2 = (s1.ex, s1.ey), (s1.sx, s1.sy), (s2.sx, s2.sy)
+            else:
+                continue
+            v1x, v1y = p1[0] - shared[0], p1[1] - shared[1]
+            v2x, v2y = p2[0] - shared[0], p2[1] - shared[1]
+            l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+            if l1 <= 1e-9 or l2 <= 1e-9:
+                return False
+            dot = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+            ang = math.degrees(math.acos(dot))
+            if abs(ang - 135.0) > max(angle_tol_deg, 3.0):
+                return False
+            cross = v1x * v2y - v1y * v2x
+            if abs(cross) > 1e-9:
+                turn_signs.append(1 if cross > 0 else -1)
+
+    if len(turn_signs) >= 2 and len(set(turn_signs)) > 1:
+        return False
+    return True
+
+
+def check_micro_segment_staircase(
+    segments_by_net: dict[str, list[Segment]],
+    vias_by_net: dict[str, list[Via]],
+    pads_by_net: dict[str, list[Pad]],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+    min_run = max(2, config.micro_seg_run_len)
+
+    def _seg_thresh(s: Segment) -> float:
+        return max(config.micro_seg_min_mm, config.micro_seg_w_mult * s.width)
+
+    for net, net_segs in sorted(segments_by_net.items()):
+        if is_gnd_net(net):
+            continue
+        is_critical = is_high_speed_or_rf(net, diff_net_set)
+        net_pads = pads_by_net.get(net, [])
+        net_vias = vias_by_net.get(net, [])
+
+        by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in net_segs:
+            by_layer[s.layer].append(s)
+
+        for layer, raw_layer_segs in sorted(by_layer.items()):
+            layer_segs = _merge_collinear_segments(
+                raw_layer_segs, snap, config.angle_tol_deg, config.width_tol_mm
+            )
+            micros: list[Segment] = []
+            for s in layer_segs:
+                thresh = _seg_thresh(s)
+                if s.length >= thresh:
+                    continue
+                mx, my = 0.5 * (s.sx + s.ex), 0.5 * (s.sy + s.ey)
+                if _pt_near_pad(mx, my, layer, net_pads, config.pad_fanout_mm):
+                    continue
+                if _pt_near_any_via(mx, my, net_vias, config.pad_fanout_mm * 0.5):
+                    continue
+                micros.append(s)
+
+            if len(micros) < min_run:
+                continue
+
+            for group in _group_connected_segments(micros, snap):
+                if len(group) < min_run:
+                    continue
+                if _is_clean_45_bevel_group(
+                    group, layer_segs, snap, config.angle_tol_deg, _seg_thresh
+                ):
+                    continue
+                total_len = sum(s.length for s in group)
+                sev = "ERROR" if is_critical else "WARN"
+                findings.append(
+                    Finding(
+                        check="micro_segment_staircase",
+                        severity=sev,
+                        net=net,
+                        layer=layer,
+                        message=(
+                            f"Staircase/micro-segment run on net {net} layer {layer}: "
+                            f"{len(group)} consecutive segments (total {total_len:.2f} mm)"
+                        ),
+                        coords_mm=[
+                            _round_pt(group[0].sx, group[0].sy),
+                            _round_pt(group[-1].ex, group[-1].ey),
+                        ],
+                        details={
+                            "segment_count": len(group),
+                            "total_length_mm": round(total_len, 3),
+                            "segment_lengths_mm": [round(s.length, 3) for s in group],
+                            "segment_ids": [s.seg_id for s in group],
+                            "is_critical_net": is_critical,
+                        },
+                    )
+                )
+    return findings
+
+
+def check_same_net_overlap(
+    segments_by_net: dict[str, list[Segment]],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Detect non-identical same-net same-layer overlapping copper segments.
+
+    Runs across ALL nets including power and GND (only skips zero-length or
+    identical-ID artifacts). Classifies hits into:
+      - subsumed_narrow_under_wide (ERROR): narrow trace copper lies fully inside wide trace span
+      - collinear_duplicate        (ERROR): near-zero offset, equal width duplicate copper
+      - partial_parallel_overlap   (WARN):  overlapping copper edges side-by-side
+    """
+    findings: list[Finding] = []
+    cos_limit = math.cos(math.radians(config.overlap_angle_deg))
+    wtol = config.width_tol_mm
+
+    for net, raw_segs in sorted(segments_by_net.items()):
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in raw_segs:
+            if s.length > 1e-5:
+                segs_by_layer[s.layer].append(s)
+
+        for layer, segs in sorted(segs_by_layer.items()):
+            n = len(segs)
+            if n < 2:
+                continue
+
+            for i in range(n):
+                si = segs[i]
+                li = si.length
+                for j in range(i + 1, n):
+                    sj = segs[j]
+                    if si.seg_id == sj.seg_id:
+                        continue
+                    lj = sj.length
+
+                    # Use the longer segment as projection axis for stability
+                    if li >= lj:
+                        s_ref, l_ref, s_oth = si, li, sj
+                    else:
+                        s_ref, l_ref, s_oth = sj, lj, si
+
+                    w_wide = max(si.width, sj.width)
+                    w_narrow = min(si.width, sj.width)
+                    max_center = 0.5 * (w_wide + w_narrow)
+
+                    # Quick bounding-box reject
+                    if (
+                        max(si.sx, si.ex) + max_center < min(sj.sx, sj.ex) - EPS
+                        or max(sj.sx, sj.ex) + max_center < min(si.sx, si.ex) - EPS
+                        or max(si.sy, si.ey) + max_center < min(sj.sy, sj.ey) - EPS
+                        or max(sj.sy, sj.ey) + max_center < min(si.sy, si.ey) - EPS
+                    ):
+                        continue
+
+                    urx, ury = s_ref.dx / l_ref, s_ref.dy / l_ref
+                    uox, uoy = s_oth.dx / s_oth.length, s_oth.dy / s_oth.length
+
+                    # Near-parallel / collinear check (angle diff <= overlap_angle_deg)
+                    if abs(urx * uox + ury * uoy) < cos_limit:
+                        continue
+
+                    # Longitudinal overlap along reference segment axis
+                    p1 = (s_oth.sx - s_ref.sx) * urx + (s_oth.sy - s_ref.sy) * ury
+                    p2 = (s_oth.ex - s_ref.sx) * urx + (s_oth.ey - s_ref.sy) * ury
+                    ov_lo = max(0.0, min(p1, p2))
+                    ov_hi = min(l_ref, max(p1, p2))
+                    overlap = ov_hi - ov_lo
+                    if overlap <= EPS:
+                        continue
+                    if overlap < 0.2 and (w_narrow <= 0.0 or overlap < 1.0 * w_narrow):
+                        continue
+
+                    # Centerline distance measured at midpoint of overlap interval
+                    t_mid = 0.5 * (ov_lo + ov_hi)
+                    mx = s_ref.sx + t_mid * urx
+                    my = s_ref.sy + t_mid * ury
+                    d2, qx, qy, _ = _pt_to_seg_dist_sq(mx, my, s_oth)
+                    center_dist = math.sqrt(d2)
+
+                    if center_dist > max_center + EPS:
+                        continue
+
+                    # Classify overlap defect
+                    width_diff = w_wide - w_narrow
+                    if width_diff > wtol and (center_dist + 0.5 * w_narrow <= 0.5 * w_wide + EPS):
+                        kind = "subsumed_narrow_under_wide"
+                        sev = "ERROR"
+                    elif width_diff <= wtol and center_dist <= max(0.05, 0.25 * w_narrow):
+                        kind = "collinear_duplicate"
+                        sev = "ERROR"
+                    else:
+                        kind = "partial_parallel_overlap"
+                        sev = "WARN"
+
+                    mid_x = 0.5 * (mx + qx)
+                    mid_y = 0.5 * (my + qy)
+                    findings.append(
+                        Finding(
+                            check="same_net_overlap",
+                            severity=sev,
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"Same-net overlap ({kind}) on net {net} layer {layer}: "
+                                f"{si.seg_id} (w={si.width:.3f} mm) & {sj.seg_id} (w={sj.width:.3f} mm), "
+                                f"overlap={overlap:.2f} mm, center_dist={center_dist:.3f} mm"
+                            ),
+                            coords_mm=[_round_pt(mid_x, mid_y)],
+                            details={
+                                "kind": kind,
+                                "segment_ids": [si.seg_id, sj.seg_id],
+                                "w_wide_mm": round(w_wide, 4),
+                                "w_narrow_mm": round(w_narrow, 4),
+                                "overlap_mm": round(overlap, 3),
+                                "center_dist_mm": round(center_dist, 4),
+                                "max_center_dist_mm": round(max_center, 4),
+                            },
+                        )
+                    )
+
+    return findings
+
+
+def _split_segments_t_and_x(
+    segs: list[Segment],
+    tol: float,
+) -> list[tuple[Segment, str]]:
+    """Split same-net same-layer segments at both T-junctions and interior X-crossings.
+
+    Returns ``(sub_segment, original_seg_id)`` tuples so findings report original EDA IDs.
+    """
+    if len(segs) <= 1:
+        return [(s, s.seg_id) for s in segs]
+
+    tol2 = tol * tol
+    split_params: dict[int, list[float]] = defaultdict(list)
+
+    cell = max(tol * 20.0, 1.0)
+    grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+    bboxes: list[tuple[float, float, float, float]] = []
+    for idx, s in enumerate(segs):
+        x0 = min(s.sx, s.ex) - tol
+        x1 = max(s.sx, s.ex) + tol
+        y0 = min(s.sy, s.ey) - tol
+        y1 = max(s.sy, s.ey) + tol
+        bboxes.append((x0, y0, x1, y1))
+        for gx in range(int(math.floor(x0 / cell)), int(math.floor(x1 / cell)) + 1):
+            for gy in range(int(math.floor(y0 / cell)), int(math.floor(y1 / cell)) + 1):
+                grid[(gx, gy)].append(idx)
+
+    # Pass 1: T-junction splits (endpoint of one segment landing on interior of another)
+    for idx, s in enumerate(segs):
+        for px, py in ((s.sx, s.sy), (s.ex, s.ey)):
+            key = (int(math.floor(px / cell)), int(math.floor(py / cell)))
+            for other_idx in grid.get(key, ()):
+                if other_idx == idx:
+                    continue
+                other = segs[other_idx]
+                d2, _, _, t = _pt_to_seg_dist_sq(px, py, other)
+                if d2 <= tol2 and 0.0 < t < 1.0:
+                    if t * other.length > tol and (1.0 - t) * other.length > tol:
+                        split_params[other_idx].append(t)
+
+    # Pass 2: X-crossing splits (strict interior-to-interior intersection)
+    checked_pairs: set[tuple[int, int]] = set()
+    for bucket in grid.values():
+        if len(bucket) < 2:
+            continue
+        for i_pos in range(len(bucket)):
+            i = bucket[i_pos]
+            ax0, ay0, ax1, ay1 = bboxes[i]
+            s1 = segs[i]
+            for j_pos in range(i_pos + 1, len(bucket)):
+                j = bucket[j_pos]
+                pair = (i, j) if i < j else (j, i)
+                if pair in checked_pairs:
+                    continue
+                checked_pairs.add(pair)
+                bx0, by0, bx1, by1 = bboxes[j]
+                if ax1 < bx0 or bx1 < ax0 or ay1 < by0 or by1 < ay0:
+                    continue
+                s2 = segs[j]
+                denom = s1.dx * s2.dy - s1.dy * s2.dx
+                if abs(denom) <= 1e-9:
+                    continue
+                rx = s2.sx - s1.sx
+                ry = s2.sy - s1.sy
+                t1 = (rx * s2.dy - ry * s2.dx) / denom
+                t2 = (rx * s1.dy - ry * s1.dx) / denom
+                if 0.0 < t1 < 1.0 and 0.0 < t2 < 1.0:
+                    if (
+                        t1 * s1.length > tol
+                        and (1.0 - t1) * s1.length > tol
+                        and t2 * s2.length > tol
+                        and (1.0 - t2) * s2.length > tol
+                    ):
+                        split_params[i].append(t1)
+                        split_params[j].append(t2)
+
+    if not split_params:
+        return [(s, s.seg_id) for s in segs]
+
+    out: list[tuple[Segment, str]] = []
+    for idx, s in enumerate(segs):
+        ts = split_params.get(idx)
+        if not ts:
+            out.append((s, s.seg_id))
+            continue
+        dedup_ts: list[float] = []
+        for t in sorted(ts):
+            if not dedup_ts or (t - dedup_ts[-1]) * s.length > tol:
+                dedup_ts.append(t)
+        prev_t = 0.0
+        for sub_i, t in enumerate(dedup_ts + [1.0]):
+            x1 = s.sx + prev_t * s.dx
+            y1 = s.sy + prev_t * s.dy
+            x2 = s.sx + t * s.dx
+            y2 = s.sy + t * s.dy
+            if math.hypot(x2 - x1, y2 - y1) > 1e-4:
+                out.append(
+                    (
+                        Segment(
+                            seg_id=f"{s.seg_id}_p{sub_i}",
+                            net=s.net,
+                            layer=s.layer,
+                            sx=x1,
+                            sy=y1,
+                            ex=x2,
+                            ey=y2,
+                            width=s.width,
+                        ),
+                        s.seg_id,
+                    )
+                )
+            prev_t = t
+    return out
+
+
+def _is_dangling_stub_exempt_net(net: str, config: CheckConfig) -> bool:
+    if RF_ANTENNA_STUB_EXEMPT_RE.search(net):
+        return True
+    for pat in config.dangling_stub_exempt_patterns:
+        if fnmatch.fnmatch(net.lower(), pat.lower()):
+            return True
+    return False
+
+
+def _node_anchor_type(
+    x: float,
+    y: float,
+    seg_w: float,
+    layer: str,
+    net_pads: list[Pad],
+    net_vias: list[Via],
+    net_pours: list[Pour],
+    snap: float,
+) -> str | None:
+    """Return anchor kind ('pad', 'via', 'pour') if (x, y) on `layer` terminates legally."""
+    tol = max(snap, seg_w * 0.5, 0.05)
+    for p in net_pads:
+        if not p.is_through_hole and p.layer != layer:
+            continue
+        default_half = 0.25 if (p.width <= 0.0 and p.height <= 0.0) else 0.15
+        rx = max(p.width * 0.5, default_half) + tol
+        ry = max(p.height * 0.5, default_half) + tol
+        if abs(x - p.x) <= rx and abs(y - p.y) <= ry:
+            return "pad"
+    for v in net_vias:
+        r = max(v.diameter * 0.5, 0.15) + tol
+        if math.hypot(x - v.x, y - v.y) <= r:
+            return "via"
+    if net_pours and _pt_in_same_net_pour(x, y, layer, net_pours, tol):
+        return "pour"
+    return None
+
+
+def check_dangling_trace_stub(
+    segments_by_net: dict[str, list[Segment]],
+    vias_by_net: dict[str, list[Via]],
+    pads_by_net: dict[str, list[Pad]],
+    pours: list[Pour],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Detect dead-end dangling trace stubs (T/X-junction overshoots and unanchored ends)."""
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+    split_tol = max(snap, 0.025)
+
+    pours_by_net: dict[str, list[Pour]] = defaultdict(list)
+    for pr in pours:
+        pours_by_net[pr.net].append(pr)
+
+    has_board_anchors = bool(
+        any(pads_by_net.values()) or any(vias_by_net.values()) or pours
+    )
+    geometryless_pour_layers = {
+        pr.layer for pr in pours if pr.polygon is None and pr.bbox is None
+    }
+    geometryless_pour_nets = {
+        pr.net for pr in pours if pr.polygon is None and pr.bbox is None
+    }
+    net_classes = _manifest_net_classes(config)
+
+    for net, net_segs in sorted(segments_by_net.items()):
+        if not net_segs or _is_dangling_stub_exempt_net(net, config):
+            continue
+
+        is_crit = is_high_speed_or_rf(net, diff_net_set)
+        is_pwr_or_gnd = is_gnd_net(net, net_classes.get("gnd")) or is_power_net(
+            net, config.power_net_patterns, net_classes.get("signal")
+        )
+        net_pads = pads_by_net.get(net, [])
+        net_vias = vias_by_net.get(net, [])
+        net_pours = pours_by_net.get(net, [])
+
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in net_segs:
+            if s.length > 1e-4:
+                segs_by_layer[s.layer].append(s)
+
+        for layer, layer_segs in sorted(segs_by_layer.items()):
+            split_items = _split_segments_t_and_x(layer_segs, split_tol)
+            if not split_items:
+                continue
+
+            # Cluster endpoints into graph nodes
+            nodes: list[tuple[float, float]] = []
+            node_max_w: list[float] = []
+            buckets: dict[tuple[int, int], list[int]] = defaultdict(list)
+            adj: dict[int, list[tuple[int, int, Segment, str]]] = defaultdict(list)
+
+            def get_node(x: float, y: float, w: float) -> int:
+                gx = int(round(x / snap))
+                gy = int(round(y / snap))
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for nid in buckets.get((gx + dx, gy + dy), ()):
+                            nx, ny = nodes[nid]
+                            if math.hypot(nx - x, ny - y) <= snap:
+                                if w > node_max_w[nid]:
+                                    node_max_w[nid] = w
+                                return nid
+                nid = len(nodes)
+                nodes.append((x, y))
+                node_max_w.append(w)
+                buckets[(gx, gy)].append(nid)
+                return nid
+
+            for eid, (seg, orig_id) in enumerate(split_items):
+                u = get_node(seg.sx, seg.sy, seg.width)
+                v = get_node(seg.ex, seg.ey, seg.width)
+                if u == v:
+                    continue
+                adj[u].append((v, eid, seg, orig_id))
+                adj[v].append((u, eid, seg, orig_id))
+
+            # Precompute anchor status per node
+            anchors: list[str | None] = [
+                _node_anchor_type(
+                    nodes[nid][0],
+                    nodes[nid][1],
+                    node_max_w[nid],
+                    layer,
+                    net_pads,
+                    net_vias,
+                    net_pours,
+                    snap,
+                )
+                for nid in range(len(nodes))
+            ]
+
+            visited_eids: set[int] = set()
+            for tip_nid in range(len(nodes)):
+                if len(adj[tip_nid]) != 1:
+                    continue
+                if anchors[tip_nid] is not None:
+                    continue
+                _, first_eid, _, _ = adj[tip_nid][0]
+                if first_eid in visited_eids:
+                    continue
+
+                # Walk back along degree-2 chain until hitting a junction, anchor, or other end
+                cur = tip_nid
+                prev_eid = -1
+                stub_len = 0.0
+                orig_ids: list[str] = []
+                seen_orig: set[str] = set()
+                chain_eids: list[int] = []
+                stopped_at = "floating"
+                root_nid = tip_nid
+
+                while True:
+                    next_edge = None
+                    for nxt, eid, seg, orig_id in adj[cur]:
+                        if eid == prev_eid:
+                            continue
+                        next_edge = (nxt, eid, seg, orig_id)
+                        break
+                    if next_edge is None:
+                        stopped_at = "floating"
+                        root_nid = cur
+                        break
+
+                    nxt, eid, seg, orig_id = next_edge
+                    if eid in visited_eids:
+                        stopped_at = "junction"
+                        root_nid = cur
+                        break
+                    chain_eids.append(eid)
+                    visited_eids.add(eid)
+                    stub_len += seg.length
+                    if orig_id not in seen_orig:
+                        seen_orig.add(orig_id)
+                        orig_ids.append(orig_id)
+
+                    root_nid = nxt
+                    if anchors[nxt] is not None:
+                        stopped_at = f"anchor_{anchors[nxt]}"
+                        break
+                    deg_nxt = len(adj[nxt])
+                    if deg_nxt >= 3:
+                        stopped_at = "junction"
+                        break
+                    if deg_nxt == 1:
+                        stopped_at = "floating"
+                        break
+                    cur = nxt
+                    prev_eid = eid
+
+                # In tracks-only boards (no pads/vias/pours), only report provable T/X-junction stubs
+                if not has_board_anchors and stopped_at == "floating":
+                    continue
+                if stub_len < config.dangling_stub_min_warn_mm:
+                    continue
+
+                if stopped_at == "junction":
+                    kind = "dangling_branch_stub"
+                elif stopped_at.startswith("anchor_"):
+                    kind = "dangling_end_stub"
+                else:
+                    kind = "floating_isolated_trace"
+
+                possible_unexported_pour = (
+                    is_pwr_or_gnd
+                    and not is_crit
+                    and stopped_at != "floating"
+                    and (layer in geometryless_pour_layers or net in geometryless_pour_nets)
+                    and not any(pr.layer == layer for pr in net_pours)
+                )
+                if is_crit:
+                    sev = "ERROR" if stub_len > config.dangling_stub_hs_error_mm else "WARN"
+                    threshold = config.dangling_stub_hs_error_mm
+                elif possible_unexported_pour:
+                    sev = "WARN"
+                    threshold = config.dangling_stub_normal_error_mm
+                else:
+                    sev = "ERROR" if stub_len >= config.dangling_stub_normal_error_mm else "WARN"
+                    threshold = config.dangling_stub_normal_error_mm
+
+                tx, ty = nodes[tip_nid]
+                rx, ry = nodes[root_nid]
+                details_obj: dict[str, Any] = {
+                    "kind": kind,
+                    "stub_length_mm": round(stub_len, 4),
+                    "tip_mm": _round_pt(tx, ty),
+                    "root_mm": _round_pt(rx, ry),
+                    "stopped_at": stopped_at,
+                    "is_critical_net": is_crit,
+                    "error_threshold_mm": threshold,
+                    "segment_ids": orig_ids,
+                }
+                if possible_unexported_pour:
+                    details_obj["possible_unexported_pour_anchor"] = True
+                findings.append(
+                    Finding(
+                        check="dangling_trace_stub",
+                        severity=sev,
+                        net=net,
+                        layer=layer,
+                        message=(
+                            f"Dangling trace stub ({kind}) on net {net} layer {layer}: "
+                            f"length={stub_len:.2f} mm, dead-end tip at ({tx:.2f}, {ty:.2f}) mm "
+                            f"(root at ({rx:.2f}, {ry:.2f}) mm, {len(orig_ids)} seg(s))"
+                        ),
+                        coords_mm=[_round_pt(tx, ty), _round_pt(rx, ry)],
+                        details=details_obj,
+                    )
+                )
+
+    return findings
