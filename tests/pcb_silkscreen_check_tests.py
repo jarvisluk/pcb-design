@@ -196,6 +196,68 @@ class PcbSilkscreenCheckTests(unittest.TestCase):
         self.assertEqual(body_hits[0]["details"]["target_component"], "R1")
         self.assertGreater(body_hits[0]["details"]["intrusion_len_mm"], 1.0)
 
+    def test_silk_inside_inner_cutout_errors(self):
+        board = {
+            "units": "mm",
+            "board_outline": [[0, 0], [80, 0], [80, 50], [0, 50]],
+            "cutouts": [
+                {"id": "battery_cutout", "polygon": [[15.6, 15.6], [47.6, 15.6], [47.6, 37.6], [15.6, 37.6]]},
+            ],
+            "silk_texts": [
+                {"id": "d_in", "text": "VD2", "layer": "TOP", "x": 30.0, "y": 25.0, "height": 1.0, "strokeWidth": 0.15},
+            ],
+        }
+        report = sc.run_audit(board, sc.CheckConfig(enabled_checks=("silk_to_edge",)))
+        self.assertFalse(report["summary"]["passed"])
+        self.assertEqual(report["stats"]["cutouts"], 1)
+        self.assertEqual(report["summary"]["by_check"]["silk_to_edge"]["ERROR"], 1)
+        f = report["findings"][0]
+        self.assertEqual(f["element"], "VD2")
+        self.assertTrue(f["details"]["cutout"])
+        self.assertTrue(f["details"]["inside_cutout"])
+        self.assertTrue(f["details"]["clipped_or_outside"])
+
+    def test_silk_near_inner_cutout_edge_errors(self):
+        # Text height=1.0 -> half_h=0.5. Cutout top edge at y=30.0.
+        # Placing center at y=30.60 leaves bottom edge at 30.10 (gap 0.10 mm < 0.20 mm).
+        board = {
+            "units": "mm",
+            "board_outline": [[0, 0], [80, 0], [80, 50], [0, 50]],
+            "cutouts": [
+                {"x": 20.0, "y": 10.0, "width": 20.0, "height": 20.0},
+            ],
+            "silk_texts": [
+                {"id": "d_near", "text": "R1", "layer": "TOP", "x": 30.0, "y": 30.60, "height": 1.0, "strokeWidth": 0.15},
+            ],
+        }
+        report = sc.run_audit(board, sc.CheckConfig(enabled_checks=("silk_to_edge",)))
+        self.assertFalse(report["summary"]["passed"])
+        self.assertEqual(report["summary"]["by_check"]["silk_to_edge"]["ERROR"], 1)
+        f = report["findings"][0]
+        self.assertEqual(f["element"], "R1")
+        self.assertTrue(f["details"]["cutout"])
+        self.assertFalse(f["details"]["inside_cutout"])
+        self.assertFalse(f["details"]["clipped_or_outside"])
+        self.assertLess(f["details"]["edge_dist_mm"], 0.20)
+
+    def test_silk_cleanly_outside_inner_cutout_passes(self):
+        # Text height=1.0 -> half_h=0.5. Cutout top edge at y=30.0.
+        # Placing center at y=31.0 leaves bottom edge at 30.50 (gap 0.50 mm >= 0.20 mm).
+        board = {
+            "units": "mm",
+            "board_outline": [[0, 0], [80, 0], [80, 50], [0, 50]],
+            "cutouts": [
+                [[20.0, 10.0], [40.0, 10.0], [40.0, 30.0], [20.0, 30.0]],
+            ],
+            "silk_texts": [
+                {"id": "d_ok", "text": "C1", "layer": "TOP", "x": 30.0, "y": 31.0, "height": 1.0, "strokeWidth": 0.15},
+            ],
+        }
+        report = sc.run_audit(board, sc.CheckConfig(enabled_checks=("silk_to_edge",)))
+        self.assertTrue(report["summary"]["passed"])
+        self.assertEqual(report["summary"]["totals"]["ERROR"], 0)
+        self.assertEqual(len(report["findings"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

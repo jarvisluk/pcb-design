@@ -624,6 +624,86 @@ def _parse_outline(raw: dict[str, Any], scale: float) -> tuple[list[OutlineSeg],
     return segs, polygons
 
 
+def _parse_cutouts(raw: dict[str, Any], scale: float) -> tuple[list[OutlineSeg], list[list[tuple[float, float]]]]:
+    """Parse inner PCB cutouts / milled windows from JSON.
+
+    Supports keys: cutouts, slots, board_cutouts, boardCutouts.
+    Supports item formats:
+      - {"polygon"|"points"|"vertices": [[x, y], ...]}
+      - {"polygons": [[[x, y], ...], ...]}
+      - {"minX", "minY", "maxX", "maxY"}
+      - {"x", "y", "width", "height"}
+      - {"bbox": [x0, y0, x1, y1]}
+      - [[x, y], ...] or [{"x": ..., "y": ...}, ...]
+    """
+    segs: list[OutlineSeg] = []
+    polygons: list[list[tuple[float, float]]] = []
+
+    def add_poly(pts_raw: list[Any]) -> None:
+        pts: list[tuple[float, float]] = []
+        for p in pts_raw:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                pts.append((_to_float(p[0]) * scale, _to_float(p[1]) * scale))
+            elif isinstance(p, dict) and ("x" in p and "y" in p):
+                pts.append((_to_float(p["x"]) * scale, _to_float(p["y"]) * scale))
+        if len(pts) >= 3:
+            if math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-4:
+                pts = pts[:-1]
+            if len(pts) >= 3:
+                polygons.append(pts)
+                for i in range(len(pts)):
+                    x1, y1 = pts[i]
+                    x2, y2 = pts[(i + 1) % len(pts)]
+                    if math.hypot(x2 - x1, y2 - y1) > 1e-5:
+                        segs.append(OutlineSeg(x1, y1, x2, y2))
+
+    def add_rect(x0: float, y0: float, x1: float, y1: float) -> None:
+        if abs(x1 - x0) <= 1e-5 or abs(y1 - y0) <= 1e-5:
+            return
+        pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        add_poly(pts)
+
+    for key in ("cutouts", "slots", "board_cutouts", "boardCutouts"):
+        for item in _unwrap_list(raw.get(key)):
+            if isinstance(item, dict):
+                added = False
+                for pk in ("polygon", "points", "vertices"):
+                    pts_raw = item.get(pk)
+                    if isinstance(pts_raw, list) and len(pts_raw) >= 3:
+                        add_poly(pts_raw)
+                        added = True
+                        break
+                if not added:
+                    for poly in _unwrap_list(item.get("polygons")):
+                        if isinstance(poly, list) and len(poly) >= 3:
+                            add_poly(poly)
+                            added = True
+                if not added:
+                    if "minX" in item and "maxX" in item and "minY" in item and "maxY" in item:
+                        add_rect(
+                            _to_float(item["minX"]) * scale,
+                            _to_float(item["minY"]) * scale,
+                            _to_float(item["maxX"]) * scale,
+                            _to_float(item["maxY"]) * scale,
+                        )
+                    elif "width" in item and "height" in item:
+                        x0 = _to_float(item.get("x"), 0.0) * scale
+                        y0 = _to_float(item.get("y"), 0.0) * scale
+                        add_rect(
+                            x0,
+                            y0,
+                            x0 + _to_float(item["width"]) * scale,
+                            y0 + _to_float(item["height"]) * scale,
+                        )
+                    elif isinstance(item.get("bbox"), list) and len(item["bbox"]) == 4:
+                        x0, y0, x1, y1 = (_to_float(v) * scale for v in item["bbox"])
+                        add_rect(x0, y0, x1, y1)
+            elif isinstance(item, list) and len(item) >= 3:
+                add_poly(item)
+
+    return segs, polygons
+
+
 def _chain_segments_to_polygons(segs: list[OutlineSeg], tol: float = 0.05) -> list[list[tuple[float, float]]]:
     remaining = list(segs)
     polys: list[list[tuple[float, float]]] = []
@@ -1258,81 +1338,166 @@ def check_silk_to_edge(
     outline_segs: list[OutlineSeg],
     outline_polys: list[list[tuple[float, float]]],
     config: CheckConfig,
+    cutout_segs: list[OutlineSeg] | None = None,
+    cutout_polys: list[list[tuple[float, float]]] | None = None,
 ) -> list[Finding]:
-    if not outline_segs:
+    c_segs = cutout_segs or []
+    c_polys = cutout_polys or []
+    if not outline_segs and not c_segs and not c_polys:
         return []
     findings: list[Finding] = []
     clr = max(config.edge_clearance_mm, 0.0)
 
+    def _pt_in_any_cutout(px: float, py: float) -> bool:
+        return any(_pt_in_polygon(px, py, cp) for cp in c_polys)
+
     for t in texts:
         corners = t.obb.corners()
-        outside = any(not _pt_inside_board(cx, cy, outline_polys, outline_segs) for cx, cy in corners)
-        min_d = math.inf
-        for s in outline_segs:
-            d = _seg_to_obb_dist(s.sx, s.sy, s.ex, s.ey, t.obb)
-            if d < min_d:
-                min_d = d
-            if min_d <= 0.0:
-                break
-        if outside or min_d < clr - EPS:
-            clipped = outside or min_d <= EPS
-            findings.append(
-                Finding(
-                    check="silk_to_edge",
-                    severity="ERROR",
-                    layer=t.layer,
-                    element=t.text,
-                    message=(
-                        f"Silkscreen text '{t.text}' ({t.text_id}) on {t.layer} "
-                        f"{'clipped by / outside board edge' if clipped else f'too close to board edge ({min_d:.3f} mm < {clr:.2f} mm)'}"
-                    ),
-                    coords_mm=[_round_pt(t.obb.cx, t.obb.cy)],
-                    details={
-                        "silk_type": "text",
-                        "text": t.text,
-                        "text_id": t.text_id,
-                        "edge_dist_mm": round(min_d, 4),
-                        "threshold_mm": clr,
-                        "clipped_or_outside": clipped,
-                    },
+        if outline_segs:
+            outside = any(not _pt_inside_board(cx, cy, outline_polys, outline_segs) for cx, cy in corners)
+            min_d = math.inf
+            for s in outline_segs:
+                d = _seg_to_obb_dist(s.sx, s.sy, s.ex, s.ey, t.obb)
+                if d < min_d:
+                    min_d = d
+                if min_d <= 0.0:
+                    break
+            if outside or min_d < clr - EPS:
+                clipped = outside or min_d <= EPS
+                findings.append(
+                    Finding(
+                        check="silk_to_edge",
+                        severity="ERROR",
+                        layer=t.layer,
+                        element=t.text,
+                        message=(
+                            f"Silkscreen text '{t.text}' ({t.text_id}) on {t.layer} "
+                            f"{'clipped by / outside board edge' if clipped else f'too close to board edge ({min_d:.3f} mm < {clr:.2f} mm)'}"
+                        ),
+                        coords_mm=[_round_pt(t.obb.cx, t.obb.cy)],
+                        details={
+                            "silk_type": "text",
+                            "text": t.text,
+                            "text_id": t.text_id,
+                            "edge_dist_mm": round(min_d, 4),
+                            "threshold_mm": clr,
+                            "clipped_or_outside": clipped,
+                        },
+                    )
                 )
+
+        if c_polys or c_segs:
+            in_cutout = _pt_in_any_cutout(t.obb.cx, t.obb.cy) or any(
+                _pt_in_any_cutout(cx, cy) for cx, cy in corners
             )
+            c_min_d = math.inf
+            for s in c_segs:
+                d = _seg_to_obb_dist(s.sx, s.sy, s.ex, s.ey, t.obb)
+                if d < c_min_d:
+                    c_min_d = d
+                if c_min_d <= 0.0:
+                    break
+            if in_cutout or c_min_d < clr - EPS:
+                clipped = in_cutout or c_min_d <= EPS
+                findings.append(
+                    Finding(
+                        check="silk_to_edge",
+                        severity="ERROR",
+                        layer=t.layer,
+                        element=t.text,
+                        message=(
+                            f"Silkscreen text '{t.text}' ({t.text_id}) on {t.layer} "
+                            f"{'inside / crosses inner PCB cutout' if clipped else f'too close to inner PCB cutout ({c_min_d:.3f} mm < {clr:.2f} mm)'}"
+                        ),
+                        coords_mm=[_round_pt(t.obb.cx, t.obb.cy)],
+                        details={
+                            "silk_type": "text",
+                            "text": t.text,
+                            "text_id": t.text_id,
+                            "edge_dist_mm": 0.0 if in_cutout else round(c_min_d, 4),
+                            "threshold_mm": clr,
+                            "clipped_or_outside": clipped,
+                            "cutout": True,
+                            "inside_cutout": in_cutout,
+                        },
+                    )
+                )
 
     for ln in silk_lines:
         half_lw = ln.width * 0.5
-        outside = (
-            not _pt_inside_board(ln.sx, ln.sy, outline_polys, outline_segs)
-            or not _pt_inside_board(ln.ex, ln.ey, outline_polys, outline_segs)
-        )
-        min_d = math.inf
-        for s in outline_segs:
-            d = _seg_to_seg_dist(ln.sx, ln.sy, ln.ex, ln.ey, s.sx, s.sy, s.ex, s.ey) - half_lw
-            if d < min_d:
-                min_d = d
-            if min_d <= 0.0:
-                break
-        if outside or min_d < clr - EPS:
-            clipped = outside or min_d <= EPS
-            findings.append(
-                Finding(
-                    check="silk_to_edge",
-                    severity="ERROR",
-                    layer=ln.layer,
-                    element=ln.line_id,
-                    message=(
-                        f"Silkscreen line {ln.line_id} on {ln.layer} "
-                        f"{'clipped by / outside board edge' if clipped else f'too close to board edge ({min_d:.3f} mm < {clr:.2f} mm)'}"
-                    ),
-                    coords_mm=[_round_pt(0.5 * (ln.sx + ln.ex), 0.5 * (ln.sy + ln.ey))],
-                    details={
-                        "silk_type": "line",
-                        "line_id": ln.line_id,
-                        "edge_dist_mm": round(min_d, 4),
-                        "threshold_mm": clr,
-                        "clipped_or_outside": clipped,
-                    },
-                )
+        if outline_segs:
+            outside = (
+                not _pt_inside_board(ln.sx, ln.sy, outline_polys, outline_segs)
+                or not _pt_inside_board(ln.ex, ln.ey, outline_polys, outline_segs)
             )
+            min_d = math.inf
+            for s in outline_segs:
+                d = _seg_to_seg_dist(ln.sx, ln.sy, ln.ex, ln.ey, s.sx, s.sy, s.ex, s.ey) - half_lw
+                if d < min_d:
+                    min_d = d
+                if min_d <= 0.0:
+                    break
+            if outside or min_d < clr - EPS:
+                clipped = outside or min_d <= EPS
+                findings.append(
+                    Finding(
+                        check="silk_to_edge",
+                        severity="ERROR",
+                        layer=ln.layer,
+                        element=ln.line_id,
+                        message=(
+                            f"Silkscreen line {ln.line_id} on {ln.layer} "
+                            f"{'clipped by / outside board edge' if clipped else f'too close to board edge ({min_d:.3f} mm < {clr:.2f} mm)'}"
+                        ),
+                        coords_mm=[_round_pt(0.5 * (ln.sx + ln.ex), 0.5 * (ln.sy + ln.ey))],
+                        details={
+                            "silk_type": "line",
+                            "line_id": ln.line_id,
+                            "edge_dist_mm": round(min_d, 4),
+                            "threshold_mm": clr,
+                            "clipped_or_outside": clipped,
+                        },
+                    )
+                )
+
+        if c_polys or c_segs:
+            mx, my = 0.5 * (ln.sx + ln.ex), 0.5 * (ln.sy + ln.ey)
+            in_cutout = (
+                _pt_in_any_cutout(ln.sx, ln.sy)
+                or _pt_in_any_cutout(ln.ex, ln.ey)
+                or _pt_in_any_cutout(mx, my)
+            )
+            c_min_d = math.inf
+            for s in c_segs:
+                d = _seg_to_seg_dist(ln.sx, ln.sy, ln.ex, ln.ey, s.sx, s.sy, s.ex, s.ey) - half_lw
+                if d < c_min_d:
+                    c_min_d = d
+                if c_min_d <= 0.0:
+                    break
+            if in_cutout or c_min_d < clr - EPS:
+                clipped = in_cutout or c_min_d <= EPS
+                findings.append(
+                    Finding(
+                        check="silk_to_edge",
+                        severity="ERROR",
+                        layer=ln.layer,
+                        element=ln.line_id,
+                        message=(
+                            f"Silkscreen line {ln.line_id} on {ln.layer} "
+                            f"{'inside / crosses inner PCB cutout' if clipped else f'too close to inner PCB cutout ({c_min_d:.3f} mm < {clr:.2f} mm)'}"
+                        ),
+                        coords_mm=[_round_pt(mx, my)],
+                        details={
+                            "silk_type": "line",
+                            "line_id": ln.line_id,
+                            "edge_dist_mm": 0.0 if in_cutout else round(c_min_d, 4),
+                            "threshold_mm": clr,
+                            "clipped_or_outside": clipped,
+                            "cutout": True,
+                            "inside_cutout": in_cutout,
+                        },
+                    )
+                )
 
     return findings
 
@@ -1883,6 +2048,7 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
     cfg = config or CheckConfig()
     texts, silk_lines, pads, vias, holes, outline_segs, outline_polys, units = parse_board(raw, cfg)
     scale = MIL_TO_MM if units == "mil" else 1.0
+    cutout_segs, cutout_polys = _parse_cutouts(raw, scale)
     components = _extract_components(raw, pads, scale)
 
     findings: list[Finding] = []
@@ -1895,7 +2061,17 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
     if "silk_to_hole" in enabled:
         findings.extend(check_silk_to_hole(texts, silk_lines, vias, holes, cfg))
     if "silk_to_edge" in enabled:
-        findings.extend(check_silk_to_edge(texts, silk_lines, outline_segs, outline_polys, cfg))
+        findings.extend(
+            check_silk_to_edge(
+                texts,
+                silk_lines,
+                outline_segs,
+                outline_polys,
+                cfg,
+                cutout_segs=cutout_segs,
+                cutout_polys=cutout_polys,
+            )
+        )
     if "silk_dfm" in enabled:
         findings.extend(check_silk_dfm(texts, silk_lines, cfg))
     if "silkscreen_owner_distance" in enabled or "silkscreen_owner_ambiguity" in enabled:
@@ -1930,6 +2106,7 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
             "vias": len(vias),
             "holes": len(holes),
             "outline_segments": len(outline_segs),
+            "cutouts": len(cutout_polys),
         },
         "summary": {
             "totals": totals,
