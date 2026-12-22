@@ -262,6 +262,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--via-fanout-min-neighbors", type=int, default=2, help="Min other vias within crowd radius to qualify as dense via field (default 2)")
     p.add_argument("--via-neckdown-min-ratio", type=float, default=0.75, help="Min width/nominal ratio allowed for via_fanout_neckdown exemption (default 0.75)")
     p.add_argument("--teardrop-max-len-mm", type=float, default=0.8, help="Max short pad/via widening teardrop step length to exempt (0 disables; default 0.8 mm)")
+    p.add_argument("--teardrop-max-ratio", type=float, default=2.0, help="Max width/nominal ratio allowed for teardrop_step exemption (0 disables; default 2.0)")
     p.add_argument("--overlap-angle-deg", type=float, default=5.0, help="Max angle difference for same_net_overlap near-parallel detection (default 5.0 deg)")
     p.add_argument("--width-tol-mm", type=float, default=0.02)
     p.add_argument("--strict-width", action="store_true")
@@ -495,6 +496,7 @@ def main(argv: list[str] | None = None) -> int:
         via_fanout_min_neighbors=args.via_fanout_min_neighbors,
         via_neckdown_min_ratio=args.via_neckdown_min_ratio,
         teardrop_max_len_mm=args.teardrop_max_len_mm,
+        teardrop_max_ratio=args.teardrop_max_ratio,
         overlap_angle_deg=args.overlap_angle_deg,
         width_tol_mm=args.width_tol_mm,
         strict_width=args.strict_width,

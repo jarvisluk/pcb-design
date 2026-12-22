@@ -158,6 +158,7 @@ def format_root_cause_groups(
         return []
     counts: Counter[tuple[str, str]] = Counter()
     err_counts: Counter[tuple[str, str]] = Counter()
+    warn_counts: Counter[tuple[str, str]] = Counter()
     for f in findings:
         chk = str(f.get("check") or "unknown")
         details = f.get("details") if isinstance(f.get("details"), dict) else {}
@@ -168,14 +169,28 @@ def format_root_cause_groups(
             key_val = "(none)"
         pair = (chk, key_val)
         counts[pair] += 1
-        if str(f.get("severity", "")).upper() == "ERROR":
+        sev = str(f.get("severity", "")).upper()
+        if sev == "ERROR":
             err_counts[pair] += 1
+        elif sev == "WARN":
+            warn_counts[pair] += 1
 
-    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0][0], kv[0][1]))[:top_k]
+    ranked = sorted(
+        counts.items(),
+        key=lambda kv: (
+            0 if err_counts.get(kv[0], 0) > 0 else (1 if warn_counts.get(kv[0], 0) > 0 else 2),
+            -err_counts.get(kv[0], 0),
+            -warn_counts.get(kv[0], 0),
+            -kv[1],
+            kv[0][0],
+            kv[0][1],
+        ),
+    )[:top_k]
     lines = [f"Top root-cause groups by (check, {primary_key}) [top {len(ranked)} of {len(counts)}]:"]
     for (chk, key_val), cnt in ranked:
         ec = err_counts.get((chk, key_val), 0)
-        lines.append(f"  - [{chk}] {primary_key}={key_val}: {cnt} (ERROR={ec})")
+        wc = warn_counts.get((chk, key_val), 0)
+        lines.append(f"  - [{chk}] {primary_key}={key_val}: {cnt} (ERROR={ec}, WARN={wc})")
     return lines
 
 

@@ -1426,9 +1426,28 @@ class PcbGeomCheckTests(unittest.TestCase):
         self.assertEqual(by_net["RF_FEED"]["severity"], "ERROR")
 
     def test_power_net_re_matches_bat_vcc_suffixes(self) -> None:
-        for net in ("BAT", "BAT+", "BAT-", "BATT", "VBAT", "VCC5V", "VCC3.3V", "3.3V", "+5V", "LF_AMP_PWR", "SYS_VDD"):
+        for net in (
+            "BAT",
+            "BAT+",
+            "BAT-",
+            "BATT",
+            "VBAT",
+            "VCC5V",
+            "VCC3.3V",
+            "3.3V",
+            "+5V",
+            "LF_AMP_PWR",
+            "SYS_VDD",
+            "MIXVIN",
+            "LDOVIN",
+            "DCVIN",
+            "MAINVCC",
+            "USBVBUS",
+            "REGVOUT",
+            "AUXVSYS",
+        ):
             self.assertTrue(gc.is_power_net(net, []), f"expected power net: {net}")
-        for net in ("KEY_A", "LED1", "SPI_MOSI", "USB_DP", "COIL_A", "BLE_ANT", "DEC4_6"):
+        for net in ("KEY_A", "LED1", "SPI_MOSI", "USB_DP", "COIL_A", "BLE_ANT", "DEC4_6", "PROVING"):
             self.assertFalse(gc.is_power_net(net, []), f"expected non-power net: {net}")
 
         # BAT width drop must now be classified as power ERROR (not signal WARN)
@@ -1444,6 +1463,38 @@ class PcbGeomCheckTests(unittest.TestCase):
         report = gc.run_audit(board, gc.CheckConfig(enabled_checks=("trace_width_uniformity",)))
         self.assertEqual(report["summary"]["totals"]["ERROR"], 1)
         self.assertEqual(report["findings"][0]["details"]["net_class"], "power")
+
+        # MIXVIN abrupt width jump (0.152 mm -> 0.500 mm) must be power ERROR with width_ratio
+        mixvin_board = {
+            "units": "mm",
+            "tracks": [
+                _seg("m1", "MIXVIN", 1, 0.0, 0.0, 9.0, 0.0, 0.152),
+                _seg("m2", "MIXVIN", 1, 9.0, 0.0, 10.8, 0.0, 0.500),
+            ],
+            "vias": [],
+            "pads": [_pad("p_u3", "MIXVIN", 1, 10.8, 0.0, 0.6, 0.6)],
+        }
+        r_mix = gc.run_audit(mixvin_board, gc.CheckConfig(enabled_checks=("trace_width_uniformity",)))
+        self.assertEqual(r_mix["summary"]["totals"]["ERROR"], 1)
+        self.assertEqual(r_mix["findings"][0]["details"]["net_class"], "power")
+        self.assertGreater(r_mix["findings"][0]["details"]["width_ratio"], 3.2)
+
+        # Short pad-adjacent widening (> 2x ratio) on ordinary signal must NOT be exempted as teardrop_step
+        abrupt_sig_board = {
+            "units": "mm",
+            "tracks": [
+                _seg("s1", "SIG_ABRUPT", 1, 0.0, 0.0, 8.0, 0.0, 0.152),
+                _seg("s2", "SIG_ABRUPT", 1, 8.0, 0.0, 8.5, 0.0, 0.500),
+            ],
+            "vias": [],
+            "pads": [_pad("p_sig", "SIG_ABRUPT", 1, 8.5, 0.0, 0.6, 0.6)],
+        }
+        r_sig = gc.run_audit(
+            abrupt_sig_board,
+            gc.CheckConfig(enabled_checks=("trace_width_uniformity",), report_info=True),
+        )
+        self.assertEqual(r_sig["summary"]["by_check"]["trace_width_uniformity"]["WARN"], 1)
+        self.assertEqual(r_sig["summary"]["by_check"]["trace_width_uniformity"]["INFO"], 0)
 
 
     def test_false_positive_fixes_spatial_pours_angles_collinear_and_diff_aggregation(self) -> None:

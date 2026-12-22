@@ -200,7 +200,7 @@ POWER_NET_RE = re.compile(
     r"[+-]?\d+(?:\.\d+)?V\d*(?:[_-].*)?"
     r"|[+-]?V(?:BUS|BAT|CC|DD|DDA|DDD|IN|OUT|SYS|REG|CORE|IO|BST|SW|REF|PWR)(?:\d+(?:\.\d+)?V?)?(?:[+-]|[_-].*)?"
     r"|(?:AVDD|DVDD|PVDD|CVDD|BAT|BATT|PWR|POWER|BUCK_SW|LDO_OUT)(?:\d+(?:\.\d+)?V?)?(?:[+-]|[_-].*)?"
-    r"|[A-Z0-9_]+_(?:PWR|POWER|VCC|VDD|VBAT|VBUS|VIN|VOUT)(?:\d+(?:\.\d+)?V?)?(?:[+-]|[_-].*)?"
+    r"|[A-Z0-9_]+_?(?:PWR|POWER|VCC|VDD|VBAT|VBUS|VIN|VOUT|VSYS|VREG)(?:\d+(?:\.\d+)?V?)?(?:[+-]|[_-].*)?"
     r")$",
     re.IGNORECASE,
 )
@@ -347,6 +347,7 @@ class CheckConfig:
     via_fanout_min_neighbors: int = 2
     via_neckdown_min_ratio: float = 0.75
     teardrop_max_len_mm: float = 0.8
+    teardrop_max_ratio: float = 2.0
     overlap_angle_deg: float = 5.0
     width_tol_mm: float = 0.02
     strict_width: bool = False

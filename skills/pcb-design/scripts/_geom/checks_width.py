@@ -420,9 +420,15 @@ def check_trace_width_uniformity(
                             ):
                                 exempt_reason = "via_fanout_neckdown"
                         elif w_val > nominal_w:
+                            ratio_ok = (
+                                config.teardrop_max_ratio <= 0
+                                or nominal_w <= 0
+                                or w_val <= nominal_w * config.teardrop_max_ratio + 1e-9
+                            )
                             if (
                                 not config.strict_width
                                 and config.teardrop_max_len_mm > 0
+                                and ratio_ok
                                 and _is_teardrop_step_run(
                                     run_segs=run,
                                     layer=layer,
@@ -488,6 +494,7 @@ def check_trace_width_uniformity(
                                 "nominal_width_mm": round(nominal_w, 4),
                                 "segment_width_mm": round(w_val, 4),
                                 "delta_mm": round(w_val - nominal_w, 4),
+                                "width_ratio": round(max(w_val, nominal_w) / max(min(w_val, nominal_w), 1e-9), 3),
                                 "run_length_mm": round(run_len, 3),
                                 "severity_score": round(abs(w_val - nominal_w) * run_len, 4),
                                 "segment_count": len(run),
