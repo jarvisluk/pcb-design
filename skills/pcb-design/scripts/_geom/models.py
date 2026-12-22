@@ -352,6 +352,7 @@ class CheckConfig:
     strict_width: bool = False
     allow_layer_width_change: bool = True
     allow_power_layer_width_change: bool = False
+    allow_power_tree_branch_stepdown: bool = True
     power_net_patterns: list[str] = field(default_factory=list)
     min_width_rules: list[tuple[str, float]] = field(default_factory=list)
     via_dup_dist_mm: float = 1.5

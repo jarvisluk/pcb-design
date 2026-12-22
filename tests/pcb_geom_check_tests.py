@@ -1827,6 +1827,68 @@ class PcbGeomCheckTests(unittest.TestCase):
             self.assertEqual(out["summary"]["by_check"]["same_net_trace_in_pour"]["WARN"], 2)
 
 
+    # ------------------------------------------------------------------
+    # 31. Power tree-branch monotonic step-down vs mid-trunk bottleneck
+    # ------------------------------------------------------------------
+    def test_power_tree_branch_stepdown_exempt_vs_mid_trunk_bottleneck(self):
+        board = {
+            "units": "mm",
+            "vias": [
+                _via("v_tap", "+5V_TREE", 20.0, 0.0, d=0.5, hole=0.3),
+            ],
+            "tracks": [
+                _seg("t_m1", "+5V_TREE", "Top", 0.0, 0.0, 10.0, 0.0, 1.00),
+                _seg("t_m2", "+5V_TREE", "Top", 10.0, 0.0, 30.0, 0.0, 1.00),
+                _seg("t_b1", "+5V_TREE", "Top", 10.0, 0.0, 10.0, 6.0, 0.40),
+                _seg("t_b2", "+5V_TREE", "Top", 10.0, 6.0, 14.0, 6.0, 0.40),
+                _seg("t_sb", "+5V_TREE", "Top", 10.0, 3.0, 13.0, 3.0, 0.25),
+                _seg("t_vb", "+5V_TREE", "Bottom", 20.0, 0.0, 20.0, -8.0, 0.35),
+                _seg("b_w1", "+3V3_BOTTLE", "Top", 0.0, 20.0, 10.0, 20.0, 1.00),
+                _seg("b_n1", "+3V3_BOTTLE", "Top", 10.0, 20.0, 15.0, 20.0, 0.35),
+                _seg("b_w2", "+3V3_BOTTLE", "Top", 15.0, 20.0, 25.0, 20.0, 1.00),
+                _seg("l_m1", "+5V_LOOP", "Top", 0.0, 40.0, 20.0, 40.0, 1.00),
+                _seg("l_b1", "+5V_LOOP", "Top", 5.0, 40.0, 5.0, 44.0, 0.35),
+                _seg("l_b2", "+5V_LOOP", "Top", 5.0, 44.0, 15.0, 44.0, 0.35),
+                _seg("l_b3", "+5V_LOOP", "Top", 15.0, 44.0, 15.0, 40.0, 0.35),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("trace_width_uniformity",)))
+        err_nets = {f["net"] for f in r["findings"] if f["severity"] == "ERROR"}
+        self.assertNotIn("+5V_TREE", err_nets)
+        self.assertIn("+3V3_BOTTLE", err_nets)
+        self.assertIn("+5V_LOOP", err_nets)
+
+        r_info = gc.run_audit(board, gc.CheckConfig(enabled_checks=("trace_width_uniformity",), report_info=True))
+        tree_infos = [
+            f for f in r_info["findings"]
+            if f["net"] == "+5V_TREE"
+            and f["severity"] == "INFO"
+            and f["details"].get("exempt_reason") == "power_tree_branch_stepdown"
+        ]
+        self.assertEqual(len(tree_infos), 3)
+
+        r_min = gc.run_audit(
+            board,
+            gc.CheckConfig(
+                enabled_checks=("trace_width_uniformity",),
+                min_width_rules=[("+5V_TREE", 0.30)],
+            ),
+        )
+        tree_errs = [f for f in r_min["findings"] if f["net"] == "+5V_TREE" and f["severity"] == "ERROR"]
+        self.assertEqual(len(tree_errs), 1)
+        self.assertEqual(tree_errs[0]["details"]["segment_ids"], ["t_sb"])
+
+        r_no_ex = gc.run_audit(
+            board,
+            gc.CheckConfig(
+                enabled_checks=("trace_width_uniformity",),
+                allow_power_tree_branch_stepdown=False,
+            ),
+        )
+        tree_no_ex = [f for f in r_no_ex["findings"] if f["net"] == "+5V_TREE" and f["severity"] == "ERROR"]
+        self.assertEqual(len(tree_no_ex), 3)
+
+
 import math  # noqa: E402
 
 if __name__ == "__main__":

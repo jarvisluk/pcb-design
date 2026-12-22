@@ -267,6 +267,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--strict-width", action="store_true")
     p.add_argument("--no-layer-width-change", action="store_true", help="Disallow width changes across layers on signal nets")
     p.add_argument("--allow-power-layer-width-change", action="store_true")
+    p.add_argument("--no-power-tree-branch-exempt", action="store_true", help="Disallow monotonic power tree-branch step-downs off a continuing wider trunk")
     p.add_argument("--power-nets", default="", help="Comma-separated extra power net glob patterns")
     p.add_argument("--min-width-mm", action="append", default=[], type=_parse_min_width_rule)
     p.add_argument("--via-dup-dist-mm", type=float, default=1.5)
@@ -499,6 +500,7 @@ def main(argv: list[str] | None = None) -> int:
         strict_width=args.strict_width,
         allow_layer_width_change=not args.no_layer_width_change,
         allow_power_layer_width_change=args.allow_power_layer_width_change,
+        allow_power_tree_branch_stepdown=not args.no_power_tree_branch_exempt,
         power_net_patterns=[x.strip() for x in args.power_nets.split(",") if x.strip()],
         min_width_rules=args.min_width_mm,
         via_dup_dist_mm=args.via_dup_dist_mm,

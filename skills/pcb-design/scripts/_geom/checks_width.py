@@ -10,6 +10,7 @@ from .geometry import (
     _group_connected_segments,
     _pt_near_pad,
     _pt_near_via,
+    _pt_to_seg_dist_sq,
     _round_pt,
     _run_terminal_endpoints,
     _via_near_any_pad,
@@ -196,6 +197,89 @@ def _is_via_fanout_neckdown_run(
     return True
 
 
+def _is_power_tree_branch_stepdown_run(
+    run_segs: list[Segment],
+    w_val: float,
+    layer: str,
+    net_segs: list[Segment],
+    net_vias: list[Via],
+    wtol: float,
+    snap: float,
+) -> bool:
+    """Return True when ``run_segs`` is a clean monotonic power tree-branch step-down:
+    taps off a continuing wider upstream trunk at exactly ONE junction (interior T-tap
+    or >= 2 wider segments meeting at the tap node, on the same layer or via a same-net
+    via) and never reconnects to any wider copper downstream.
+
+    Rejects:
+      - Mid-trunk bottlenecks (wide -> narrow -> wide: >= 2 wider contact points).
+      - Inline width drops where the wider trunk ends at a degree-2 joint (only 1 wider
+        segment terminating at the tap point, no continuing trunk).
+      - Re-merged narrow branches forming a loop back onto wider copper.
+    """
+    if not run_segs:
+        return False
+
+    run_ids = {id(s) for s in run_segs}
+    wider_segs = [s for s in net_segs if id(s) not in run_ids and s.width > w_val + wtol]
+    if not wider_segs:
+        return False
+
+    pts: list[tuple[float, float]] = []
+    for s in run_segs:
+        for px, py in ((s.sx, s.sy), (s.ex, s.ey)):
+            if not any(math.hypot(px - ux, py - uy) <= snap for ux, uy in pts):
+                pts.append((px, py))
+
+    contacts: list[list[object]] = []
+    cluster_tol = max(snap * 4.0, 0.20)
+
+    def _record_contact(cx: float, cy: float, continuing: bool) -> None:
+        for c in contacts:
+            if math.hypot(cx - float(c[0]), cy - float(c[1])) <= cluster_tol:
+                if continuing:
+                    c[2] = True
+                return
+        contacts.append([cx, cy, continuing])
+
+    def _wider_hits_at_point(
+        px: float,
+        py: float,
+        target_layer: str | None,
+        tol: float,
+    ) -> tuple[int, bool]:
+        hit_count = 0
+        has_interior = False
+        tol2 = tol * tol
+        for ws in wider_segs:
+            if target_layer is not None and ws.layer != target_layer:
+                continue
+            d2, _, _, t = _pt_to_seg_dist_sq(px, py, ws)
+            if d2 <= tol2:
+                hit_count += 1
+                if t * ws.length > tol and (1.0 - t) * ws.length > tol:
+                    has_interior = True
+        return hit_count, has_interior
+
+    seg_tol = max(snap * 2.0, 0.05)
+    for px, py in pts:
+        cnt, interior = _wider_hits_at_point(px, py, layer, seg_tol)
+        if cnt > 0:
+            _record_contact(px, py, interior or cnt >= 2)
+            continue
+        for v in net_vias:
+            if _pt_near_via(px, py, v, snap * 4.0):
+                v_tol = max(snap * 2.0, v.diameter * 0.5 + 0.05)
+                vcnt, vinterior = _wider_hits_at_point(v.x, v.y, None, v_tol)
+                if vcnt > 0:
+                    _record_contact(v.x, v.y, vinterior or vcnt >= 2)
+                    break
+
+    if len(contacts) != 1:
+        return False
+    return bool(contacts[0][2])
+
+
 def check_trace_width_uniformity(
     segments_by_net: dict[str, list[Segment]],
     pads_by_net: dict[str, list[Pad]],
@@ -302,6 +386,21 @@ def check_trace_width_uniformity(
                         if w_val < nominal_w:
                             if _is_pad_neckdown_run(run, layer, net_pads, max_neckdown_len, snap):
                                 exempt_reason = "pad_neckdown"
+                            elif (
+                                is_pwr
+                                and not config.strict_width
+                                and config.allow_power_tree_branch_stepdown
+                                and _is_power_tree_branch_stepdown_run(
+                                    run_segs=run,
+                                    w_val=w_val,
+                                    layer=layer,
+                                    net_segs=valid_segs,
+                                    net_vias=net_vias,
+                                    wtol=wtol,
+                                    snap=snap,
+                                )
+                            ):
+                                exempt_reason = "power_tree_branch_stepdown"
                             elif (
                                 not config.strict_width
                                 and via_max_len > 0
