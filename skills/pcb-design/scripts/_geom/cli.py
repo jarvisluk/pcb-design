@@ -91,6 +91,7 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
                 cfg,
                 pads_by_net=pads_by_net,
                 vias_by_net=vias_by_net,
+                diff_pairs=diff_pairs,
             )
         )
     if "diff_pair_uncoupled" in enabled:

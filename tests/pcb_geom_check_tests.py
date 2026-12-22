@@ -1676,6 +1676,64 @@ class PcbGeomCheckTests(unittest.TestCase):
         self.assertNotIn("USB_DP", by_net)
         self.assertNotIn("BLE_ANT", by_net)
 
+    # ------------------------------------------------------------------
+    # 29. Diff-pair lockstep oblique symmetry in bad_angle
+    # ------------------------------------------------------------------
+    def test_bad_angle_diff_pair_asymmetric_vs_symmetric_oblique(self):
+        # 15 deg zig-zag: dy = 10 * tan(15 deg) ~= 2.6795 mm
+        dy = 10.0 * math.tan(math.radians(15.0))
+        board = {
+            "units": "mm",
+            "diffPairs": [
+                {"name": "PAIR_SYM", "pos": "SYM_DP", "neg": "SYM_DN", "width": 0.15, "spacing": 0.15},
+                {"name": "PAIR_ASYM", "pos": "ASYM_DP", "neg": "ASYM_DN", "width": 0.15, "spacing": 0.15},
+                {"name": "PAIR_MEANDER", "pos": "MND_DP", "neg": "MND_DN", "width": 0.15, "spacing": 0.15},
+            ],
+            "tracks": [
+                # (a) Symmetric 15-deg zig-zag: BOTH P and N angle together -> EXEMPT (0 ERROR/WARN)
+                _seg("sp1", "SYM_DP", "Top", 0.0, 0.0, 5.0, 0.0, 0.15),
+                _seg("sp2", "SYM_DP", "Top", 5.0, 0.0, 15.0, dy, 0.15),
+                _seg("sp3", "SYM_DP", "Top", 15.0, dy, 25.0, 0.0, 0.15),
+                _seg("sp4", "SYM_DP", "Top", 25.0, 0.0, 30.0, 0.0, 0.15),
+                _seg("sn1", "SYM_DN", "Top", 0.0, -0.3, 5.0, -0.3, 0.15),
+                _seg("sn2", "SYM_DN", "Top", 5.0, -0.3, 15.0, dy - 0.3, 0.15),
+                _seg("sn3", "SYM_DN", "Top", 15.0, dy - 0.3, 25.0, -0.3, 0.15),
+                _seg("sn4", "SYM_DN", "Top", 25.0, -0.3, 30.0, -0.3, 0.15),
+                # (b) Asymmetric: P angles 15 deg while coupled N runs completely straight -> ERROR
+                _seg("ap1", "ASYM_DP", "Top", 0.0, 20.0, 5.0, 20.0, 0.15),
+                _seg("ap2", "ASYM_DP", "Top", 5.0, 20.0, 15.0, 20.0 + dy, 0.15),
+                _seg("ap3", "ASYM_DP", "Top", 15.0, 20.0 + dy, 25.0, 20.0, 0.15),
+                _seg("ap4", "ASYM_DP", "Top", 25.0, 20.0, 30.0, 20.0, 0.15),
+                _seg("an1", "ASYM_DN", "Top", 0.0, 19.7, 30.0, 19.7, 0.15),
+                # (c) Legitimate 45/135-deg phase-tuning meander on P with straight N -> PASS (0 findings)
+                _seg("mp1", "MND_DP", "Top", 0.0, 40.0, 5.0, 40.0, 0.15),
+                _seg("mp2", "MND_DP", "Top", 5.0, 40.0, 6.0, 41.0, 0.15),
+                _seg("mp3", "MND_DP", "Top", 6.0, 41.0, 8.0, 41.0, 0.15),
+                _seg("mp4", "MND_DP", "Top", 8.0, 41.0, 9.0, 40.0, 0.15),
+                _seg("mp5", "MND_DP", "Top", 9.0, 40.0, 15.0, 40.0, 0.15),
+                _seg("mn1", "MND_DN", "Top", 0.0, 39.7, 15.0, 39.7, 0.15),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("bad_angle",)))
+        sym_f = [f for f in r["findings"] if f["net"] in ("SYM_DP", "SYM_DN")]
+        asym_f = [f for f in r["findings"] if f["net"] == "ASYM_DP"]
+        mnd_f = [f for f in r["findings"] if f["net"] in ("MND_DP", "MND_DN")]
+
+        self.assertEqual(sym_f, [])
+        self.assertEqual(mnd_f, [])
+        self.assertEqual(len(asym_f), 3)
+        self.assertTrue(all(f["severity"] == "ERROR" for f in asym_f))
+        self.assertTrue(all(f["details"]["kind"] == "asymmetric_diff_oblique_bend" for f in asym_f))
+        self.assertTrue(all(f["details"]["partner_net"] == "ASYM_DN" for f in asym_f))
+        self.assertTrue(all(f["details"]["diff_pair"] == "PAIR_ASYM" for f in asym_f))
+
+        # Symmetric pair reports INFO fiber_weave_mitigation_angle when report_info=True
+        r_info = gc.run_audit(board, gc.CheckConfig(enabled_checks=("bad_angle",), report_info=True))
+        sym_info = [f for f in r_info["findings"] if f["net"] in ("SYM_DP", "SYM_DN")]
+        self.assertEqual(len(sym_info), 6)
+        self.assertTrue(all(f["severity"] == "INFO" for f in sym_info))
+        self.assertTrue(all(f["details"]["kind"] == "fiber_weave_mitigation_angle" for f in sym_info))
+
 
 import math  # noqa: E402
 

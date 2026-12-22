@@ -19,7 +19,7 @@ from .geometry import (
     _split_t_junctions,
     _weighted_median_width,
 )
-from .models import CheckConfig, EPS, Finding, MIL_TO_MM, Pad, Pour, RF_ANTENNA_STUB_EXEMPT_RE, Segment, Via
+from .models import CheckConfig, DiffPair, EPS, Finding, MIL_TO_MM, Pad, Pour, RF_ANTENNA_STUB_EXEMPT_RE, Segment, Via
 from .nets import _manifest_net_classes, is_gnd_net, is_high_speed_or_rf, is_power_net
 
 
@@ -438,17 +438,85 @@ def _is_fiber_weave_mitigation_bend(
     return _ok_partner(a1) and _ok_partner(a2)
 
 
+def _seg_dir_mod180(s: Segment) -> float:
+    """Undirected segment orientation in [0, 180) deg."""
+    return math.degrees(math.atan2(s.ey - s.sy, s.ex - s.sx)) % 180.0
+
+
+def _angle_diff_mod180(a: float, b: float) -> float:
+    """Smallest undirected angle difference in [0, 90] deg."""
+    d = abs(a - b) % 180.0
+    return min(d, 180.0 - d)
+
+
+def _has_asymmetric_diff_partner_oblique(
+    net: str,
+    layer: str,
+    s1: Segment,
+    s2: Segment,
+    partner_by_net: dict[str, tuple[str, DiffPair]],
+    segments_by_net: dict[str, list[Segment]],
+    config: CheckConfig,
+) -> tuple[bool, str, str]:
+    """Return (True, partner_net, pair_name) when a diff-pair leg uses a 7-35 deg
+    oblique segment while its coupled same-layer partner leg has nearby trace(s)
+    without a matching parallel oblique segment (i.e. one leg angles while the
+    partner runs straight or non-parallel)."""
+    if net not in partner_by_net:
+        return False, "", ""
+    partner_net, dp = partner_by_net[net]
+    partner_segs = [
+        ps
+        for ps in segments_by_net.get(partner_net, [])
+        if ps.layer == layer and ps.length >= 0.25
+    ]
+    if not partner_segs:
+        return False, partner_net, dp.name
+
+    w_min = config.weave_angle_min_deg - config.angle_tol_deg
+    w_max = config.weave_angle_max_deg + config.angle_tol_deg
+    oblique_segs = [
+        s
+        for s in (s1, s2)
+        if s.length >= 0.25 and (w_min <= _seg_axis_deviation_deg(s) <= w_max)
+    ]
+    if not oblique_segs:
+        return False, partner_net, dp.name
+
+    angle_match_tol = max(config.angle_tol_deg * 2.5, 5.0)
+    for os in oblique_segs:
+        w_nom = dp.width_mm or os.width or 0.15
+        s_nom = dp.spacing_mm or w_nom
+        couple_radius = max(2.5, 4.0 * (w_nom + s_nom))
+        nearby = [ps for ps in partner_segs if _seg_to_seg_dist(os, ps) <= couple_radius]
+        if not nearby:
+            continue
+        os_dir = _seg_dir_mod180(os)
+        has_parallel_partner = any(
+            _angle_diff_mod180(os_dir, _seg_dir_mod180(ps)) <= angle_match_tol
+            for ps in nearby
+        )
+        if not has_parallel_partner:
+            return True, partner_net, dp.name
+    return False, partner_net, dp.name
+
+
 def check_bad_angles(
     segments_by_net: dict[str, list[Segment]],
     diff_net_set: set[str],
     config: CheckConfig,
     pads_by_net: dict[str, list[Pad]] | None = None,
     vias_by_net: dict[str, list[Via]] | None = None,
+    diff_pairs: list[DiffPair] | None = None,
 ) -> list[Finding]:
     findings: list[Finding] = []
     snap = config.snap_tol_mm
     tol = config.angle_tol_deg
     net_classes = _manifest_net_classes(config)
+    partner_by_net: dict[str, tuple[str, DiffPair]] = {}
+    for dp in diff_pairs or []:
+        partner_by_net[dp.pos_net] = (dp.neg_net, dp)
+        partner_by_net[dp.neg_net] = (dp.pos_net, dp)
 
     for net, raw_segs in sorted(segments_by_net.items()):
         is_critical = is_high_speed_or_rf(net, diff_net_set)
@@ -534,6 +602,34 @@ def check_bad_angles(
                             )
                         continue
                     if _is_fiber_weave_mitigation_bend(s1, s2, angle, is_critical, config):
+                        is_asym_diff, asym_partner, asym_pair = _has_asymmetric_diff_partner_oblique(
+                            net, layer, s1, s2, partner_by_net, segments_by_net, config
+                        )
+                        if is_asym_diff:
+                            findings.append(
+                                Finding(
+                                    check="bad_angle",
+                                    severity="ERROR",
+                                    net=net,
+                                    layer=layer,
+                                    message=(
+                                        f"asymmetric_diff_oblique_bend ({angle:.1f} deg) on diff-pair net {net} "
+                                        f"layer {layer} at ({nx:.2f}, {ny:.2f}) mm: partner net {asym_partner} "
+                                        f"has nearby non-parallel/straight trace (both P/N legs must angle together "
+                                        f"or stay straight together)"
+                                    ),
+                                    coords_mm=[_round_pt(nx, ny)],
+                                    details={
+                                        "angle_deg": round(angle, 2),
+                                        "kind": "asymmetric_diff_oblique_bend",
+                                        "is_critical_net": is_critical,
+                                        "diff_pair": asym_pair,
+                                        "partner_net": asym_partner,
+                                        "segment_ids": [s1.seg_id, s2.seg_id],
+                                    },
+                                )
+                            )
+                            continue
                         if config.report_info:
                             findings.append(
                                 Finding(
