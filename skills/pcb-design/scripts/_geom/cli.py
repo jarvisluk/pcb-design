@@ -25,6 +25,7 @@ from .checks_topology import (
     check_micro_segment_staircase,
     check_narrow_serpentine,
     check_same_net_overlap,
+    check_same_net_trace_in_pour,
     check_staircase_routing,
 )
 from .checks_via_special import (
@@ -161,6 +162,12 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
                 segments_by_net, vias_by_net, pads_by_net, pours, diff_net_set, cfg
             )
         )
+    if "same_net_trace_in_pour" in enabled:
+        findings.extend(
+            check_same_net_trace_in_pour(
+                segments_by_net, pours, pads_by_net, vias_by_net, cfg
+            )
+        )
 
     findings = _apply_manifest_exemptions(findings, cfg)
 
@@ -294,6 +301,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dangling-stub-hs-error-mm", type=float, default=0.25, help="Max dangling trace stub length on high-speed/clock/diff/RF nets before ERROR (default 0.25 mm)")
     p.add_argument("--dangling-stub-normal-error-mm", type=float, default=1.5, help="Max dangling trace stub length on normal signal/power nets before ERROR (default 1.5 mm; shorter stubs report WARN)")
     p.add_argument("--dangling-stub-exempt-nets", default="", help="Comma-separated net glob patterns exempt from dangling_trace_stub check (e.g. open RF tuning stubs)")
+    p.add_argument("--pour-trace-min-len-mm", type=float, default=0.5, help="Min length inside a same-net pour before flagging same_net_trace_in_pour (default 0.5 mm)")
+    p.add_argument("--pour-trace-fanout-mm", type=float, default=1.5, help="Max short pad/via fanout bridge length exempt inside a same-net pour (default 1.5 mm)")
+    p.add_argument("--pour-trace-exempt-nets", default="", help="Comma-separated net glob patterns exempt from same_net_trace_in_pour")
+    p.add_argument("--strict-pour-traces", action="store_true", help="Promote same_net_trace_in_pour findings from WARN to ERROR")
     p.add_argument("--include-power-loops", action="store_true", help="Also check multi-layer via/pad-bridged loops on power nets")
     p.add_argument("--strict-power-loops", action="store_true", help="Promote GND/power same-layer trace-only loops from WARN to ERROR")
     p.add_argument("--max-per-check", type=_audit_output.non_negative_int, default=0, help="Max findings printed per check in grouped text mode (default 0 = unlimited)")
@@ -528,6 +539,12 @@ def main(argv: list[str] | None = None) -> int:
         dangling_stub_exempt_patterns=[
             x.strip() for x in args.dangling_stub_exempt_nets.split(",") if x.strip()
         ],
+        pour_trace_min_len_mm=args.pour_trace_min_len_mm,
+        pour_trace_fanout_mm=args.pour_trace_fanout_mm,
+        pour_trace_exempt_patterns=[
+            x.strip() for x in args.pour_trace_exempt_nets.split(",") if x.strip()
+        ],
+        strict_pour_traces=args.strict_pour_traces,
         report_info=args.report_info,
         enabled_checks=enabled,
         include_power_loops=args.include_power_loops,

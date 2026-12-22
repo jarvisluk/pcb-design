@@ -1735,6 +1735,98 @@ class PcbGeomCheckTests(unittest.TestCase):
         self.assertTrue(all(f["details"]["kind"] == "fiber_weave_mitigation_angle" for f in sym_info))
 
 
+    # ------------------------------------------------------------------
+    # 30. Check 23: same_net_trace_in_pour (redundant traces inside same-net pours)
+    # ------------------------------------------------------------------
+    def test_same_net_trace_in_pour_detection_hazards_and_exemptions(self):
+        board = {
+            "units": "mm",
+            "pours": [
+                {
+                    "id": "pour_gnd_top",
+                    "net": "GND",
+                    "layer": "Top",
+                    "polygon": [[0, 0], [40, 0], [40, 20], [0, 20]],
+                },
+                {
+                    "id": "pour_3v3_top",
+                    "net": "+3V3",
+                    "layer": "Top",
+                    "bbox": [0, 30, 40, 50],
+                },
+            ],
+            "pads": [
+                {"id": "p_gnd_fan", "net": "GND", "layer": "Top", "x": 2.0, "y": 2.0, "width": 0.5, "height": 0.5, "comp": "U1", "num": "1"},
+                {"id": "p_3v3_mid", "net": "+3V3", "layer": "Top", "x": 15.0, "y": 40.0, "width": 1.0, "height": 1.0, "comp": "C1", "num": "1"},
+            ],
+            "vias": [
+                _via("v_gnd_fan", "GND", 3.0, 2.0, d=0.5, hole=0.3),
+                _via("v_foreign_sig", "SPI_CLK", 20.0, 40.45, d=0.5, hole=0.3),
+            ],
+            "tracks": [
+                _seg("g_red1", "GND", "Top", 10.0, 10.0, 15.0, 10.0, 0.25),
+                _seg("g_red2", "GND", "Top", 15.0, 10.0, 20.0, 10.0, 0.25),
+                _seg("p3_red1", "+3V3", "Top", 10.0, 40.0, 25.0, 40.0, 0.30),
+                _seg("sig_ok", "SPI_MOSI", "Top", 10.0, 15.0, 30.0, 15.0, 0.15),
+                _seg("g_bot", "GND", "Bottom", 10.0, 10.0, 30.0, 10.0, 0.25),
+                _seg("g_br", "GND", "Top", 2.0, 2.0, 3.0, 2.0, 0.20),
+                _seg("g_tap", "GND", "Top", -5.0, 5.0, 0.2, 5.0, 0.25),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("same_net_trace_in_pour",)))
+        by_net = {f["net"]: f for f in r["findings"]}
+        self.assertEqual(set(by_net.keys()), {"GND", "+3V3"})
+
+        gnd_f = by_net["GND"]
+        self.assertEqual(gnd_f["severity"], "WARN")
+        self.assertEqual(gnd_f["details"]["kind"], "redundant_same_net_trace_in_pour")
+        self.assertEqual(gnd_f["details"]["segment_count"], 2)
+        self.assertIn("pour_gnd_top", gnd_f["details"]["pour_ids"])
+        self.assertGreaterEqual(gnd_f["details"]["inside_length_mm"], 9.5)
+
+        v3_f = by_net["+3V3"]
+        self.assertEqual(v3_f["severity"], "WARN")
+        self.assertEqual(v3_f["details"]["kind"], "pour_thermal_or_clearance_override")
+        self.assertIn("thermal_relief_bridge", v3_f["details"]["hazards"])
+        self.assertIn("foreign_clearance_moat_intrusion", v3_f["details"]["hazards"])
+        self.assertIn("C1.1", v3_f["details"]["bridged_same_net_pads"])
+
+        r_strict = gc.run_audit(
+            board,
+            gc.CheckConfig(enabled_checks=("same_net_trace_in_pour",), strict_pour_traces=True),
+        )
+        self.assertEqual(r_strict["summary"]["by_check"]["same_net_trace_in_pour"]["ERROR"], 2)
+
+        r_info = gc.run_audit(
+            board,
+            gc.CheckConfig(enabled_checks=("same_net_trace_in_pour",), report_info=True),
+        )
+        info_bridges = [
+            f for f in r_info["findings"]
+            if f["severity"] == "INFO" and f["details"].get("kind") == "pad_via_pour_bridge"
+        ]
+        self.assertEqual(len(info_bridges), 1)
+
+        r_ex = gc.run_audit(
+            board,
+            gc.CheckConfig(enabled_checks=("same_net_trace_in_pour",), pour_trace_exempt_patterns=["GND"]),
+        )
+        self.assertEqual([f["net"] for f in r_ex["findings"]], ["+3V3"])
+
+        with tempfile.TemporaryDirectory() as td:
+            in_path = Path(td) / "board.json"
+            in_path.write_text(json.dumps(board), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), str(in_path), "--only", "same_net_trace_in_pour", "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0)
+            out = json.loads(proc.stdout)
+            self.assertEqual(out["summary"]["by_check"]["same_net_trace_in_pour"]["WARN"], 2)
+
+
 import math  # noqa: E402
 
 if __name__ == "__main__":

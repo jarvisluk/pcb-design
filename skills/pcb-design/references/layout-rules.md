@@ -165,6 +165,7 @@ assembly, or rework constraints.
   - **Analog differential & Kelvin sense pairs** (`ISENSE+`/`ISENSE-`, `VOUT_SENSE`/`GND_SENSE`, ADC `AINP`/`AINN`): keep tightly coupled side-by-side with synchronized bends and symmetric inner-pad Kelvin taps off shunt/sense resistors (never one straight leg and one oblique wrap-around), clear of `SW`/`BST` noise nodes.
   - **Symmetric power & motor-phase groups** (half-bridge/H-bridge `OUTA`/`OUTB`, 3-phase `U/V/W`, stepper `A+/A-/B+/B-`, multi-phase buck `SW` nodes, high-current supply/return pairs): match copper width, bend style, path symmetry, and via-array counts across phases so parasitic inductance, impedance, and thermal balance match while keeping layout orderly.
 - Avoid dead ends, branches, and unnecessary layer changes.
+- **No redundant same-net traces inside same-net copper pours**: Do not route traces of a net across a copper pour of the **same net on the same layer** (e.g., `GND` tracks inside a `GND` pour, or `+3V3` tracks inside a `+3V3` pour), except short `<= 1.5 mm` pad/via fanout bridges where pour clearance cannot squeeze into fine-pitch pads. Redundant same-net traces add no electrical value and can override pour-avoided clearance zones (antipads, keepouts) or bridge pad thermal-relief spokes (audited via `pcb_geom_check.py --only same_net_trace_in_pour`).
 - For every ordinary via, use the recorded standard outer diameter and hole
   diameter, then keep its copper edge at least the recorded via-to-pad copper
   clearance from every pad. Check the full pad shape rather than component

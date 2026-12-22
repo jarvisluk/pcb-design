@@ -1957,3 +1957,236 @@ def check_staircase_routing(
                     )
 
     return findings
+
+
+def _matching_pour_ids(
+    x: float,
+    y: float,
+    layer: str,
+    layer_pours: list[Pour],
+    tol: float = 0.0,
+) -> list[str]:
+    """Return pour_ids of same-net pours on ``layer`` containing (x, y)."""
+    matched: list[str] = []
+    for pr in layer_pours:
+        if _pt_in_same_net_pour(x, y, layer, [pr], tol):
+            matched.append(pr.pour_id)
+    return matched
+
+
+def check_same_net_trace_in_pour(
+    segments_by_net: dict[str, list[Segment]],
+    pours: list[Pour],
+    pads_by_net: dict[str, list[Pad]],
+    vias_by_net: dict[str, list[Via]],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Detect redundant same-net traces routed inside a same-net copper pour on the same layer.
+
+    Traces routed over a same-net copper pour are usually unnecessary and can override
+    pour-avoided regions (foreign-net antipads/clearance moats, keepout cutouts) or
+    bridge pad thermal-relief spokes.
+
+    Exempts:
+      - Boundary entry/termination taps whose length inside the pour is < ``pour_trace_min_len_mm``
+        (default 0.5 mm).
+      - Short pad/via fanout bridges (<= ``pour_trace_fanout_mm``, default 1.5 mm) with at
+        least one terminal touching a same-net pad or via (logged as INFO under --report-info).
+      - Nets matching ``pour_trace_exempt_patterns`` (--pour-trace-exempt-nets).
+    """
+    if not pours:
+        return []
+
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+    pours_by_net_layer: dict[tuple[str, str], list[Pour]] = defaultdict(list)
+    for pr in pours:
+        pours_by_net_layer[(pr.net, pr.layer)].append(pr)
+
+    # Pre-index all pads & vias for thermal-relief bridge and foreign clearance hazard checks
+    all_pads_by_layer: dict[str, list[Pad]] = defaultdict(list)
+    th_pads: list[Pad] = []
+    for net_pads in pads_by_net.values():
+        for p in net_pads:
+            if p.is_through_hole:
+                th_pads.append(p)
+            else:
+                all_pads_by_layer[p.layer].append(p)
+    all_vias: list[Via] = [v for vlist in vias_by_net.values() for v in vlist]
+
+    for (net, layer), layer_pours in sorted(pours_by_net_layer.items()):
+        net_segs = [s for s in segments_by_net.get(net, []) if s.layer == layer and s.length > 1e-4]
+        if not net_segs:
+            continue
+
+        if any(fnmatch.fnmatchcase(net.lower(), pat.lower()) for pat in config.pour_trace_exempt_patterns):
+            if config.report_info:
+                findings.append(
+                    Finding(
+                        check="same_net_trace_in_pour",
+                        severity="INFO",
+                        net=net,
+                        layer=layer,
+                        message=f"Exempt same-net traces inside pour on {net} layer {layer} (--pour-trace-exempt-nets)",
+                        coords_mm=[],
+                        details={"kind": "exempt_net_pattern", "pour_ids": [p.pour_id for p in layer_pours]},
+                    )
+                )
+            continue
+
+        inside_segs: list[Segment] = []
+        seg_inside_len: dict[str, float] = {}
+        seg_pour_ids: dict[str, set[str]] = {}
+
+        for s in net_segs:
+            n_samples = max(3, min(41, int(math.ceil(s.length / 0.25)) + 1))
+            hit_count = 0
+            hit_pours: set[str] = set()
+            for i in range(n_samples):
+                t = i / (n_samples - 1)
+                px = s.sx + t * s.dx
+                py = s.sy + t * s.dy
+                pids = _matching_pour_ids(px, py, layer, layer_pours, tol=0.0)
+                if pids:
+                    hit_count += 1
+                    hit_pours.update(pids)
+            if hit_count == 0:
+                continue
+            in_len = s.length * (hit_count / n_samples)
+            if in_len >= 0.05:
+                inside_segs.append(s)
+                seg_inside_len[s.seg_id] = in_len
+                seg_pour_ids[s.seg_id] = hit_pours
+
+        if not inside_segs:
+            continue
+
+        net_pads = pads_by_net.get(net, [])
+        net_vias = vias_by_net.get(net, [])
+        layer_pads = all_pads_by_layer.get(layer, []) + th_pads
+        foreign_pads = [p for p in layer_pads if p.net != net]
+        foreign_vias = [v for v in all_vias if v.net != net]
+        same_layer_pads = [p for p in net_pads if p.is_through_hole or p.layer == layer]
+
+        for run in _group_connected_segments(inside_segs, snap):
+            total_in_len = sum(seg_inside_len[s.seg_id] for s in run)
+            total_run_len = sum(s.length for s in run)
+            if total_in_len < config.pour_trace_min_len_mm - EPS:
+                continue
+
+            pour_ids = sorted({pid for s in run for pid in seg_pour_ids[s.seg_id]})
+            terminals = _run_terminal_endpoints(run, snap)
+
+            # Exempt short pad/via fanout bridges where pour clearance may not reach fine-pitch pads
+            if total_in_len <= config.pour_trace_fanout_mm + EPS:
+                touches_anchor = any(
+                    _pt_near_pad(tx, ty, layer, net_pads, config.snap_tol_mm + 0.15)
+                    or _pt_near_any_via(tx, ty, net_vias, config.snap_tol_mm + 0.15)
+                    for tx, ty in terminals
+                )
+                if touches_anchor:
+                    if config.report_info:
+                        findings.append(
+                            Finding(
+                                check="same_net_trace_in_pour",
+                                severity="INFO",
+                                net=net,
+                                layer=layer,
+                                message=(
+                                    f"Short pad/via pour bridge on {net} layer {layer} "
+                                    f"({total_in_len:.2f} mm inside {', '.join(pour_ids)}, exempt)"
+                                ),
+                                coords_mm=[_round_pt(tx, ty) for tx, ty in terminals[:2]],
+                                details={
+                                    "kind": "pad_via_pour_bridge",
+                                    "exempt_reason": "short_pad_via_bridge",
+                                    "inside_length_mm": round(total_in_len, 3),
+                                    "total_run_length_mm": round(total_run_len, 3),
+                                    "segment_count": len(run),
+                                    "pour_ids": pour_ids,
+                                    "segment_ids": [s.seg_id for s in run],
+                                },
+                            )
+                        )
+                    continue
+
+            # Detect specific hazards: bridging same-net pad thermal reliefs or cutting near
+            # foreign-net pad/via clearance zones where the pour intentionally pulls back.
+            bridged_pads: list[str] = []
+            near_foreign: list[str] = []
+            foreign_moat_margin_mm = 0.40
+
+            for s in run:
+                half_w = max(s.width, 0.10) * 0.5
+                for p in same_layer_pads:
+                    pr = max(p.width, p.height, 0.20) * 0.5 + half_w
+                    d2, _, _, t = _pt_to_seg_dist_sq(p.x, p.y, s)
+                    if d2 <= pr * pr and 0.05 < t < 0.95:
+                        label = f"{p.comp}.{p.num}" if p.comp and p.num else p.pad_id
+                        if label not in bridged_pads:
+                            bridged_pads.append(label)
+                for fp in foreign_pads:
+                    edge_dist = math.sqrt(_pt_to_seg_dist_sq(fp.x, fp.y, s)[0]) - (
+                        max(fp.width, fp.height, 0.20) * 0.5 + half_w
+                    )
+                    if edge_dist <= foreign_moat_margin_mm:
+                        label = f"pad:{fp.net}" + (f"({fp.comp}.{fp.num})" if fp.comp and fp.num else "")
+                        if label not in near_foreign:
+                            near_foreign.append(label)
+                for fv in foreign_vias:
+                    edge_dist = math.sqrt(_pt_to_seg_dist_sq(fv.x, fv.y, s)[0]) - (
+                        max(fv.diameter, 0.30) * 0.5 + half_w
+                    )
+                    if edge_dist <= foreign_moat_margin_mm:
+                        label = f"via:{fv.net}({fv.via_id})"
+                        if label not in near_foreign:
+                            near_foreign.append(label)
+
+            hazards: list[str] = []
+            if bridged_pads:
+                hazards.append("thermal_relief_bridge")
+            if near_foreign:
+                hazards.append("foreign_clearance_moat_intrusion")
+
+            kind = "pour_thermal_or_clearance_override" if hazards else "redundant_same_net_trace_in_pour"
+            sev = "ERROR" if config.strict_pour_traces else "WARN"
+            hazard_note = ""
+            if hazards:
+                parts: list[str] = []
+                if bridged_pads:
+                    parts.append(f"may bridge thermal relief on {', '.join(bridged_pads[:3])}")
+                if near_foreign:
+                    parts.append(f"cuts near foreign clearance zone ({', '.join(near_foreign[:3])})")
+                hazard_note = f" [{'; '.join(parts)}]"
+
+            coords = [_round_pt(terminals[0][0], terminals[0][1])]
+            if len(terminals) >= 2:
+                coords.append(_round_pt(terminals[-1][0], terminals[-1][1]))
+
+            findings.append(
+                Finding(
+                    check="same_net_trace_in_pour",
+                    severity=sev,
+                    net=net,
+                    layer=layer,
+                    message=(
+                        f"Same-net trace routed inside same-net pour on {net} layer {layer}: "
+                        f"{total_in_len:.2f} mm inside {', '.join(pour_ids)} "
+                        f"({len(run)} segment{'s' if len(run) != 1 else ''}){hazard_note}"
+                    ),
+                    coords_mm=coords,
+                    details={
+                        "kind": kind,
+                        "inside_length_mm": round(total_in_len, 3),
+                        "total_run_length_mm": round(total_run_len, 3),
+                        "segment_count": len(run),
+                        "pour_ids": pour_ids,
+                        "segment_ids": [s.seg_id for s in run],
+                        "hazards": hazards,
+                        "bridged_same_net_pads": bridged_pads,
+                        "near_foreign_objects": near_foreign,
+                    },
+                )
+            )
+
+    return findings

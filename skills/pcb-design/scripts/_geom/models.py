@@ -37,6 +37,7 @@ ALL_CHECKS = (
     "same_net_overlap",
     "mounting_hole_screw_head_clearance",
     "dangling_trace_stub",
+    "same_net_trace_in_pour",
 )
 
 
@@ -47,8 +48,9 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "sw_bst_via_check",
         "power_plane_via_transition",
         "same_net_overlap",
+        "same_net_trace_in_pour",
     ),
-    "overlap": ("same_net_overlap",),
+    "overlap": ("same_net_overlap", "same_net_trace_in_pour"),
     "diff_pair": (
         "diff_pair_uncoupled",
         "diff_pair_via_asymmetry",
@@ -84,6 +86,7 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "staircase_routing",
         "same_net_overlap",
         "dangling_trace_stub",
+        "same_net_trace_in_pour",
     ),
     "crystal": ("crystal_layout_check",),
 }
@@ -385,6 +388,10 @@ class CheckConfig:
     dangling_stub_normal_error_mm: float = 1.5
     dangling_stub_min_warn_mm: float = 0.05
     dangling_stub_exempt_patterns: list[str] = field(default_factory=list)
+    pour_trace_min_len_mm: float = 0.5
+    pour_trace_fanout_mm: float = 1.5
+    pour_trace_exempt_patterns: list[str] = field(default_factory=list)
+    strict_pour_traces: bool = False
     report_info: bool = False
     enabled_checks: tuple[str, ...] = ALL_CHECKS
     rules_manifest: dict[str, Any] | None = None
