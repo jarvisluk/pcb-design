@@ -397,6 +397,54 @@ class TestAntennaCheck(unittest.TestCase):
         targets = {f["details"]["target"] for f in stitch_warns}
         self.assertEqual(targets, {"board_outline", "Z_OPEN"})
 
+    def test_rf_matching_stub_ipex_void_and_cpwg_symmetry(self) -> None:
+        board = {
+            "units": "mm",
+            "layer_count": 4,
+            "board_outline": [0, 0, 50, 40],
+            "antenna_zones": [
+                {
+                    "id": "Z1",
+                    "bbox": [20, 34, 30, 40],
+                    "layers": "ALL",
+                    "rf_feed_nets": ["RF_ANT"],
+                    "rf_feed_mode": "cpwg",
+                }
+            ],
+            "tracks": [
+                {"net": "RF_ANT", "layer": "Top", "x1": 25, "y1": 20, "x2": 25, "y2": 34, "width": 0.3},
+                # Non-GND trace directly under IPEX RF pad on inner layer
+                {"net": "CLK_100M", "layer": "In1.Cu", "x1": 20, "y1": 15, "x2": 30, "y2": 15, "width": 0.15},
+            ],
+            "pours": [
+                {"id": "gnd_l2", "net": "GND", "layer": "In1.Cu", "bbox": [0, 0, 50, 30]},
+                {"id": "pwr_bot", "net": "VCC_3V3", "layer": "Bottom", "bbox": [0, 0, 50, 30]},
+            ],
+            "vias": [
+                # Only one side (left) has GND stitching vias -> one-sided CPWG WARN
+                {"net": "GND", "x": 24.0, "y": 25.0, "diameter": 0.45},
+                {"net": "GND", "x": 24.0, "y": 30.0, "diameter": 0.45},
+            ],
+            "components": [
+                {"ref": "C_M1", "type": "cap", "package": "0201", "x": 25.0, "y": 22.0, "layer": "Top", "nets": ["RF_ANT", "GND"]},
+                {"ref": "C_M2", "type": "cap", "package": "0402", "x": 25.0, "y": 26.0, "layer": "Top", "nets": ["RF_ANT", "GND"]},
+                {"ref": "J_RF1", "package": "U.FL-R-SMT", "x": 25.0, "y": 15.0, "layer": "Top"},
+            ],
+            "pads": [
+                {"ref": "J_RF1", "net": "RF_ANT", "layer": "Top", "x": 25.0, "y": 15.0, "w": 0.8, "h": 0.8},
+            ],
+        }
+        report = pac.run_checks(board)
+        reasons = {f["details"].get("reason") for f in report["findings"]}
+        self.assertIn("cpwg_one_sided_gnd_fence", reasons)
+        self.assertIn("rf_0201_shunt_l2_clearance", reasons)
+        self.assertIn("ipex_pad_underneath_pour", reasons)
+        self.assertIn("ipex_pad_underneath_trace", reasons)
+        # 0402 cap must be exempt
+        cap_refs = {f["details"].get("comp_ref") for f in report["findings"] if f["check"] == "rf_matching_stub_and_ipex_void"}
+        self.assertIn("C_M1", cap_refs)
+        self.assertNotIn("C_M2", cap_refs)
+
     def test_no_eda_specific_terms(self) -> None:
         src = SCRIPT_PATH.read_text(encoding="utf-8").lower()
         for forbidden in ("easyeda", "lceda", "bridge-server", "49620"):

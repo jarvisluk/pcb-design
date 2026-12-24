@@ -742,6 +742,313 @@ class PcbSiCheckTests(unittest.TestCase):
         r = si.run_audit(board, si.SIConfig(enabled_checks=("fiber_weave_skew_risk",)))
         self.assertEqual(r["summary"]["by_check"]["fiber_weave_skew_risk"]["WARN"], 1)
 
+    def test_board1_to_p2_preserves_stackup_thickness_and_diffpair_meta(self):
+        raw = {
+            "units": "mm",
+            "stackup": [
+                {"name": "Top", "type": "signal", "thickness_mm": 0.035, "dielectric_below_mm": 0.18},
+                {"name": "In1.Cu", "type": "plane", "net": "GND", "thickness_mm": 0.017, "dielectric_below_mm": 1.2},
+            ],
+            "diffPairs": [
+                {
+                    "name": "PCIE0",
+                    "pos": "PCIE0_P",
+                    "neg": "PCIE0_N",
+                    "width_mm": 0.12,
+                    "spacing_mm": 0.15,
+                    "interface": "PCIe",
+                    "data_rate_gbps": 8.0,
+                    "bus_group": "PCIE_X4",
+                }
+            ],
+            "vias": [
+                {"id": "v1", "net": "PCIE0_P", "x": 1, "y": 1, "d": 0.45, "hole": 0.2, "has_nfp": True, "via_fill": "conductive_epoxy", "backdrill_depth_mm": 0.8},
+                {"id": "v2", "net": "PCIE0_N", "x": 2, "y": 1, "d": 0.45, "hole": 0.2, "antipad_mm": 0.65},
+            ],
+            "components": [
+                {"ref": "L1", "x": 10, "y": 10, "layer": "Top", "package": "0402", "shielded": False, "keepout_layers": ["In1.Cu"]},
+            ],
+        }
+        b1 = si.parse_board(raw)
+        self.assertFalse(b1.vias[0].antipad_explicit)
+        self.assertTrue(b1.vias[0].has_nfp)
+        self.assertEqual(b1.vias[0].via_fill, "conductive_epoxy")
+        self.assertAlmostEqual(b1.vias[0].backdrill_depth_mm, 0.8)
+        self.assertTrue(b1.vias[1].antipad_explicit)
+        self.assertAlmostEqual(b1.vias[1].antipad_mm, 0.65)
+        self.assertEqual(b1.components[0].package, "0402")
+        self.assertIs(b1.components[0].shielded, False)
+        self.assertEqual(b1.components[0].keepout_layers, ("In1.Cu",))
+
+        from _si.parsing import _board1_to_p2
+        b2 = _board1_to_p2(b1)
+        self.assertAlmostEqual(b2.stackup[0].thickness_mm, 0.035)
+        self.assertAlmostEqual(b2.stackup[1].thickness_mm, 0.017)
+        self.assertAlmostEqual(b2.diff_pairs[0].width_mm, 0.12)
+        self.assertAlmostEqual(b2.diff_pairs[0].spacing_mm, 0.15)
+        self.assertEqual(b2.diff_pairs[0].interface, "PCIe")
+        self.assertAlmostEqual(b2.diff_pairs[0].data_rate_gbps, 8.0)
+        self.assertEqual(b2.diff_pairs[0].bus_group, "PCIE_X4")
+
+    def test_ac_coupling_cap_pad_void_and_placement(self):
+        board = {
+            "units": "mm",
+            "stackup": [
+                {"name": "Top", "type": "signal", "z_mm": 0.0, "dielectric_below_mm": 0.18},
+                {"name": "In1.Cu", "type": "plane", "net": "GND", "z_mm": 0.18, "dielectric_below_mm": 1.0},
+                {"name": "In2.Cu", "type": "plane", "net": "VCC", "z_mm": 1.18, "dielectric_below_mm": 0.18},
+                {"name": "Bottom", "type": "signal", "z_mm": 1.36},
+            ],
+            "pours": [
+                {
+                    "id": "gnd1",
+                    "net": "GND",
+                    "layer": "In1.Cu",
+                    "bbox": [0, 0, 50, 50],
+                    "voids": [{"bbox": [40, 40, 42, 42]}],
+                }
+            ],
+            "diffPairs": [
+                {"name": "USB3_TX", "pos": "USB3_TX_P", "neg": "USB3_TX_N", "data_rate_gbps": 5.0},
+                {"name": "USB2_D", "pos": "USB2_DP", "neg": "USB2_DN", "data_rate_gbps": 0.48},
+            ],
+            "components": [
+                {"ref": "C1", "type": "cap", "package": "0805", "x": 10.0, "y": 10.0, "layer": "Top", "nets": ["USB3_TX_P", "USB3_TX_P_C"]},
+                {"ref": "C2", "type": "cap", "package": "0603", "x": 13.0, "y": 11.0, "layer": "Top", "nets": ["USB3_TX_N", "USB3_TX_N_C"]},
+                # Exempt shunt cap to GND
+                {"ref": "C3", "type": "cap", "package": "0805", "x": 20.0, "y": 10.0, "layer": "Top", "nets": ["USB3_TX_P", "GND"]},
+                # Exempt < 5 Gbps cap
+                {"ref": "C4", "type": "cap", "package": "0805", "x": 25.0, "y": 10.0, "layer": "Top", "nets": ["USB2_DP", "USB2_DP_C"]},
+            ],
+            "tracks": [
+                {"id": "t1", "net": "USB3_TX_P", "layer": "Top", "sx": 0, "sy": 10, "ex": 20, "ey": 10, "w": 0.12},
+            ],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("ac_coupling_cap_pad_void_and_placement",)))
+        findings = r["findings"]
+        kinds = {f["details"]["kind"] for f in findings}
+        self.assertIn("oversized_package", kinds)
+        self.assertIn("suboptimal_package", kinds)
+        self.assertIn("asymmetric_ac_cap_placement", kinds)
+        self.assertIn("unvoided_ac_cap_pad", kinds)
+        # Shunt C3 and < 5G C4 must be exempt
+        refs = {f["details"].get("comp_ref") for f in findings}
+        self.assertNotIn("C3", refs)
+        self.assertNotIn("C4", refs)
+
+    def test_diff_pair_via_antipad_and_nfp(self):
+        board = {
+            "units": "mm",
+            "diffPairs": [{"name": "PCIE0", "pos": "PCIE0_P", "neg": "PCIE0_N", "data_rate_gbps": 8.0}],
+            "vias": [
+                # Explicit undersized antipad -> WARN
+                {"id": "v1", "net": "PCIE0_P", "x": 5, "y": 5, "d": 0.4, "hole": 0.2, "antipad_mm": 0.65},
+                # Synthetic default (no antipad_mm) -> MUST NOT fail
+                {"id": "v2", "net": "PCIE0_N", "x": 6, "y": 5, "d": 0.4, "hole": 0.2},
+                # Explicit NFP -> WARN
+                {"id": "v3", "net": "PCIE0_P", "x": 7, "y": 5, "d": 0.4, "hole": 0.2, "antipad_mm": 0.9, "has_nfp": True},
+            ],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("diff_pair_via_antipad_and_nfp",)))
+        self.assertEqual(len(r["findings"]), 2)
+        kinds = {f["details"]["kind"] for f in r["findings"]}
+        self.assertEqual(kinds, {"undersized_antipad", "non_functional_pad"})
+
+    def test_plane_edge_90mil_and_twenty_h_layer_guard(self):
+        board_4l = {
+            "units": "mm",
+            "stackup": [
+                {"name": "Top", "type": "signal", "z_mm": 0.0, "dielectric_below_mm": 0.18},
+                {"name": "In1.Cu", "type": "plane", "net": "GND", "z_mm": 0.18, "dielectric_below_mm": 1.0},
+                {"name": "In2.Cu", "type": "plane", "net": "VCC", "z_mm": 1.18, "dielectric_below_mm": 0.18},
+                {"name": "Bottom", "type": "signal", "z_mm": 1.36},
+            ],
+            "pours": [
+                {"id": "gnd1", "net": "GND", "layer": "In1.Cu", "bbox": [0, 0, 50, 50]},
+                {"id": "pwr1", "net": "VCC", "layer": "In2.Cu", "bbox": [0, 0, 50, 50]},
+            ],
+            "diffPairs": [{"name": "PCIE_TX", "pos": "PCIE_TX_P", "neg": "PCIE_TX_N", "data_rate_gbps": 8.0}],
+            "tracks": [
+                # 1.5 mm from plane edge: passes 3H (0.54 mm) but violates 90 mil (2.286 mm)
+                {"id": "t1", "net": "PCIE_TX_P", "layer": "Top", "sx": 10.0, "sy": 1.5, "ex": 20.0, "ey": 1.5, "w": 0.12},
+            ],
+        }
+        r = si.run_audit(board_4l, si.SIConfig(enabled_checks=("plane_edge_clearance",), report_info=True))
+        kinds = {f["details"]["kind"] for f in r["findings"]}
+        self.assertIn("reference_plane_edge_90mil", kinds)
+        self.assertIn("twenty_h_rule_skipped_low_layer_count", kinds)
+        self.assertNotIn("twenty_h_rule", kinds)
+
+    def test_ddr4_reference_plane_net_check(self):
+        board = {
+            "units": "mm",
+            "stackup": [
+                {"name": "Top", "type": "signal", "z_mm": 0.0, "dielectric_below_mm": 0.18},
+                {"name": "In1.Cu", "type": "plane", "net": "VPP", "z_mm": 0.18, "dielectric_below_mm": 1.0},
+            ],
+            "pours": [
+                {"id": "p1", "net": "VPP", "layer": "In1.Cu", "bbox": [0, 0, 50, 50]},
+            ],
+            "tracks": [
+                {"id": "dq1", "net": "DDR4_DQ0", "layer": "Top", "sx": 5, "sy": 5, "ex": 20, "ey": 5, "w": 0.1},
+                {"id": "ca1", "net": "DDR4_CA0", "layer": "Top", "sx": 5, "sy": 10, "ex": 20, "ey": 10, "w": 0.1},
+            ],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("ddr4_reference_plane_net_check",)))
+        self.assertEqual(len(r["findings"]), 2)
+        self.assertTrue(all(f["severity"] == "ERROR" for f in r["findings"]))
+
+    def test_dcdc_inductor_copper_keepout_and_hot_loop(self):
+        board = {
+            "units": "mm",
+            "stackup": [
+                {"name": "Top", "type": "signal", "z_mm": 0.0, "dielectric_below_mm": 0.18},
+                {"name": "In1.Cu", "type": "plane", "net": "GND", "z_mm": 0.18, "dielectric_below_mm": 1.0},
+                {"name": "In2.Cu", "type": "plane", "net": "VCC", "z_mm": 1.18, "dielectric_below_mm": 0.18},
+                {"name": "Bottom", "type": "signal", "z_mm": 1.36},
+            ],
+            "pours": [
+                # Voided under C1 so CIN misses L2 GND plane, solid under L1
+                {"id": "gnd1", "net": "GND", "layer": "In1.Cu", "bbox": [0, 0, 50, 50], "voids": [{"bbox": [24, 24, 28, 28]}]},
+            ],
+            "components": [
+                {"ref": "L1", "type": "inductor", "x": 10, "y": 10, "layer": "Top", "shielded": False, "keepout_layers": ["In1.Cu"], "nets": ["SW1", "VOUT"]},
+                {"ref": "L2", "type": "inductor", "x": 40, "y": 40, "layer": "Top", "shielded": True, "nets": ["SW2", "VOUT2"]},
+                {"ref": "U1", "type": "ic", "x": 24, "y": 24, "layer": "Top", "nets": ["SW1", "VIN", "GND"]},
+                {"ref": "C1", "type": "cap", "x": 26, "y": 26, "layer": "Top", "nets": ["VIN", "GND"]},
+            ],
+            "pads": [
+                {"id": "c1g", "comp": "C1", "net": "GND", "layer": "Top", "x": 26, "y": 26, "w": 0.6, "h": 0.6},
+            ],
+            "vias": [
+                {"id": "vg1", "net": "GND", "x": 26.5, "y": 26, "d": 0.4, "hole": 0.2},  # only 1 GND via (< 2)
+            ],
+            "tracks": [
+                {"id": "fb1", "net": "VFB", "layer": "In1.Cu", "sx": 8, "sy": 10, "ex": 12, "ey": 10, "w": 0.15},
+            ],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("dcdc_inductor_copper_keepout", "dcdc_hot_loop_l2_gnd_and_cin_vias")))
+        ind_f = [f for f in r["findings"] if f["check"] == "dcdc_inductor_copper_keepout"]
+        hot_f = [f for f in r["findings"] if f["check"] == "dcdc_hot_loop_l2_gnd_and_cin_vias"]
+        self.assertTrue(len(ind_f) >= 2)
+        self.assertTrue(all(f["details"]["inductor_ref"] == "L1" for f in ind_f))  # L2 shielded exempt
+        self.assertEqual(len(hot_f), 2)
+
+    def test_inter_layer_broadside_crosstalk(self):
+        board = {
+            "units": "mm",
+            "stackup": [
+                {"name": "Top", "type": "signal", "z_mm": 0.0, "dielectric_below_mm": 0.18},
+                {"name": "In1.Cu", "type": "signal", "z_mm": 0.18, "dielectric_below_mm": 1.0},
+                {"name": "In2.Cu", "type": "plane", "net": "GND", "z_mm": 1.18, "dielectric_below_mm": 0.18},
+                {"name": "Bottom", "type": "signal", "z_mm": 1.36},
+            ],
+            "tracks": [
+                {"id": "a1", "net": "CLK_100M", "layer": "Top", "sx": 0, "sy": 10, "ex": 20, "ey": 10, "w": 0.15},
+                {"id": "b1", "net": "USB_DP", "layer": "In1.Cu", "sx": 0, "sy": 10.1, "ex": 20, "ey": 10.1, "w": 0.15},
+                # Orthogonal crossing -> exempt
+                {"id": "c1", "net": "ETH_TX0", "layer": "In1.Cu", "sx": 10, "sy": 0, "ex": 10, "ey": 20, "w": 0.15},
+            ],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("inter_layer_broadside_crosstalk",)))
+        self.assertEqual(len(r["findings"]), 1)
+        self.assertEqual(r["findings"][0]["severity"], "WARN")
+
+    def test_diff_pair_breakout_meander_and_inter_pair_skew(self):
+        board = {
+            "units": "mm",
+            "diffPairs": [
+                {"name": "PCIE_L0", "pos": "P0_P", "neg": "P0_N", "width_mm": 0.12, "spacing_mm": 0.15, "interface": "PCIe", "data_rate_gbps": 8.0, "bus_group": "PCIE_BUS"},
+                {"name": "PCIE_L1", "pos": "P1_P", "neg": "P1_N", "width_mm": 0.12, "spacing_mm": 0.15, "interface": "PCIe", "data_rate_gbps": 8.0, "bus_group": "PCIE_BUS"},
+            ],
+            "tracks": [
+                # P0: long uncoupled breakout (10 mm) at start, then coupled
+                {"id": "p0a", "net": "P0_P", "layer": "Top", "sx": 0, "sy": 0, "ex": 10, "ey": 0, "w": 0.12},
+                {"id": "p0b", "net": "P0_P", "layer": "Top", "sx": 10, "sy": 0, "ex": 30, "ey": 0, "w": 0.12},
+                {"id": "n0a", "net": "P0_N", "layer": "Top", "sx": 0, "sy": 2, "ex": 10, "ey": 2, "w": 0.12},
+                {"id": "n0b", "net": "P0_N", "layer": "Top", "sx": 10, "sy": 0.27, "ex": 30, "ey": 0.27, "w": 0.12},
+                # Tight meander on P1_P (3 non-adjacent parallel segments with gap 0.28 mm < 5W=0.6 mm)
+                {"id": "m1", "net": "P1_P", "layer": "Top", "sx": 0, "sy": 10, "ex": 2, "ey": 10, "w": 0.12},
+                {"id": "m2", "net": "P1_P", "layer": "Top", "sx": 2, "sy": 10, "ex": 2, "ey": 10.4, "w": 0.12},
+                {"id": "m3", "net": "P1_P", "layer": "Top", "sx": 0, "sy": 10.4, "ex": 2, "ey": 10.4, "w": 0.12},
+                {"id": "n1", "net": "P1_N", "layer": "Top", "sx": 0, "sy": 11, "ex": 5, "ey": 11, "w": 0.12},
+            ],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("diff_pair_breakout_and_meander_5w", "diff_pair_inter_pair_skew")))
+        bm_f = [f for f in r["findings"] if f["check"] == "diff_pair_breakout_and_meander_5w"]
+        sk_f = [f for f in r["findings"] if f["check"] == "diff_pair_inter_pair_skew"]
+        subchecks = {f["details"]["subcheck"] for f in bm_f}
+        self.assertIn("uncoupled_breakout", subchecks)
+        self.assertIn("meander_self_spacing", subchecks)
+        self.assertEqual(len(sk_f), 1)
+        self.assertEqual(sk_f[0]["details"]["bus_group"], "PCIE_BUS")
+
+    def test_via_stub_backdrill_and_nyquist(self):
+        board = {
+            "units": "mm",
+            "stackup": [
+                {"name": "Top", "type": "signal", "z_mm": 0.0, "er": 4.0},
+                {"name": "In1.Cu", "type": "signal", "z_mm": 0.2, "er": 4.0},
+                {"name": "In2.Cu", "type": "plane", "net": "GND", "z_mm": 1.4, "er": 4.0},
+                {"name": "Bottom", "type": "signal", "z_mm": 1.6, "er": 4.0},
+            ],
+            "diffPairs": [{"name": "PCIE_G4", "pos": "PCIE4_P", "neg": "PCIE4_N", "data_rate_gbps": 16.0}],
+            "tracks": [
+                {"id": "t1", "net": "PCIE4_P", "layer": "Top", "sx": 0, "sy": 0, "ex": 5, "ey": 0, "w": 0.12},
+                {"id": "t2", "net": "PCIE4_P", "layer": "In1.Cu", "sx": 5, "sy": 0, "ex": 10, "ey": 0, "w": 0.12},
+                {"id": "t3", "net": "PCIE4_N", "layer": "Top", "sx": 0, "sy": 1, "ex": 5, "ey": 1, "w": 0.12},
+                {"id": "t4", "net": "PCIE4_N", "layer": "In1.Cu", "sx": 5, "sy": 1, "ex": 10, "ey": 1, "w": 0.12},
+            ],
+            "vias": [
+                # 1.4 mm stub backdrilled by 1.2 mm -> 0.2 mm remaining (PASS)
+                {"id": "v1", "net": "PCIE4_P", "x": 5, "y": 0, "d": 0.45, "hole": 0.2, "backdrill_depth_mm": 1.2},
+                # 1.4 mm stub without backdrill -> ERROR with Nyquist comparison
+                {"id": "v2", "net": "PCIE4_N", "x": 5, "y": 1, "d": 0.45, "hole": 0.2},
+            ],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("via_stub_length",)))
+        self.assertEqual(len(r["findings"]), 1)
+        f = r["findings"][0]
+        self.assertEqual(f["net"], "PCIE4_N")
+        self.assertEqual(f["severity"], "ERROR")
+        self.assertIn("nyquist_ghz", f["details"])
+
+    def test_esd_tvs_gnd_vias_epoxy_parallel_and_kelvin_inductor(self):
+        board = {
+            "units": "mm",
+            "stackup": [
+                {"name": "Top", "type": "signal", "z_mm": 0.0, "dielectric_below_mm": 0.18},
+                {"name": "In1.Cu", "type": "plane", "net": "GND", "z_mm": 0.18},
+            ],
+            "components": [
+                {"ref": "J1", "type": "connector", "x": 0, "y": 0, "layer": "Top"},
+                {"ref": "TVS1", "type": "tvs", "x": 4, "y": 0, "layer": "Top"},
+                {"ref": "L1", "type": "inductor", "x": 20, "y": 20, "layer": "Top"},
+            ],
+            "pads": [
+                {"id": "j1p", "comp": "J1", "net": "USB_DP", "layer": "Top", "x": 0, "y": 0, "w": 0.5, "h": 0.5},
+                {"id": "t1p", "comp": "TVS1", "net": "USB_DP", "layer": "Top", "x": 4, "y": 0, "w": 0.5, "h": 0.5},
+                {"id": "t1g", "comp": "TVS1", "net": "GND", "layer": "Top", "x": 4, "y": 1, "w": 0.5, "h": 0.5},
+            ],
+            "vias": [
+                # Only 1 GND via near TVS1 GND pad and it uses conductive_epoxy
+                {"id": "vg1", "net": "GND", "x": 4.5, "y": 1, "d": 0.4, "hole": 0.2, "via_fill": "conductive_epoxy"},
+            ],
+            "tracks": [
+                {"id": "u1", "net": "USB_DP", "layer": "Top", "sx": 0, "sy": 0, "ex": 4, "ey": 0, "w": 0.2},
+                {"id": "s1", "net": "GPIO_SENS", "layer": "Top", "sx": 0, "sy": 0.4, "ex": 4, "ey": 0.4, "w": 0.2},
+                {"id": "fb1", "net": "VFB", "layer": "Top", "sx": 18, "sy": 20, "ex": 22, "ey": 20, "w": 0.15},
+            ],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("esd_tvs_path_via_and_stub", "kelvin_sense_noise_crossing")))
+        esd_subs = {f["details"]["subcheck"] for f in r["findings"] if f["check"] == "esd_tvs_path_via_and_stub"}
+        self.assertIn("tvs_gnd_via_insufficient", esd_subs)
+        self.assertIn("tvs_gnd_via_conductive_epoxy", esd_subs)
+        self.assertIn("unprotected_tvs_parallel_coupling", esd_subs)
+        kelv_f = [f for f in r["findings"] if f["check"] == "kelvin_sense_noise_crossing"]
+        self.assertEqual(len(kelv_f), 1)
+        self.assertEqual(kelv_f[0]["details"]["subcheck"], "kelvin_near_inductor")
+
 
 if __name__ == "__main__":
     unittest.main()

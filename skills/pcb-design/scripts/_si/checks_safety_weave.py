@@ -339,6 +339,140 @@ def _check_esd_tvs_path_via_and_stub(
                                 },
                             )
                         )
+
+            # (c) Unprotected connector-to-TVS segment parallelism vs other signal traces (< 3W gap)
+            dp_partner: Dict[str, str] = {}
+            for dp in board.diff_pairs:
+                dp_partner[dp.pos_net] = dp.neg_net
+                dp_partner[dp.neg_net] = dp.pos_net
+            partner_net = dp_partner.get(net, "")
+            unprot_segs = [
+                tr for tr in net_tracks
+                if tr.layer == cp.layer
+                and (
+                    point_to_segment_distance(cp.center, (tr.sx, tr.sy), (tr.ex, tr.ey)) <= max(1.5, dist_ct * 0.6)
+                    or point_to_segment_distance(tp.center, (tr.sx, tr.sy), (tr.ex, tr.ey)) <= max(1.5, dist_ct * 0.6)
+                )
+            ]
+            seen_par: Set[Tuple[str, str]] = set()
+            for useg in unprot_segs:
+                u_dx, u_dy = useg.ex - useg.sx, useg.ey - useg.sy
+                u_len = math.hypot(u_dx, u_dy)
+                if u_len <= 1e-6:
+                    continue
+                for otr in board.tracks:
+                    if not otr.net or otr.net == net or otr.net == partner_net:
+                        continue
+                    if otr.layer != useg.layer:
+                        continue
+                    if is_ground_net(otr.net) or is_power_net(otr.net):
+                        continue
+                    o_dx, o_dy = otr.ex - otr.sx, otr.ey - otr.sy
+                    o_len = math.hypot(o_dx, o_dy)
+                    if o_len <= 1e-6:
+                        continue
+                    cos_a = min(1.0, abs((u_dx * o_dx + u_dy * o_dy) / (u_len * o_len)))
+                    if math.degrees(math.acos(cos_a)) > 15.0:
+                        continue
+                    d_cc = _seg_to_seg_dist((useg.sx, useg.sy), (useg.ex, useg.ey), (otr.sx, otr.sy), (otr.ex, otr.ey))
+                    w_max = max(useg.width, otr.width)
+                    gap = d_cc - 0.5 * (useg.width + otr.width)
+                    if gap < 3.0 * w_max - EPS:
+                        pk = (useg.id, otr.net)
+                        if pk in seen_par:
+                            continue
+                        seen_par.add(pk)
+                        findings.append(
+                            Finding(
+                                check="esd_tvs_path_via_and_stub",
+                                severity="WARN",
+                                net=net,
+                                layer=useg.layer,
+                                message=(
+                                    f"Unprotected connector-to-TVS trace {useg.id} ({net}) runs parallel "
+                                    f"to {otr.net} with gap {gap:.3f} mm (< 3W = {3.0 * w_max:.3f} mm)"
+                                ),
+                                coords_mm=[[round((useg.sx + useg.ex) * 0.5, 4), round((useg.sy + useg.ey) * 0.5, 4)]],
+                                details={
+                                    "subcheck": "unprotected_tvs_parallel_coupling",
+                                    "unprotected_track_id": useg.id,
+                                    "coupled_net": otr.net,
+                                    "gap_mm": round(gap, 4),
+                                    "required_gap_mm": round(3.0 * w_max, 4),
+                                },
+                            )
+                        )
+
+    # (d) TVS GND pad return via count & conductive_epoxy VIP check
+    is_multilayer = len(board.stackup) >= 2 or len(board.pours) > 0
+    gnd_vias = [v for v in board.vias if is_ground_net(v.net)]
+    for tvs_ref in sorted(tvs_refs):
+        tvs_gnd_pads = [p for p in board.pads if p.comp == tvs_ref and is_ground_net(p.net)]
+        for gp in tvs_gnd_pads:
+            near_vias = [
+                v for v in gnd_vias
+                if point_to_point_distance(gp.center, v.center) <= 2.0 + EPS
+            ]
+            if is_multilayer and len(near_vias) == 0:
+                findings.append(
+                    Finding(
+                        check="esd_tvs_path_via_and_stub",
+                        severity="ERROR",
+                        net=gp.net,
+                        layer=gp.layer,
+                        message=(
+                            f"ESD/TVS {tvs_ref} GND pad has 0 GND return vias within 2.0 mm "
+                            f"on multilayer board"
+                        ),
+                        coords_mm=[[round(gp.x, 4), round(gp.y, 4)]],
+                        details={
+                            "subcheck": "tvs_gnd_via_missing",
+                            "tvs_ref": tvs_ref,
+                            "gnd_via_count": 0,
+                        },
+                    )
+                )
+            elif len(near_vias) < 2:
+                findings.append(
+                    Finding(
+                        check="esd_tvs_path_via_and_stub",
+                        severity="WARN",
+                        net=gp.net,
+                        layer=gp.layer,
+                        message=(
+                            f"ESD/TVS {tvs_ref} GND pad has only {len(near_vias)} GND return via "
+                            f"within 2.0 mm (recommended >= 2)"
+                        ),
+                        coords_mm=[[round(gp.x, 4), round(gp.y, 4)]],
+                        details={
+                            "subcheck": "tvs_gnd_via_insufficient",
+                            "tvs_ref": tvs_ref,
+                            "gnd_via_count": len(near_vias),
+                            "min_required": 2,
+                        },
+                    )
+                )
+            for nv in near_vias:
+                if nv.via_fill == "conductive_epoxy":
+                    findings.append(
+                        Finding(
+                            check="esd_tvs_path_via_and_stub",
+                            severity="WARN",
+                            net=gp.net,
+                            layer=gp.layer,
+                            message=(
+                                f"ESD/TVS {tvs_ref} GND via {nv.id} uses conductive_epoxy fill "
+                                f"(risk of high surge impedance / thermal failure under ESD)"
+                            ),
+                            coords_mm=[[round(nv.x, 4), round(nv.y, 4)]],
+                            details={
+                                "subcheck": "tvs_gnd_via_conductive_epoxy",
+                                "tvs_ref": tvs_ref,
+                                "via_id": nv.id,
+                                "via_fill": nv.via_fill,
+                            },
+                        )
+                    )
     return findings
 
 
@@ -723,7 +857,12 @@ def _check_kelvin_sense_noise_crossing(
         pr for pr in board.pours
         if pr.net and not is_ground_net(pr.net) and _SW_AGGRESSOR_RE.search(pr.net)
     ]
-    if not kelvin_tracks or (not sw_tracks and not sw_pours):
+    inductor_comps = [
+        c for c in board.components
+        if re.match(r"^L\d+", c.ref, re.IGNORECASE)
+        or (c.comp_type or "").strip().lower() in ("inductor", "choke", "l")
+    ]
+    if not kelvin_tracks or (not sw_tracks and not sw_pours and not inductor_comps):
         return findings
 
     # Build layer adjacency map from stackup
@@ -800,6 +939,46 @@ def _check_kelvin_sense_noise_crossing(
                             "aggressor_layer": st.layer,
                             "crosses": crosses,
                             "distance_mm": round(d_min, 4),
+                        },
+                    )
+                )
+
+        # Check Kelvin/FB/sense traces crossing or within 1.0 mm of inductor (L*) bodies
+        for ind in inductor_comps:
+            same_l = canonical_layer_name(kt.layer) == canonical_layer_name(ind.layer)
+            adj_l = canonical_layer_name(ind.layer) in adj_layers.get(canonical_layer_name(kt.layer), set())
+            if not (same_l or adj_l):
+                continue
+            ind_pads = [p for p in board.pads if p.comp == ind.ref]
+            if len(ind_pads) >= 2:
+                xs = [p.x - p.width * 0.5 for p in ind_pads] + [p.x + p.width * 0.5 for p in ind_pads]
+                ys = [p.y - p.height * 0.5 for p in ind_pads] + [p.y + p.height * 0.5 for p in ind_pads]
+                body = bbox_to_polygon([min(xs), min(ys), max(xs), max(ys)])
+            else:
+                body = bbox_to_polygon([ind.x - 1.5, ind.y - 1.5, ind.x + 1.5, ind.y + 1.5])
+            d_ind = segment_to_polygon_distance((kt.sx, kt.sy), (kt.ex, kt.ey), body)
+            if d_ind < 1.0 - EPS:
+                crosses_ind = d_ind <= EPS
+                mid = ((kt.sx + kt.ex) * 0.5, (kt.sy + kt.ey) * 0.5)
+                findings.append(
+                    Finding(
+                        check="kelvin_sense_noise_crossing",
+                        severity="ERROR" if (crosses_ind and same_l) else "WARN",
+                        net=kt.net,
+                        layer=kt.layer,
+                        message=(
+                            f"Kelvin/sense trace {kt.id} ({kt.net}, {kt.layer}) "
+                            f"{'crosses' if crosses_ind else f'is {d_ind:.2f} mm from'} "
+                            f"inductor {ind.ref} ({ind.layer}) body"
+                        ),
+                        coords_mm=[[round(mid[0], 4), round(mid[1], 4)]],
+                        details={
+                            "subcheck": "kelvin_near_inductor",
+                            "sense_track_id": kt.id,
+                            "inductor_ref": ind.ref,
+                            "inductor_layer": ind.layer,
+                            "distance_mm": round(d_ind, 4),
+                            "crosses": crosses_ind,
                         },
                     )
                 )

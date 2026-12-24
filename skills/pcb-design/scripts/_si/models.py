@@ -90,6 +90,7 @@ class StackupLayer:
     dielectric_above_mm: Optional[float] = None
     er: float = 4.2
     net: Optional[str] = None
+    thickness_mm: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -131,6 +132,10 @@ class Via:
     antipad_mm: float
     start_layer: Optional[str] = None
     end_layer: Optional[str] = None
+    antipad_explicit: bool = False
+    has_nfp: Optional[bool] = None
+    via_fill: str = ""
+    backdrill_depth_mm: Optional[float] = None
 
     @property
     def center(self) -> Point:
@@ -175,6 +180,8 @@ class DiffPair:
     spacing_mm: Optional[float] = None
     interface: str = ""
     speed_tier: str = ""
+    data_rate_gbps: Optional[float] = None
+    bus_group: str = ""
 
 
 @dataclass(frozen=True)
@@ -202,6 +209,9 @@ class Component:
     comp_type: Optional[str] = None
     value: Optional[str] = None
     nets: Tuple[str, ...] = ()
+    package: str = ""
+    shielded: Optional[bool] = None
+    keepout_layers: Tuple[str, ...] = ()
 
     @property
     def center(self) -> Point:
@@ -494,6 +504,11 @@ class _P2Via:
     layer_span: str = "through"
     start_layer: str = ""
     end_layer: str = ""
+    antipad_mm: Optional[float] = None
+    antipad_explicit: bool = False
+    has_nfp: Optional[bool] = None
+    via_fill: str = ""
+    backdrill_depth_mm: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -503,6 +518,10 @@ class _P2DiffPair:
     name: str = ""
     interface: str = ""
     speed_tier: str = ""
+    width_mm: Optional[float] = None
+    spacing_mm: Optional[float] = None
+    data_rate_gbps: Optional[float] = None
+    bus_group: str = ""
 
 
 @dataclass(frozen=True)
@@ -646,9 +665,17 @@ ALL_CHECKS: Tuple[str, ...] = (
     "ref_plane_transition_return",
     "plane_edge_clearance",
     "antipad_slot_crossing",
+    "ac_coupling_cap_pad_void_and_placement",
+    "diff_pair_via_antipad_and_nfp",
+    "ddr4_reference_plane_net_check",
+    "dcdc_inductor_copper_keepout",
+    "dcdc_hot_loop_l2_gnd_and_cin_vias",
     "inter_net_crosstalk_spacing",
+    "inter_layer_broadside_crosstalk",
     "via_stub_length",
     "diff_pair_local_skew",
+    "diff_pair_breakout_and_meander_5w",
+    "diff_pair_inter_pair_skew",
     "esd_tvs_path_via_and_stub",
     "isolation_barrier_and_hv_clearance",
     "kelvin_sense_noise_crossing",

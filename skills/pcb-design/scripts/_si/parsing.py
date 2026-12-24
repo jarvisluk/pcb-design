@@ -278,6 +278,9 @@ def _infer_stackup(
             er_raw = item.get("er", 4.2)
             above = below_list[idx - 1] if idx > 0 else None
             net = item.get("net")
+            thick_raw = item.get("thickness_mm")
+            if thick_raw is None:
+                thick_raw = item.get("copper_thickness_mm", 0.0)
             layers.append(
                 StackupLayer(
                     name=name,
@@ -288,6 +291,7 @@ def _infer_stackup(
                     dielectric_above_mm=above,
                     er=float(er_raw) if er_raw is not None else 4.2,
                     net=str(net) if net else None,
+                    thickness_mm=float(thick_raw) if thick_raw is not None else 0.0,
                 )
             )
         return layers
@@ -396,12 +400,21 @@ def parse_board(raw: Dict[str, Any]) -> BoardData:
         hole_mm = float(hole_raw) * scale
 
         antipad_raw = item.get("antipad_mm")
+        antipad_explicit = False
         if antipad_raw is not None:
             antipad_mm = float(antipad_raw)
+            antipad_explicit = True
         elif item.get("antipad") is not None:
             antipad_mm = float(item["antipad"]) * scale
+            antipad_explicit = True
         else:
             antipad_mm = max(d_mm + 0.30, hole_mm + 0.50)
+
+        has_nfp_raw = item.get("has_nfp")
+        has_nfp = bool(has_nfp_raw) if has_nfp_raw is not None else None
+        via_fill = str(item.get("via_fill", "") or "").strip().lower()
+        bd_raw = item.get("backdrill_depth_mm")
+        backdrill_depth_mm = float(bd_raw) if bd_raw is not None else None
 
         start_l = item.get("start_layer")
         end_l = item.get("end_layer")
@@ -420,6 +433,10 @@ def parse_board(raw: Dict[str, Any]) -> BoardData:
                 antipad_mm=antipad_mm,
                 start_layer=canonical_layer_name(start_l, total_layers=total_layers) if start_l else None,
                 end_layer=canonical_layer_name(end_l, total_layers=total_layers) if end_l else None,
+                antipad_explicit=antipad_explicit,
+                has_nfp=has_nfp,
+                via_fill=via_fill,
+                backdrill_depth_mm=backdrill_depth_mm,
             )
         )
 
@@ -470,6 +487,15 @@ def parse_board(raw: Dict[str, Any]) -> BoardData:
             or item.get("n")
             or ""
         )
+        dr_val: Optional[float] = None
+        for k in ("data_rate_gbps", "dataRateGbps", "rate_gbps", "speed_gbps", "bitrate_gbps", "gbps"):
+            if item.get(k) is not None:
+                try:
+                    dr_val = float(item[k])
+                except (TypeError, ValueError):
+                    dr_val = None
+                break
+        bus_group = str(item.get("bus_group") or item.get("busGroup") or item.get("group") or "").strip()
         diff_pairs.append(
             DiffPair(
                 name=str(item.get("name", f"DP{idx}")),
@@ -479,6 +505,8 @@ def parse_board(raw: Dict[str, Any]) -> BoardData:
                 spacing_mm=float(item["spacing_mm"]) if item.get("spacing_mm") is not None else None,
                 interface=str(item.get("interface", "") or ""),
                 speed_tier=str(item.get("speed_tier", "") or item.get("netclass", "") or ""),
+                data_rate_gbps=dr_val,
+                bus_group=bus_group,
             )
         )
 
@@ -569,6 +597,19 @@ def parse_board(raw: Dict[str, Any]) -> BoardData:
                     nets_set.add(str(n))
         if ref in pad_nets_by_comp:
             nets_set.update(pad_nets_by_comp[ref])
+        pkg = str(item.get("package") or item.get("footprint") or item.get("pkg") or "").strip()
+        shielded_raw = item.get("shielded")
+        shielded = bool(shielded_raw) if shielded_raw is not None else None
+        ko_raw = item.get("keepout_layers")
+        ko_layers: Tuple[str, ...] = ()
+        if isinstance(ko_raw, (list, tuple)):
+            ko_layers = tuple(
+                canonical_layer_name(str(l), total_layers=total_layers)
+                for l in ko_raw
+                if str(l).strip()
+            )
+        elif isinstance(ko_raw, str) and ko_raw.strip():
+            ko_layers = (canonical_layer_name(ko_raw.strip(), total_layers=total_layers),)
         components.append(
             Component(
                 ref=ref,
@@ -578,6 +619,9 @@ def parse_board(raw: Dict[str, Any]) -> BoardData:
                 comp_type=str(item["type"]) if item.get("type") else None,
                 value=str(item["value"]) if item.get("value") else None,
                 nets=tuple(sorted(nets_set)),
+                package=pkg,
+                shielded=shielded,
+                keepout_layers=ko_layers,
             )
         )
 
@@ -642,6 +686,11 @@ def _P2load_board_from_dict(data: Dict[str, Any]) -> _P2BoardData:
             layer_span=str(v.get("layer_span", "through")),
             start_layer=str(v.get("start_layer", "")),
             end_layer=str(v.get("end_layer", "")),
+            antipad_mm=float(v["antipad_mm"]) if v.get("antipad_mm") is not None else None,
+            antipad_explicit=v.get("antipad_mm") is not None,
+            has_nfp=bool(v["has_nfp"]) if v.get("has_nfp") is not None else None,
+            via_fill=str(v.get("via_fill", "") or "").strip().lower(),
+            backdrill_depth_mm=float(v["backdrill_depth_mm"]) if v.get("backdrill_depth_mm") is not None else None,
         )
         for v in data.get("vias", ())
     ]
@@ -666,6 +715,10 @@ def _P2load_board_from_dict(data: Dict[str, Any]) -> _P2BoardData:
             name=str(dp.get("name", "")),
             interface=str(dp.get("interface", "")),
             speed_tier=str(dp.get("speed_tier", "") or dp.get("netclass", "") or ""),
+            width_mm=float(dp["width_mm"]) if dp.get("width_mm") is not None else None,
+            spacing_mm=float(dp["spacing_mm"]) if dp.get("spacing_mm") is not None else None,
+            data_rate_gbps=float(dp["data_rate_gbps"]) if dp.get("data_rate_gbps") is not None else None,
+            bus_group=str(dp.get("bus_group") or dp.get("busGroup") or dp.get("group") or "").strip(),
         )
         for dp in data.get("diff_pairs", ())
     ]
@@ -728,6 +781,11 @@ def _board1_to_p2(board1: BoardData) -> _P2BoardData:
             layer_span="through" if (not v.start_layer or not v.end_layer) else "partial",
             start_layer=v.start_layer or "",
             end_layer=v.end_layer or "",
+            antipad_mm=v.antipad_mm if v.antipad_explicit else None,
+            antipad_explicit=v.antipad_explicit,
+            has_nfp=v.has_nfp,
+            via_fill=v.via_fill,
+            backdrill_depth_mm=v.backdrill_depth_mm,
         )
         for v in board1.vias
     ]
@@ -738,6 +796,10 @@ def _board1_to_p2(board1: BoardData) -> _P2BoardData:
             neg_net=dp.neg_net,
             interface=dp.interface,
             speed_tier=dp.speed_tier,
+            width_mm=dp.width_mm,
+            spacing_mm=dp.spacing_mm,
+            data_rate_gbps=dp.data_rate_gbps,
+            bus_group=dp.bus_group,
         )
         for dp in board1.diff_pairs
     ]
@@ -745,8 +807,8 @@ def _board1_to_p2(board1: BoardData) -> _P2BoardData:
         _P2StackupLayer(
             name=lyr.name,
             z_mm=lyr.z_mm,
-            thickness_mm=0.0,
-            dielectric_below_mm=lyr.dielectric_below_mm,
+            thickness_mm=lyr.thickness_mm,
+            dielectric_below_mm=lyr.dielectric_below_mm if lyr.dielectric_below_mm is not None else 0.0,
             er=lyr.er if lyr.er is not None else 4.2,
             layer_type=lyr.layer_type,
         )

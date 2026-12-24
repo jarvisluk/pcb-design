@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .geometry import (
@@ -24,11 +25,14 @@ from .geometry import (
 from .models import (
     BoardData,
     Component,
+    Cutout,
     DiffPair,
     EPS,
     NetSpeedTier,
+    Pad,
     Point,
     Pour,
+    STRICT_SKEW_RE,
     StackupLayer,
     Track,
     Via,
@@ -644,6 +648,13 @@ def check_plane_edge_clearance(
         warn_mm = max(config.edge_h_mult * h_mm, config.edge_clearance_mm)
         err_mm = config.edge_error_mm
 
+        # Protocol 90 mil (2.286 mm) check for HS diff-pair / UHS nets
+        is_uhs_dp = _is_uhs_or_5g_diff_net(track.net, board)
+        if is_uhs_dp and not _is_near_connector_breakout(track, board, max_dist_mm=6.35):
+            protocol_warn_mm = max(warn_mm, 2.286)
+        else:
+            protocol_warn_mm = warn_mm
+
         # (a) Reference plane polygon edge clearance
         if ref_layer is not None:
             pours_on_ref = _pours_on_layer(board, ref_layer.name)
@@ -704,7 +715,8 @@ def check_plane_edge_clearance(
                                 },
                             )
                         )
-                    elif min_edge_d < warn_mm - EPS:
+                    elif min_edge_d < protocol_warn_mm - EPS:
+                        is_proto = is_uhs_dp and min_edge_d >= warn_mm - EPS
                         findings.append(
                             _P1Finding(
                                 rule="plane_edge_clearance",
@@ -714,18 +726,50 @@ def check_plane_edge_clearance(
                                 location=track.midpoint,
                                 message=(
                                     f"Track {track.id} ({track.net}) is {min_edge_d:.3f} mm from "
-                                    f"{ref_layer.name} plane edge (recommended >= {warn_mm:.2f} mm, 3H)"
+                                    f"{ref_layer.name} plane edge (recommended >= {protocol_warn_mm:.3f} mm"
+                                    + (", 90 mil protocol)" if is_proto else ", 3H)")
                                 ),
                                 details={
-                                    "kind": "reference_plane_edge",
+                                    "kind": "reference_plane_edge_90mil" if is_proto else "reference_plane_edge",
                                     "track_id": track.id,
                                     "ref_layer": ref_layer.name,
                                     "clearance_mm": round(min_edge_d, 4),
                                     "h_mm": round(h_mm, 4),
-                                    "warn_threshold_mm": round(warn_mm, 4),
+                                    "warn_threshold_mm": round(protocol_warn_mm, 4),
                                 },
                             )
                         )
+                    # Check 1.5W clearance from plane voids for HS diff-pair/UHS nets
+                    if is_uhs_dp:
+                        void_req = 1.5 * track.width
+                        for pour in pours_on_ref:
+                            for void_poly in pour.voids:
+                                vd = segment_to_polygon_edge_distance(track.start, track.end, void_poly)
+                                if vd < void_req - EPS:
+                                    # Exempt intentional AC-cap pad voids
+                                    if _void_is_near_series_cap(void_poly, board):
+                                        continue
+                                    findings.append(
+                                        _P1Finding(
+                                            rule="plane_edge_clearance",
+                                            severity="WARN",
+                                            net=track.net,
+                                            layer=track.layer,
+                                            location=track.midpoint,
+                                            message=(
+                                                f"HS diff-pair track {track.id} ({track.net}) is {vd:.3f} mm "
+                                                f"from plane void on {ref_layer.name} (< 1.5W = {void_req:.3f} mm)"
+                                            ),
+                                            details={
+                                                "kind": "reference_plane_void_clearance",
+                                                "track_id": track.id,
+                                                "ref_layer": ref_layer.name,
+                                                "clearance_mm": round(vd, 4),
+                                                "warn_threshold_mm": round(void_req, 4),
+                                            },
+                                        )
+                                    )
+                                    break
 
         # (b) Board outline clearance
         if board.board_outline is not None and len(board.board_outline) >= 3:
@@ -786,6 +830,35 @@ def check_plane_edge_clearance(
 
 def _check_twenty_h_rule(board: BoardData, config: _P1Config) -> List[_P1Finding]:
     findings: List[_P1Finding] = []
+    pour_layers = {canonical_layer_name(p.layer) for p in board.pours if p.polygons}
+    n_layers = len(board.stackup)
+    internal_plane_count = sum(
+        1
+        for lyr in board.stackup
+        if 0 < lyr.index < n_layers - 1
+        and (lyr.layer_type == "plane" or canonical_layer_name(lyr.name) in pour_layers)
+    )
+    if n_layers < 8 or internal_plane_count < 4:
+        findings.append(
+            _P1Finding(
+                rule="plane_edge_clearance",
+                severity="INFO",
+                net="BOARD",
+                layer="ALL",
+                location=None,
+                message=(
+                    f"20H rule is not recommended below 8 layers with >= 4 internal planes "
+                    f"(stackup has {n_layers} layers, {internal_plane_count} internal plane(s))."
+                ),
+                details={
+                    "kind": "twenty_h_rule_skipped_low_layer_count",
+                    "stackup_layers": n_layers,
+                    "internal_plane_count": internal_plane_count,
+                },
+            )
+        )
+        return findings
+
     by_name = board.layer_by_name()
     gnd_pours = [p for p in board.pours if is_ground_net(p.net) and p.polygons]
     pwr_pours = [p for p in board.pours if is_power_net(p.net) and p.polygons]
@@ -1013,16 +1086,628 @@ def check_antipad_slot_crossing(
     return findings
 
 
+_AC_CAP_IFACE_RE = re.compile(
+    r"(?:USB3|USB_3|USB-3|SS[TR]X|PCIE|PCI_E|SATA|DISPLAYPORT|(?:^|[_\-\.])DP(?:\d|$|[_\-\.]))",
+    re.IGNORECASE,
+)
+
+_CONN_COMP_RE = re.compile(r"^(?:J|CN|CON|USB|HDMI|RJ|P)\d+", re.IGNORECASE)
+
+_INDUCTOR_REF_RE = re.compile(r"^L\d+", re.IGNORECASE)
+
+_SENSITIVE_NET_RE = re.compile(
+    r"(?:^|[_\-\.])(?:FB|VFB|VSENSE|VSNS|CSA|CSB|ISENSE|ISNS|CLK|SCK|SCLK|MCLK|XTAL|OSC|KELVIN|SENSE)(?:$|[_\-\.\d])",
+    re.IGNORECASE,
+)
+
+_SW_NET_RE = re.compile(
+    r"(?:^|[_\-\.])(?:SW\d*|PH|PHASE|LX\d*)(?:$|[_\-\.\d])",
+    re.IGNORECASE,
+)
+
+_VIN_NET_RE = re.compile(
+    r"(?:^|[_\-\.])(?:VIN|VBUS|VBAT|VSYS|PVIN)(?:$|[_\-\.\d])",
+    re.IGNORECASE,
+)
+
+_DDR4_DQ_RE = re.compile(
+    r"(?:^|[_\-\.])(?:DDR4?|LPDDR4?)?[_\-\.]?(?:DQS|DQ|DM)\d*(?:$|[_\-\.PN\d])",
+    re.IGNORECASE,
+)
+
+_DDR4_CA_RE = re.compile(
+    r"(?:^|[_\-\.])(?:DDR4?|LPDDR4?)[_\-\.]?(?:CA|CK|CLK|ADD|ADDR|CMD)\d*(?:$|[_\-\.PN\d])",
+    re.IGNORECASE,
+)
+
+_CAP_PKG_SIZE_RE = re.compile(r"\b(01005|0201|0402|0603|0805|1206|1210|1812|2010|2512)\b")
+_CAP_PKG_RANK: Dict[str, int] = {
+    "01005": 0,
+    "0201": 1,
+    "0402": 2,
+    "0603": 3,
+    "0805": 4,
+    "1206": 5,
+    "1210": 6,
+    "1812": 7,
+    "2010": 8,
+    "2512": 9,
+}
+
+
+def _is_uhs_or_5g_diff_net(net: str, board: BoardData) -> bool:
+    for dp in board.diff_pairs:
+        if net in (dp.pos_net, dp.neg_net):
+            if dp.data_rate_gbps is not None and dp.data_rate_gbps >= 5.0:
+                return True
+            label = f"{dp.interface} {dp.name} {dp.pos_net} {dp.neg_net}"
+            if STRICT_SKEW_RE.search(label) or _AC_CAP_IFACE_RE.search(label):
+                return True
+    return False
+
+
+def _is_near_connector_breakout(track: Track, board: BoardData, max_dist_mm: float = 6.35) -> bool:
+    conn_refs = {
+        c.ref
+        for c in board.components
+        if (c.comp_type or "").lower() in ("connector", "conn", "usb", "hdmi", "jack", "header")
+        or _CONN_COMP_RE.search(c.ref)
+    }
+    if not conn_refs:
+        return False
+    for c in board.components:
+        if c.ref in conn_refs:
+            if point_to_segment_distance(c.center, track.start, track.end) <= max_dist_mm + EPS:
+                return True
+    return False
+
+
+def _void_is_near_series_cap(void_poly: Sequence[Point], board: BoardData) -> bool:
+    if not void_poly:
+        return False
+    vx1, vy1, vx2, vy2 = polygon_bbox(list(void_poly))
+    cx = (vx1 + vx2) * 0.5
+    cy = (vy1 + vy2) * 0.5
+    for comp in board.components:
+        if not is_capacitor(comp):
+            continue
+        if any(is_ground_net(n) for n in comp.nets):
+            continue
+        if point_to_point_distance((cx, cy), comp.center) <= 2.5 + EPS:
+            return True
+    return False
+
+
+def _is_ac_coupling_diff_pair(dp: DiffPair) -> bool:
+    if dp.data_rate_gbps is not None:
+        return dp.data_rate_gbps >= 5.0
+    label = f"{dp.interface} {dp.name} {dp.pos_net} {dp.neg_net}"
+    return bool(_AC_CAP_IFACE_RE.search(label))
+
+
+def _extract_cap_pkg_code(comp: Component) -> Optional[str]:
+    text = f"{comp.package} {comp.value or ''}"
+    m = _CAP_PKG_SIZE_RE.search(text)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _is_plane_voided_at(pt: Point, pours_on_layer: Sequence[Pour], cutouts: Sequence[Cutout], layer: str) -> bool:
+    if point_in_cutouts(pt, cutouts, layer):
+        return True
+    for pour in pours_on_layer:
+        if any(point_in_polygon(pt, ring) for ring in pour.polygons):
+            if any(point_in_polygon(pt, v, include_boundary=False) for v in pour.voids):
+                return True
+            return False
+    return True
+
+
+def check_ac_coupling_cap_pad_void_and_placement(
+    board: BoardData,
+    config: _P1Config = _P1Config(),
+) -> List[_P1Finding]:
+    """P0: Check AC-coupling cap package size, P/N axial symmetry, and pad reference-plane voiding."""
+    findings: List[_P1Finding] = []
+    if not board.diff_pairs or not board.components:
+        return findings
+
+    has_voids_data = any(bool(p.voids) for p in board.pours)
+    plane_layers = [lyr for lyr in board.stackup if lyr.layer_type == "plane"]
+    pads_by_comp: Dict[str, List[Pad]] = {}
+    for p in board.pads:
+        if p.comp:
+            pads_by_comp.setdefault(p.comp, []).append(p)
+
+    # Identify series caps on qualifying diff pairs
+    for dp in sorted(board.diff_pairs, key=lambda d: d.name):
+        if not _is_ac_coupling_diff_pair(dp):
+            continue
+
+        pos_caps: List[Component] = []
+        neg_caps: List[Component] = []
+        for comp in board.components:
+            if not is_capacitor(comp):
+                continue
+            # Exempt shunt decoupling caps to GND
+            if any(is_ground_net(n) for n in comp.nets):
+                continue
+            has_pos = any(_nets_match(n, dp.pos_net) for n in comp.nets)
+            has_neg = any(_nets_match(n, dp.neg_net) for n in comp.nets)
+            if has_pos:
+                pos_caps.append(comp)
+            if has_neg:
+                neg_caps.append(comp)
+
+        seen_caps: Set[str] = set()
+        for comp in pos_caps + neg_caps:
+            if comp.ref in seen_caps:
+                continue
+            seen_caps.add(comp.ref)
+
+            # (a) Package size check: > 0603 -> ERROR, 0603 -> WARN, <= 0402 -> OK
+            pkg = _extract_cap_pkg_code(comp)
+            if pkg is not None:
+                rank = _CAP_PKG_RANK.get(pkg, 0)
+                if rank > _CAP_PKG_RANK["0603"]:
+                    findings.append(
+                        _P1Finding(
+                            rule="ac_coupling_cap_pad_void_and_placement",
+                            severity="ERROR",
+                            net=dp.name,
+                            layer=comp.layer,
+                            location=comp.center,
+                            message=(
+                                f"AC-coupling cap {comp.ref} on {dp.name} uses oversized package {pkg} "
+                                "(> 0603; use <= 0402 for >= 5 Gbps links)"
+                            ),
+                            details={
+                                "kind": "oversized_package",
+                                "comp_ref": comp.ref,
+                                "package": pkg,
+                                "diff_pair": dp.name,
+                            },
+                        )
+                    )
+                elif rank == _CAP_PKG_RANK["0603"]:
+                    findings.append(
+                        _P1Finding(
+                            rule="ac_coupling_cap_pad_void_and_placement",
+                            severity="WARN",
+                            net=dp.name,
+                            layer=comp.layer,
+                            location=comp.center,
+                            message=(
+                                f"AC-coupling cap {comp.ref} on {dp.name} uses package {pkg} "
+                                "(prefer <= 0402 for >= 5 Gbps links)"
+                            ),
+                            details={
+                                "kind": "suboptimal_package",
+                                "comp_ref": comp.ref,
+                                "package": pkg,
+                                "diff_pair": dp.name,
+                            },
+                        )
+                    )
+
+            # (c) Reference plane void check under AC-cap pads when pours[].voids exists & >= 2 plane layers
+            if has_voids_data and len(plane_layers) >= 2:
+                comp_pads = pads_by_comp.get(comp.ref, [])
+                check_pts = [p.center for p in comp_pads] if comp_pads else [comp.center]
+                adj = adjacent_reference_layers(comp.layer, board)
+                ref_lyr: Optional[StackupLayer] = None
+                for lyr, _h in adj:
+                    if _pours_on_layer(board, lyr.name):
+                        ref_lyr = lyr
+                        break
+                if ref_lyr is not None:
+                    pours_on_ref = _pours_on_layer(board, ref_lyr.name)
+                    for pt in check_pts:
+                        if not _is_plane_voided_at(pt, pours_on_ref, board.cutouts, ref_lyr.name):
+                            findings.append(
+                                _P1Finding(
+                                    rule="ac_coupling_cap_pad_void_and_placement",
+                                    severity="WARN",
+                                    net=dp.name,
+                                    layer=ref_lyr.name,
+                                    location=pt,
+                                    message=(
+                                        f"Reference plane {ref_lyr.name} beneath AC-coupling cap "
+                                        f"{comp.ref} pad ({dp.name}) is not voided"
+                                    ),
+                                    details={
+                                        "kind": "unvoided_ac_cap_pad",
+                                        "comp_ref": comp.ref,
+                                        "ref_layer": ref_lyr.name,
+                                        "diff_pair": dp.name,
+                                    },
+                                )
+                            )
+                            break
+
+        # (b) Asymmetric placement between P and N legs (> 1.5 mm axial offset)
+        if pos_caps and neg_caps:
+            for pc in pos_caps:
+                nc = min(neg_caps, key=lambda c: point_to_point_distance(pc.center, c.center))
+                if pc.ref == nc.ref:
+                    continue
+                # Determine dominant routing axis from diff pair tracks; fallback to min(|dx|, |dy|)
+                dp_tracks = [
+                    t for t in board.tracks
+                    if _nets_match(t.net, dp.pos_net) or _nets_match(t.net, dp.neg_net)
+                ]
+                dx = abs(pc.x - nc.x)
+                dy = abs(pc.y - nc.y)
+                if dp_tracks:
+                    sum_dx = sum(abs(t.ex - t.sx) for t in dp_tracks)
+                    sum_dy = sum(abs(t.ey - t.sy) for t in dp_tracks)
+                    axial_offset = dx if sum_dx >= sum_dy else dy
+                else:
+                    axial_offset = min(dx, dy)
+                if axial_offset > 1.5 + EPS:
+                    findings.append(
+                        _P1Finding(
+                            rule="ac_coupling_cap_pad_void_and_placement",
+                            severity="WARN",
+                            net=dp.name,
+                            layer=pc.layer,
+                            location=((pc.x + nc.x) * 0.5, (pc.y + nc.y) * 0.5),
+                            message=(
+                                f"AC-coupling caps {pc.ref}/{nc.ref} on {dp.name} are axially offset "
+                                f"by {axial_offset:.2f} mm (> 1.50 mm limit)"
+                            ),
+                            details={
+                                "kind": "asymmetric_ac_cap_placement",
+                                "pos_cap": pc.ref,
+                                "neg_cap": nc.ref,
+                                "axial_offset_mm": round(axial_offset, 4),
+                                "diff_pair": dp.name,
+                            },
+                        )
+                    )
+
+    return findings
+
+
+def check_diff_pair_via_antipad_and_nfp(
+    board: BoardData,
+    config: _P1Config = _P1Config(),
+) -> List[_P1Finding]:
+    """P0: Check explicit antipad diameter (>= 0.76 mm / 30 mil) and non-functional pads on HS/diff-pair vias."""
+    findings: List[_P1Finding] = []
+    for via in sorted(board.vias, key=lambda v: (v.net, v.id)):
+        is_hs_dp = _is_uhs_or_5g_diff_net(via.net, board) or bool(STRICT_SKEW_RE.search(via.net))
+        if not is_hs_dp:
+            continue
+        if via.antipad_explicit and via.antipad_mm < 0.76 - EPS:
+            sev = "ERROR" if via.antipad_mm < 0.50 - EPS else "WARN"
+            findings.append(
+                _P1Finding(
+                    rule="diff_pair_via_antipad_and_nfp",
+                    severity=sev,
+                    net=via.net,
+                    layer=f"{via.start_layer or 'Top'}->{via.end_layer or 'Bottom'}",
+                    location=via.center,
+                    message=(
+                        f"HS/diff-pair via {via.id} ({via.net}) has explicit antipad "
+                        f"{via.antipad_mm:.3f} mm (< 0.76 mm / 30 mil)"
+                    ),
+                    details={
+                        "kind": "undersized_antipad",
+                        "via_id": via.id,
+                        "antipad_mm": round(via.antipad_mm, 4),
+                        "min_antipad_mm": 0.76,
+                    },
+                )
+            )
+        if via.has_nfp is True:
+            findings.append(
+                _P1Finding(
+                    rule="diff_pair_via_antipad_and_nfp",
+                    severity="WARN",
+                    net=via.net,
+                    layer=f"{via.start_layer or 'Top'}->{via.end_layer or 'Bottom'}",
+                    location=via.center,
+                    message=(
+                        f"HS/diff-pair via {via.id} ({via.net}) retains non-functional pad (has_nfp=True)"
+                    ),
+                    details={
+                        "kind": "non_functional_pad",
+                        "via_id": via.id,
+                        "has_nfp": True,
+                    },
+                )
+            )
+    return findings
+
+
+def check_ddr4_reference_plane_net(
+    board: BoardData,
+    config: _P1Config = _P1Config(),
+) -> List[_P1Finding]:
+    """P1: Verify DDR4/LPDDR4 DQ/DQS/DM reference VSS/GND and CA/CK reference VDD/VSS (never VPP)."""
+    findings: List[_P1Finding] = []
+    if not board.stackup or not board.tracks:
+        return findings
+
+    for track in sorted(board.tracks, key=lambda t: (t.net, t.layer, t.id)):
+        if not track.net or is_ground_net(track.net):
+            continue
+        is_dq = bool(_DDR4_DQ_RE.search(track.net))
+        is_ca = bool(_DDR4_CA_RE.search(track.net))
+        if not is_dq and not is_ca:
+            continue
+        # Avoid matching generic non-DDR nets unless DDR or explicit DQS/DQ/DM token
+        ref_net = _ref_plane_net_for_layer(track.midpoint, track.layer, board)
+        if not ref_net:
+            continue
+        ref_up = ref_net.strip().upper()
+        if is_dq and not is_ground_net(ref_net):
+            if "VPP" in ref_up or "VDD" in ref_up or is_power_net(ref_net):
+                sev = "ERROR" if "VPP" in ref_up else "WARN"
+                findings.append(
+                    _P1Finding(
+                        rule="ddr4_reference_plane_net_check",
+                        severity=sev,
+                        net=track.net,
+                        layer=track.layer,
+                        location=track.midpoint,
+                        message=(
+                            f"DDR4/LPDDR4 DQ/DQS/DM trace {track.id} ({track.net}) references "
+                            f"power plane '{ref_net}' instead of VSS/GND"
+                        ),
+                        details={
+                            "kind": "ddr4_dq_wrong_ref_plane",
+                            "track_id": track.id,
+                            "ref_net": ref_net,
+                            "expected": "VSS/GND",
+                        },
+                    )
+                )
+        elif is_ca and "VPP" in ref_up:
+            findings.append(
+                _P1Finding(
+                    rule="ddr4_reference_plane_net_check",
+                    severity="ERROR",
+                    net=track.net,
+                    layer=track.layer,
+                    location=track.midpoint,
+                    message=(
+                        f"DDR4/LPDDR4 CA/CK trace {track.id} ({track.net}) references "
+                        f"VPP plane '{ref_net}' (must reference VDD or VSS)"
+                    ),
+                    details={
+                        "kind": "ddr4_ca_vpp_ref_plane",
+                        "track_id": track.id,
+                        "ref_net": ref_net,
+                        "expected": "VDD/VSS",
+                    },
+                )
+            )
+    return findings
+
+
+def _inductor_body_poly(comp: Component, pads: Sequence[Pad]) -> List[Point]:
+    comp_pads = [p for p in pads if p.comp == comp.ref]
+    if len(comp_pads) >= 2:
+        xs = [p.x - p.width * 0.5 for p in comp_pads] + [p.x + p.width * 0.5 for p in comp_pads]
+        ys = [p.y - p.height * 0.5 for p in comp_pads] + [p.y + p.height * 0.5 for p in comp_pads]
+        return bbox_to_polygon([min(xs), min(ys), max(xs), max(ys)])
+    half = 1.5
+    return bbox_to_polygon([comp.x - half, comp.y - half, comp.x + half, comp.y + half])
+
+
+def check_dcdc_inductor_copper_keepout(
+    board: BoardData,
+    config: _P1Config = _P1Config(),
+) -> List[_P1Finding]:
+    """P0: Flag copper pours and sensitive traces beneath unshielded or keepout-declared inductors."""
+    findings: List[_P1Finding] = []
+    if not board.components:
+        return findings
+
+    by_name = board.layer_by_name()
+    for comp in sorted(board.components, key=lambda c: c.ref):
+        ctype = (comp.comp_type or "").strip().lower()
+        is_inductor = bool(_INDUCTOR_REF_RE.search(comp.ref)) or ctype in ("inductor", "choke", "l")
+        if not is_inductor:
+            continue
+        if comp.shielded is True:
+            continue
+        if comp.shielded is None and not comp.keepout_layers:
+            continue
+
+        body_poly = _inductor_body_poly(comp, board.pads)
+        if comp.keepout_layers:
+            target_layers = {canonical_layer_name(l) for l in comp.keepout_layers}
+            sev = "ERROR"
+        else:
+            target_layers = {canonical_layer_name(comp.layer)}
+            c_lyr = by_name.get(canonical_layer_name(comp.layer))
+            if c_lyr is not None:
+                for offset in (-1, 1):
+                    idx = c_lyr.index + offset
+                    if 0 <= idx < len(board.stackup):
+                        target_layers.add(canonical_layer_name(board.stackup[idx].name))
+            sev = "WARN"
+
+        # Check copper pours beneath inductor body
+        for pour in board.pours:
+            if canonical_layer_name(pour.layer) not in target_layers:
+                continue
+            if point_in_pour(comp.center, pour) or any(
+                point_in_pour(pt, pour) for pt in body_poly
+            ):
+                findings.append(
+                    _P1Finding(
+                        rule="dcdc_inductor_copper_keepout",
+                        severity=sev,
+                        net=pour.net or "POUR",
+                        layer=pour.layer,
+                        location=comp.center,
+                        message=(
+                            f"Copper pour {pour.id} ({pour.net}) on {pour.layer} intrudes beneath "
+                            f"{'keepout-declared' if comp.keepout_layers else 'unshielded'} inductor {comp.ref}"
+                        ),
+                        details={
+                            "kind": "inductor_pour_keepout",
+                            "inductor_ref": comp.ref,
+                            "pour_id": pour.id,
+                            "shielded": comp.shielded,
+                            "explicit_keepout": bool(comp.keepout_layers),
+                        },
+                    )
+                )
+
+        # Check sensitive/FB/clock traces beneath inductor body
+        diff_nets = board.diff_net_set()
+        for track in board.tracks:
+            if canonical_layer_name(track.layer) not in target_layers:
+                continue
+            if not track.net or is_ground_net(track.net):
+                continue
+            # Exempt inductor's own power/SW nets
+            if any(_nets_match(track.net, cn) for cn in comp.nets):
+                continue
+            is_sens = bool(_SENSITIVE_NET_RE.search(track.net)) or is_high_speed_net(track.net, diff_nets)
+            if not is_sens:
+                continue
+            if segment_intersects_polygon(track.start, track.end, body_poly):
+                findings.append(
+                    _P1Finding(
+                        rule="dcdc_inductor_copper_keepout",
+                        severity=sev,
+                        net=track.net,
+                        layer=track.layer,
+                        location=track.midpoint,
+                        message=(
+                            f"Sensitive trace {track.id} ({track.net}) on {track.layer} passes beneath "
+                            f"{'keepout-declared' if comp.keepout_layers else 'unshielded'} inductor {comp.ref}"
+                        ),
+                        details={
+                            "kind": "inductor_trace_keepout",
+                            "inductor_ref": comp.ref,
+                            "track_id": track.id,
+                            "shielded": comp.shielded,
+                            "explicit_keepout": bool(comp.keepout_layers),
+                        },
+                    )
+                )
+
+    return findings
+
+
+def check_dcdc_hot_loop_l2_gnd_and_cin_vias(
+    board: BoardData,
+    config: _P1Config = _P1Config(),
+) -> List[_P1Finding]:
+    """P0: On >= 4L boards, check DC-DC CIN GND pad has >= 2 GND vias (<= 2.0 mm) and continuous L2 GND plane."""
+    findings: List[_P1Finding] = []
+    if len(board.stackup) < 4:
+        return findings
+
+    l2_layer = board.stackup[1]
+    l2_gnd_pours = [
+        p for p in _pours_on_layer(board, l2_layer.name)
+        if is_ground_net(p.net)
+    ]
+
+    # Locate SW converter reference points (components/pads/tracks with SW/LX/PHASE net)
+    sw_points: List[Point] = []
+    for comp in board.components:
+        if any(_SW_NET_RE.search(n) for n in comp.nets):
+            sw_points.append(comp.center)
+    for tr in board.tracks:
+        if tr.net and _SW_NET_RE.search(tr.net):
+            sw_points.append(tr.midpoint)
+    if not sw_points:
+        return findings
+
+    gnd_vias = [v for v in board.vias if is_ground_net(v.net)]
+    pads_by_comp: Dict[str, List[Pad]] = {}
+    for p in board.pads:
+        if p.comp:
+            pads_by_comp.setdefault(p.comp, []).append(p)
+
+    for comp in sorted(board.components, key=lambda c: c.ref):
+        if not is_capacitor(comp):
+            continue
+        has_vin = any(_VIN_NET_RE.search(n) for n in comp.nets)
+        has_gnd = any(is_ground_net(n) for n in comp.nets)
+        if not (has_vin and has_gnd):
+            continue
+        # Must be near a SW converter (within 15 mm)
+        if min(point_to_point_distance(comp.center, sp) for sp in sw_points) > 15.0 + EPS:
+            continue
+
+        # (a) Check >= 2 GND vias within 2.0 mm of CIN GND pad
+        gnd_pads = [p for p in pads_by_comp.get(comp.ref, []) if is_ground_net(p.net)]
+        ref_pt = gnd_pads[0].center if gnd_pads else comp.center
+        near_gnd_vias = [
+            v for v in gnd_vias
+            if point_to_point_distance(ref_pt, v.center) <= 2.0 + EPS
+        ]
+        if len(near_gnd_vias) < 2:
+            findings.append(
+                _P1Finding(
+                    rule="dcdc_hot_loop_l2_gnd_and_cin_vias",
+                    severity="WARN",
+                    net=comp.ref,
+                    layer=comp.layer,
+                    location=ref_pt,
+                    message=(
+                        f"DC-DC input cap {comp.ref} GND pad has {len(near_gnd_vias)} GND via(s) "
+                        f"within 2.0 mm (recommended >= 2)"
+                    ),
+                    details={
+                        "kind": "cin_insufficient_gnd_vias",
+                        "comp_ref": comp.ref,
+                        "gnd_via_count": len(near_gnd_vias),
+                        "min_required": 2,
+                    },
+                )
+            )
+
+        # (b) Check continuous L2 GND plane underneath cap center
+        if not l2_gnd_pours or not any(point_in_pour(comp.center, p) for p in l2_gnd_pours):
+            findings.append(
+                _P1Finding(
+                    rule="dcdc_hot_loop_l2_gnd_and_cin_vias",
+                    severity="WARN",
+                    net=comp.ref,
+                    layer=l2_layer.name,
+                    location=comp.center,
+                    message=(
+                        f"DC-DC input cap {comp.ref} lacks continuous L2 ({l2_layer.name}) "
+                        f"GND plane underneath"
+                    ),
+                    details={
+                        "kind": "cin_missing_l2_gnd_plane",
+                        "comp_ref": comp.ref,
+                        "l2_layer": l2_layer.name,
+                    },
+                )
+            )
+
+    return findings
+
+
 def run_si_part1_checks(
     board: BoardData,
     config: _P1Config = _P1Config(),
 ) -> List[_P1Finding]:
-    """Run all four SI Part 1 checks and return deterministically sorted findings."""
+    """Run all SI Part 1 plane/power/antipad checks and return deterministically sorted findings."""
     findings: List[_P1Finding] = []
     findings.extend(check_reference_plane_split_crossing(board, config))
     findings.extend(check_ref_plane_transition_return(board, config))
     findings.extend(check_plane_edge_clearance(board, config))
     findings.extend(check_antipad_slot_crossing(board, config))
+    findings.extend(check_ac_coupling_cap_pad_void_and_placement(board, config))
+    findings.extend(check_diff_pair_via_antipad_and_nfp(board, config))
+    findings.extend(check_ddr4_reference_plane_net(board, config))
+    findings.extend(check_dcdc_inductor_copper_keepout(board, config))
+    findings.extend(check_dcdc_hot_loop_l2_gnd_and_cin_vias(board, config))
 
     sev_rank = {"ERROR": 0, "WARN": 1, "INFO": 2}
     findings.sort(
