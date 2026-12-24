@@ -276,10 +276,12 @@ class BoardData:
         return out
 
 
-def canonical_layer_name(name: Optional[str]) -> str:
+def canonical_layer_name(name: Optional[str], total_layers: Optional[int] = None) -> str:
     if not name:
         return ""
     low = name.strip().lower()
+    if total_layers is not None and total_layers <= 2 and low in ("l2", "layer2"):
+        return "B.Cu"
     if low in _LAYER_CANON:
         return _LAYER_CANON[low]
     return name.strip()

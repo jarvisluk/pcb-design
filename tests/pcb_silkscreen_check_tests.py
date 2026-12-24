@@ -258,6 +258,218 @@ class PcbSilkscreenCheckTests(unittest.TestCase):
         self.assertEqual(report["summary"]["totals"]["ERROR"], 0)
         self.assertEqual(len(report["findings"]), 0)
 
+    def test_parse_board_graphic_primitives_and_footprint_nested(self):
+        board = {
+            "units": "mm",
+            "board_outline": {"minX": 0, "minY": 0, "maxX": 60, "maxY": 60},
+            "components": [
+                {
+                    "ref": "U1",
+                    "layer": "TOP",
+                    "x": 20,
+                    "y": 20,
+                    "width": 6,
+                    "height": 6,
+                    "silkscreen": [
+                        # Circle centered on U1 extending toward pad p_hit at (23, 20)
+                        {"id": "u1_circ", "type": "circle", "cx": 20, "cy": 20, "r": 3.0, "strokeWidth": 0.15},
+                    ],
+                },
+                {
+                    "ref": "R1",
+                    "layer": "TOP",
+                    "x": 40,
+                    "y": 40,
+                    "width": 4,
+                    "height": 2,
+                },
+            ],
+            "silk_lines": [
+                # Arc around (10, 10)
+                {"id": "arc1", "comp": "U2", "layer": "TOP", "type": "arc", "cx": 10, "cy": 10, "r": 2.0, "startAngle": 0, "endAngle": 90, "strokeWidth": 0.15},
+                # Rect via x/y/w/h overlapping R1 body
+                {"id": "rect1", "comp": "U3", "layer": "TOP", "x": 39, "y": 39, "w": 2.0, "h": 2.0, "strokeWidth": 0.15},
+                # Rect via bbox
+                {"id": "rect_bbox", "comp": "U4", "layer": "TOP", "bbox": [5, 30, 8, 33], "strokeWidth": 0.15},
+                # Polygon via vertices
+                {"id": "poly1", "comp": "U5", "layer": "TOP", "vertices": [[10, 30], [14, 30], [12, 34]], "strokeWidth": 0.15},
+                # Nested segments list
+                {
+                    "id": "segs1",
+                    "comp": "U6",
+                    "layer": "TOP",
+                    "segments": [
+                        {"sx": 25, "sy": 30, "ex": 28, "ey": 30, "strokeWidth": 0.15},
+                        {"sx": 28, "sy": 30, "ex": 28, "ey": 33, "strokeWidth": 0.15},
+                    ],
+                },
+            ],
+            "pads": [
+                {"id": "p_hit", "comp": "R2", "num": "1", "layer": "TOP", "x": 23.0, "y": 20.0, "width": 0.8, "height": 0.8},
+            ],
+        }
+        report = sc.run_audit(board, sc.CheckConfig(enabled_checks=("silk_to_pad", "silk_outline_intrusion")))
+        # Circle + arc + 2 rects + triangle polygon + 2 segments -> well over 20 discretized segments
+        self.assertGreater(report["stats"]["silk_lines"], 20)
+        # Discretized footprint-nested circle from U1 hits foreign pad R2.1 -> ERROR
+        pad_hits = [f for f in report["findings"] if f["check"] == "silk_to_pad"]
+        self.assertGreaterEqual(len(pad_hits), 1)
+        self.assertTrue(all(f["severity"] == "ERROR" for f in pad_hits))
+        self.assertTrue(any(f["details"]["silk_owner"] == "U1" and f["details"]["is_foreign_pad"] for f in pad_hits))
+        # Rect U3 intruding into R1 body -> WARN (not ERROR)
+        outline_hits = [f for f in report["findings"] if f["check"] == "silk_outline_intrusion"]
+        self.assertGreaterEqual(len(outline_hits), 1)
+        self.assertTrue(all(f["severity"] == "WARN" for f in outline_hits))
+        self.assertTrue(any(f["details"]["owner"] == "U3" and f["details"]["target_component"] == "R1" for f in outline_hits))
+
+    def test_silk_to_pad_own_vs_foreign_pad_distinction(self):
+        board = {
+            "units": "mm",
+            "board_outline": {"minX": 0, "minY": 0, "maxX": 50, "maxY": 30},
+            "pads": [
+                {"id": "p_r1", "comp": "R1", "num": "1", "layer": "TOP", "x": 10, "y": 10, "width": 1.0, "height": 1.0},
+                {"id": "p_r2", "comp": "R2", "num": "1", "layer": "TOP", "x": 20, "y": 10, "width": 1.0, "height": 1.0},
+                {"id": "p_r3", "comp": "R3", "num": "1", "layer": "TOP", "x": 30, "y": 10, "width": 1.0, "height": 1.0},
+            ],
+            "silk_texts": [
+                # Own-pad overlap: R1 text on R1 pad
+                {"id": "t_own", "text": "R1", "comp": "R1", "kind": "designator", "layer": "TOP", "x": 10, "y": 10, "height": 1.0, "strokeWidth": 0.15},
+                # Foreign-pad overlap: R1 text on R2 pad
+                {"id": "t_foreign", "text": "R1", "comp": "R1", "kind": "designator", "layer": "TOP", "x": 20, "y": 10, "height": 1.0, "strokeWidth": 0.15},
+                # Board-level text on R3 pad -> foreign
+                {"id": "t_board", "text": "LOGO", "kind": "text", "layer": "TOP", "x": 30, "y": 10, "height": 1.0, "strokeWidth": 0.15},
+            ],
+            "silk_lines": [
+                # Foreign-pad line from U1 crossing R2.1
+                {"id": "l_foreign", "comp": "U1", "layer": "TOP", "sx": 19.0, "sy": 10.0, "ex": 21.0, "ey": 10.0, "width": 0.15},
+                # Own-pad line from R1 crossing R1.1
+                {"id": "l_own", "comp": "R1", "layer": "TOP", "sx": 9.0, "sy": 10.0, "ex": 11.0, "ey": 10.0, "width": 0.15},
+            ],
+        }
+        report = sc.run_audit(board, sc.CheckConfig(enabled_checks=("silk_to_pad",)))
+        self.assertFalse(report["summary"]["passed"])
+        findings = report["findings"]
+        self.assertTrue(all(f["severity"] == "ERROR" for f in findings))
+
+        by_key = {(f["details"].get("text_id") or f["details"].get("line_id")): f for f in findings}
+        self.assertFalse(by_key["t_own"]["details"]["is_foreign_pad"])
+        self.assertEqual(by_key["t_own"]["details"]["pad_ownership"], "own")
+
+        self.assertTrue(by_key["t_foreign"]["details"]["is_foreign_pad"])
+        self.assertEqual(by_key["t_foreign"]["details"]["pad_ownership"], "foreign")
+        self.assertIn("Foreign-pad encroachment", by_key["t_foreign"]["message"])
+
+        self.assertTrue(by_key["t_board"]["details"]["is_foreign_pad"])
+        self.assertIn("Foreign-pad encroachment", by_key["t_board"]["message"])
+
+        self.assertTrue(by_key["l_foreign"]["details"]["is_foreign_pad"])
+        self.assertFalse(by_key["l_own"]["details"]["is_foreign_pad"])
+
+    def test_default_mask_expansion_005_and_explicit_override(self):
+        cfg = sc.CheckConfig(pad_clearance_mm=0.0, enabled_checks=("silk_to_pad",))
+        self.assertAlmostEqual(cfg.default_mask_expansion_mm, 0.05)
+
+        # CLI alias --mask-expansion-mm supported and defaults to 0.05
+        args_default = sc.build_parser().parse_args(["board.json"])
+        self.assertAlmostEqual(args_default.default_mask_expansion_mm, 0.05)
+        args_alias = sc.build_parser().parse_args(["board.json", "--mask-expansion-mm", "0.08"])
+        self.assertAlmostEqual(args_alias.default_mask_expansion_mm, 0.08)
+
+        # Pad copper edge at x = 10.5. Line (width=0) at x = 10.52 (0.02 mm outside copper).
+        # With default +0.05 mm solder mask expansion, opening reaches x = 10.55 -> overlap ERROR.
+        board_default = {
+            "units": "mm",
+            "pads": [{"id": "p1", "comp": "R1", "num": "1", "layer": "TOP", "x": 10.0, "y": 10.0, "width": 1.0, "height": 1.0}],
+            "silk_lines": [{"id": "l1", "comp": "R2", "layer": "TOP", "sx": 10.52, "sy": 9.5, "ex": 10.52, "ey": 10.5, "width": 0.0}],
+        }
+        report_default = sc.run_audit(board_default, cfg)
+        self.assertFalse(report_default["summary"]["passed"])
+        self.assertEqual(report_default["summary"]["by_check"]["silk_to_pad"]["ERROR"], 1)
+
+        # Explicit per-pad solderMaskExpansion: 0.0 overrides default -> passes at clearance=0.0
+        board_explicit = {
+            "units": "mm",
+            "pads": [{"id": "p1", "comp": "R1", "num": "1", "layer": "TOP", "x": 10.0, "y": 10.0, "width": 1.0, "height": 1.0, "solderMaskExpansion": 0.0}],
+            "silk_lines": [{"id": "l1", "comp": "R2", "layer": "TOP", "sx": 10.52, "sy": 9.5, "ex": 10.52, "ey": 10.5, "width": 0.0}],
+        }
+        report_explicit = sc.run_audit(board_explicit, cfg)
+        self.assertTrue(report_explicit["summary"]["passed"])
+        self.assertEqual(report_explicit["summary"]["totals"]["ERROR"], 0)
+
+    def test_norm_pad_layer_bottom_aliases_and_layer_count(self):
+        for alias in ("b_cu", "b_mask", "b_paste", "b.cu", "bot", "bottom", "B_Cu", "l2", "L2", "2"):
+            self.assertEqual(sc._norm_pad_layer(alias, is_th=False), "BOTTOM", f"alias={alias}")
+            self.assertEqual(sc._norm_pad_layer(alias, is_th=False, layer_count=2), "BOTTOM", f"2L alias={alias}")
+        # On a 4-layer board, l2/2 is an inner layer, not bottom
+        self.assertNotEqual(sc._norm_pad_layer("l2", is_th=False, layer_count=4), "BOTTOM")
+        self.assertNotEqual(sc._norm_pad_layer("2", is_th=False, layer_count=4), "BOTTOM")
+        # Through-hole always BOTH
+        self.assertEqual(sc._norm_pad_layer("b_cu", is_th=True), "BOTH")
+
+    def test_rotated_component_box_and_oval_pad_capsule_distance(self):
+        # 1) Oval pad: width=4.0, height=2.0 (radius=1.0, medial axis from x=-1 to x=+1, centered at (10,10)).
+        # The true capsule corner at (12.0, 11.0) is distance sqrt(2) - 1 = 0.414 mm outside the stadium,
+        # whereas a rectangular OBB would say it touches (distance 0.0).
+        oval_pad = sc.Pad(
+            pad_id="op1",
+            layer="TOP",
+            x=10.0,
+            y=10.0,
+            width=4.0,
+            height=2.0,
+            rotation_deg=0.0,
+            shape="oval",
+            mask_expansion=0.0,
+            is_through_hole=False,
+            comp="J1",
+            num="1",
+        )
+        corner_line = sc.SilkLine("ln_corner", "TOP", 11.95, 10.95, 12.10, 10.95, 0.0, comp="R1")
+        dist = sc._pad_distance_to_line(oval_pad, corner_line)
+        self.assertGreater(dist, 0.3)
+
+        # Rotated oval pad (90 deg): medial axis runs along y from 9 to 11
+        rot_oval = sc.Pad(
+            pad_id="op2",
+            layer="TOP",
+            x=10.0,
+            y=10.0,
+            width=4.0,
+            height=2.0,
+            rotation_deg=90.0,
+            shape="oval",
+            mask_expansion=0.0,
+            is_through_hole=False,
+            comp="J1",
+            num="2",
+        )
+        top_hit = sc.SilkLine("ln_top", "TOP", 9.8, 12.0, 10.2, 12.0, 0.0, comp="R1")
+        self.assertAlmostEqual(sc._pad_distance_to_line(rot_oval, top_hit), 0.0, places=4)
+
+        # 2) Rotated ComponentBox (45 deg, width=4, height=2 at (20, 20)):
+        # A point along the rotated major axis at (20 + 1.3, 20 + 1.3) is inside the rotated box (dist == 0).
+        # At (20 + 1.8, 20 - 1.8), it is outside the minor axis despite being inside the unrotated AABB.
+        box = sc.ComponentBox("U1", "TOP", 18.0, 19.0, 22.0, 21.0, rotation_deg=45.0)
+        self.assertAlmostEqual(sc._pt_to_box_dist(21.3, 21.3, box), 0.0, places=4)
+        self.assertGreater(sc._pt_to_box_dist(21.8, 18.2, box), 1.0)
+
+        # Verify silk_outline_intrusion respects rotation via run_audit
+        board = {
+            "units": "mm",
+            "components": [
+                {"ref": "U1", "layer": "TOP", "x": 20, "y": 20, "width": 4.0, "height": 2.0, "rotation": 45},
+            ],
+            "silk_lines": [
+                # Outside rotated wing (inside unrotated AABB corner region): should NOT intrude
+                {"id": "l_miss", "comp": "R1", "layer": "TOP", "sx": 21.5, "sy": 18.0, "ex": 22.0, "ey": 18.5, "width": 0.1},
+                # Crossing rotated major axis: SHOULD intrude
+                {"id": "l_hit", "comp": "R1", "layer": "TOP", "sx": 21.0, "sy": 21.5, "ex": 21.6, "ey": 20.9, "width": 0.1},
+            ],
+        }
+        report = sc.run_audit(board, sc.CheckConfig(enabled_checks=("silk_outline_intrusion",)))
+        body_hits = [f for f in report["findings"] if f["details"]["subtype"] == "outline_into_component"]
+        self.assertEqual([h["details"]["line_id"] for h in body_hits], ["l_hit"])
+
 
 if __name__ == "__main__":
     unittest.main()

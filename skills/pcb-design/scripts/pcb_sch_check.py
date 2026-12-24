@@ -28,6 +28,7 @@ import fnmatch
 import json
 import math
 import re
+import statistics
 import sys
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
@@ -80,9 +81,14 @@ USB_SIG_NET_RE = re.compile(
     re.IGNORECASE,
 )
 TVS_VALUE_RE = re.compile(r"(?:ESD|TVS|USBLC|SRV05|TPD\d|TPD|PESD|RCLAMP|SMBJ|SMAJ|PTVS|CDSOT|EZD)", re.IGNORECASE)
+MIL_TO_MM = 0.0254
+
 SW_PIN_RE = re.compile(r"^(?:SW|LX|PHASE)\d*$", re.IGNORECASE)
 BST_PIN_RE = re.compile(r"^(?:BST|BOOT|CBST|CBOOT)\d*$", re.IGNORECASE)
 FB_PIN_RE = re.compile(r"^(?:FB|VFB|FEEDBACK)\d*$", re.IGNORECASE)
+VIN_PIN_RE = re.compile(r"^(?:VIN|PVIN|AVIN|VSYS)\d*$", re.IGNORECASE)
+CMC_REF_RE = re.compile(r"^(?:FL|CM|CMC|FB)\d+", re.IGNORECASE)
+CMC_TEXT_RE = re.compile(r"(?:CMC|CHOKE|COMMON[_\-\s]*MODE|CM[_\-\s]*FILTER)", re.IGNORECASE)
 
 _UNIT_MULT = {
     "p": 1e-12,
@@ -165,8 +171,10 @@ class CheckConfig:
     esd_max_mm: float = 5.0
     bst_max_mm: float = 3.0
     fb_max_mm: float = 4.0
+    cin_max_mm: float = 3.0
     rd_nominal_ohm: float = 5100.0
     rd_tol_ratio: float = 0.05
+    units: str = "auto"
     report_info: bool = False
     enabled_checks: tuple[str, ...] = ALL_CHECKS
     rules_manifest: dict[str, Any] | None = None
@@ -294,17 +302,76 @@ def _infer_usb_port_role(
     return "UFP", "default"
 
 
+def _detect_pcb_units(raw: dict[str, Any], requested: str = "auto") -> str:
+    """Detect PCB coordinate units ('mm' or 'mil'), matching _geom heuristics."""
+    if requested in ("mm", "mil"):
+        return requested
+    explicit = str(
+        raw.get("units") or raw.get("unit") or raw.get("pcb_units") or raw.get("pcbUnits") or ""
+    ).strip().lower()
+    if explicit in ("mm", "millimeter", "millimeters"):
+        return "mm"
+    if explicit in ("mil", "mils", "thou"):
+        return "mil"
+
+    tracks = list(raw.get("tracks") or []) + list(raw.get("lines") or [])
+    widths: list[float] = []
+    for t in tracks[:500]:
+        if isinstance(t, dict):
+            w = _to_float(_first(t, ("w", "width", "lineWidth", "line_width")))
+            if w is not None and w > 0:
+                widths.append(w)
+    vias = raw.get("vias") or []
+    via_ds: list[float] = []
+    for v in vias[:200]:
+        if isinstance(v, dict):
+            d = _to_float(_first(v, ("od", "d", "diameter", "outerDiameter", "outer_diameter")))
+            if d is not None and d > 0:
+                via_ds.append(d)
+
+    if widths:
+        if statistics.median(widths) >= 2.5:
+            return "mil"
+        if via_ds and statistics.median(via_ds) >= 8.0:
+            return "mil"
+        return "mm"
+    if via_ds:
+        return "mil" if statistics.median(via_ds) >= 8.0 else "mm"
+
+    coords: list[float] = []
+    for key in ("pcb_components", "pcbComponents", "pcb_pads", "pcbPads"):
+        for item in (raw.get(key) or [])[:500]:
+            if isinstance(item, dict):
+                x = _to_float(_first(item, ("x", "cx", "posX")))
+                y = _to_float(_first(item, ("y", "cy", "posY")))
+                if x is not None:
+                    coords.append(abs(x))
+                if y is not None:
+                    coords.append(abs(y))
+    if coords and max(coords) >= 500.0:
+        return "mil"
+    return "mm"
+
+
 def parse_capacitance_pf(value: str) -> float | None:
     if not value:
         return None
     s = value.strip().replace("μ", "u").replace("µ", "u")
-    m = re.match(r"^(\d+(?:\.\d+)?)\s*([pnum]?)\s*f?\b", s, re.IGNORECASE)
+    # European infix notation (e.g., 4p7, 2n2, 1u0, 4u7, 100n, 10pF, 4n7F)
+    m_euro = re.match(r"^(\d+)([pnum])(\d*)\s*f?(?=$|\s|[^a-zA-Z])", s, re.IGNORECASE)
+    if m_euro:
+        whole, prefix_raw, frac = m_euro.groups()
+        prefix = prefix_raw.lower()
+        num = float(f"{whole}.{frac}") if frac else float(whole)
+        return num * _UNIT_MULT[prefix] * 1e12
+    # Standard decimal notation (e.g., 4.7pF, 0.1uF, 2.2 nF, 10F)
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([pnum]?)\s*f?(?=$|\s|[^a-zA-Z])", s, re.IGNORECASE)
     if not m:
         return None
     num = float(m.group(1))
     prefix = m.group(2).lower()
     if prefix not in ("p", "n", "u", "m"):
-        if not re.search(r"f\b", s, re.IGNORECASE):
+        if not re.search(r"f(?=$|\s|[^a-zA-Z])", s, re.IGNORECASE):
             return None
         prefix = ""
     return num * _UNIT_MULT[prefix] * 1e12
@@ -393,8 +460,28 @@ def _is_two_pin_passive(comp: SchComponent | None, ref: str) -> bool:
     return _is_cap(comp, ref) or _is_res(comp, ref) or _is_ind(comp, ref)
 
 
+def _is_cmc(comp: SchComponent | None, ref: str) -> bool:
+    if comp:
+        if comp.kind.lower() in ("cmc", "choke", "common_mode", "filter"):
+            return True
+        if CMC_TEXT_RE.search(f"{comp.value} {comp.footprint}"):
+            return True
+    return bool(CMC_REF_RE.match(ref))
+
+
+def _net_polarity(net: str) -> str | None:
+    up = net.strip().upper()
+    if re.search(r"(?:^|[_-])(?:DP|D_?P|TXP|RXP|TX\d*P|RX\d*P|PLUS|P)(?:$|[_-])", up):
+        return "P"
+    if re.search(r"(?:^|[_-])(?:DM|DN|D_?N|D_?M|TXN|RXN|TX\d*N|RX\d*N|MINUS|N|M)(?:$|[_-])", up):
+        return "N"
+    return None
+
+
 class DesignData:
-    def __init__(self, raw: dict[str, Any]) -> None:
+    def __init__(self, raw: dict[str, Any], units: str = "auto") -> None:
+        self.pcb_units: str = _detect_pcb_units(raw, units)
+        pcb_scale: float = MIL_TO_MM if self.pcb_units == "mil" else 1.0
         self.sch_comps: dict[str, SchComponent] = {}
         for item in raw.get("sch_components") or raw.get("schComponents") or []:
             if not isinstance(item, dict):
@@ -497,7 +584,9 @@ class DesignData:
             x = _to_float(_first(item, ("x", "cx", "posX")))
             y = _to_float(_first(item, ("y", "cy", "posY")))
             if ref and x is not None and y is not None:
-                self.pcb_comps[ref] = PcbComponent(ref=ref, x=x, y=y, layer=str(_first(item, ("layer",), "1")).strip())
+                self.pcb_comps[ref] = PcbComponent(
+                    ref=ref, x=x * pcb_scale, y=y * pcb_scale, layer=str(_first(item, ("layer",), "1")).strip()
+                )
 
         self.pcb_pads: list[PcbPad] = []
         self.pcb_pads_by_comp: dict[str, list[PcbPad]] = defaultdict(list)
@@ -510,7 +599,14 @@ class DesignData:
             y = _to_float(_first(item, ("y", "cy")))
             if comp and x is not None and y is not None:
                 net = str(_first(item, ("net",), "")).strip()
-                pad = PcbPad(comp=comp, num=str(_first(item, ("num", "pin", "number"), "")).strip(), net=net, x=x, y=y, layer=str(_first(item, ("layer",), "1")).strip())
+                pad = PcbPad(
+                    comp=comp,
+                    num=str(_first(item, ("num", "pin", "number"), "")).strip(),
+                    net=net,
+                    x=x * pcb_scale,
+                    y=y * pcb_scale,
+                    layer=str(_first(item, ("layer",), "1")).strip(),
+                )
                 self.pcb_pads.append(pad)
                 self.pcb_pads_by_comp[comp].append(pad)
                 if net:
@@ -598,7 +694,7 @@ class DesignData:
 
 def check_decoupling_proximity(data: DesignData, cfg: CheckConfig) -> list[Finding]:
     findings: list[Finding] = []
-    seen_ic_net: set[tuple[str, str]] = set()
+    seen_ic_pin: set[tuple[str, str, str]] = set()
 
     for ref, comp in sorted(data.sch_comps.items()):
         if not _is_ic(comp, ref):
@@ -611,10 +707,11 @@ def check_decoupling_proximity(data: DesignData, cfg: CheckConfig) -> list[Findi
             )
         ]
         for p in pwr_pins:
-            key = (ref, p.net)
-            if key in seen_ic_net:
+            # Check every distinct power pin individually (do NOT deduplicate by (ref, net))
+            pin_key = (ref, p.num or p.name, p.net)
+            if pin_key in seen_ic_pin:
                 continue
-            seen_ic_net.add(key)
+            seen_ic_pin.add(pin_key)
 
             caps = data.shunt_caps_on_net(p.net)
             if not caps:
@@ -965,21 +1062,94 @@ def check_usb_cc_and_esd_order(data: DesignData, cfg: CheckConfig) -> list[Findi
                 )
 
     if data.has_pcb_coords:
+        checked_esd_far: set[tuple[str, str, str]] = set()
+        checked_esd_order: set[tuple[str, str, str, str]] = set()
+
+        def _next_nets_for_passthrough(part_ref: str, cur_net: str) -> list[str]:
+            comp = data.sch_comps.get(part_ref)
+            if _is_cmc(comp, part_ref):
+                other_nets = sorted(
+                    n for n in data.nets_by_comp.get(part_ref, set())
+                    if n != cur_net and not is_gnd_net(n)
+                )
+                if len(other_nets) == 1:
+                    return other_nets
+                cur_pol = _net_polarity(cur_net)
+                if cur_pol is not None:
+                    matched = [n for n in other_nets if _net_polarity(n) == cur_pol]
+                    if matched:
+                        return matched
+                return other_nets
+            if _is_res(comp, part_ref) or _is_ind(comp, part_ref) or _is_cap(comp, part_ref):
+                other_nets = [
+                    n for n in data.nets_by_comp.get(part_ref, set())
+                    if n != cur_net and not is_gnd_net(n)
+                ]
+                if len(other_nets) == 1:
+                    return other_nets
+            return []
+
         for net in sorted(data.netlist_nets):
             if is_gnd_net(net) or not USB_SIG_NET_RE.search(net):
                 continue
-            members = data.comps_by_net.get(net, set())
-            conns = sorted(r for r in members if _is_conn(data.sch_comps.get(r), r))
-            tvses = sorted(r for r in members if _is_tvs(data.sch_comps.get(r), r))
-            ics = sorted(r for r in members if _is_ic(data.sch_comps.get(r), r))
-            if not (conns and tvses and ics):
+            start_members = data.comps_by_net.get(net, set())
+            conns = sorted(r for r in start_members if _is_conn(data.sch_comps.get(r), r))
+            if not conns:
                 continue
             for conn in conns:
-                for tvs in tvses:
-                    d_conn_tvs = data.pcb_dist(conn, tvs, net_a=net, net_b=net)
+                # BFS from (conn, net) through series resistors, CMCs/inductors, and AC coupling caps
+                visited_nets: set[str] = {net}
+                visited_parts: set[str] = {conn}
+                queue: list[tuple[str, tuple[str, ...]]] = [(net, ())]
+                found_tvses: list[tuple[str, str, tuple[str, ...]]] = []
+                found_ics: list[tuple[str, str, tuple[str, ...]]] = []
+                seen_tvs: set[str] = set()
+                seen_ic: set[str] = set()
+
+                while queue:
+                    cur_net, via_parts = queue.pop(0)
+                    for m in sorted(data.comps_by_net.get(cur_net, set())):
+                        if m == conn:
+                            continue
+                        m_comp = data.sch_comps.get(m)
+                        if _is_tvs(m_comp, m) and m not in seen_tvs:
+                            seen_tvs.add(m)
+                            found_tvses.append((m, cur_net, via_parts))
+                        elif _is_ic(m_comp, m) and m not in seen_ic:
+                            seen_ic.add(m)
+                            found_ics.append((m, cur_net, via_parts))
+                        elif len(via_parts) < 4 and m not in visited_parts and (
+                            _is_res(m_comp, m)
+                            or _is_ind(m_comp, m)
+                            or _is_cap(m_comp, m)
+                            or _is_cmc(m_comp, m)
+                        ):
+                            next_nets = _next_nets_for_passthrough(m, cur_net)
+                            if next_nets:
+                                visited_parts.add(m)
+                                for nn in next_nets:
+                                    if nn not in visited_nets:
+                                        visited_nets.add(nn)
+                                        queue.append((nn, via_parts + (m,)))
+
+                if not (found_tvses and found_ics):
+                    continue
+                for tvs, tvs_net, tvs_via in found_tvses:
+                    d_conn_tvs = data.pcb_dist(conn, tvs, net_a=net, net_b=tvs_net)
                     if d_conn_tvs is None:
                         continue
-                    if d_conn_tvs > cfg.esd_max_mm:
+                    far_key = (net, conn, tvs)
+                    if d_conn_tvs > cfg.esd_max_mm and far_key not in checked_esd_far:
+                        checked_esd_far.add(far_key)
+                        details_far: dict[str, Any] = {
+                            "connector": conn,
+                            "tvs": tvs,
+                            "dist_conn_esd_mm": round(d_conn_tvs, 3),
+                            "max_mm": cfg.esd_max_mm,
+                            "kind": "esd_far_from_connector",
+                        }
+                        if tvs_via:
+                            details_far["traced_via"] = list(tvs_via)
                         findings.append(
                             Finding(
                                 check="usb_cc_and_esd_order",
@@ -990,18 +1160,27 @@ def check_usb_cc_and_esd_order(data: DesignData, cfg: CheckConfig) -> list[Findi
                                     f"ESD/TVS {tvs} is {d_conn_tvs:.2f} mm from connector {conn} "
                                     f"on net {net} (> {cfg.esd_max_mm:.1f} mm limit)"
                                 ),
-                                details={
-                                    "connector": conn,
-                                    "tvs": tvs,
-                                    "dist_conn_esd_mm": round(d_conn_tvs, 3),
-                                    "max_mm": cfg.esd_max_mm,
-                                    "kind": "esd_far_from_connector",
-                                },
+                                details=details_far,
                             )
                         )
-                    for ic in ics:
-                        d_conn_ic = data.pcb_dist(conn, ic, net_a=net, net_b=net)
+                    for ic, ic_net, ic_via in found_ics:
+                        order_key = (net, conn, tvs, ic)
+                        if order_key in checked_esd_order:
+                            continue
+                        d_conn_ic = data.pcb_dist(conn, ic, net_a=net, net_b=ic_net)
                         if d_conn_ic is not None and d_conn_tvs >= d_conn_ic:
+                            checked_esd_order.add(order_key)
+                            details_ord: dict[str, Any] = {
+                                "connector": conn,
+                                "tvs": tvs,
+                                "ic": ic,
+                                "dist_conn_esd_mm": round(d_conn_tvs, 3),
+                                "dist_conn_ic_mm": round(d_conn_ic, 3),
+                                "kind": "esd_order_violation",
+                            }
+                            traced_via = list(dict.fromkeys(tvs_via + ic_via))
+                            if traced_via:
+                                details_ord["traced_via"] = traced_via
                             findings.append(
                                 Finding(
                                     check="usb_cc_and_esd_order",
@@ -1013,14 +1192,7 @@ def check_usb_cc_and_esd_order(data: DesignData, cfg: CheckConfig) -> list[Findi
                                         f"on net {net}: dist(conn, esd)={d_conn_tvs:.2f} mm >= "
                                         f"dist(conn, ic)={d_conn_ic:.2f} mm"
                                     ),
-                                    details={
-                                        "connector": conn,
-                                        "tvs": tvs,
-                                        "ic": ic,
-                                        "dist_conn_esd_mm": round(d_conn_tvs, 3),
-                                        "dist_conn_ic_mm": round(d_conn_ic, 3),
-                                        "kind": "esd_order_violation",
-                                    },
+                                    details=details_ord,
                                 )
                             )
     return findings
@@ -1124,6 +1296,58 @@ def check_dcdc_local_loop(data: DesignData, cfg: CheckConfig) -> list[Finding]:
                                 },
                             )
                         )
+
+        # CIN (input capacitor) hot-loop proximity check for switching regulators
+        if sw_pins or bst_pins or fb_pins:
+            vin_pins = [
+                p for p in pins
+                if p.net and not is_gnd_net(p.net) and VIN_PIN_RE.match(p.name.strip())
+            ]
+            for vp in vin_pins:
+                cin_caps = data.shunt_caps_on_net(vp.net)
+                if not cin_caps:
+                    findings.append(
+                        Finding(
+                            check="dcdc_local_loop",
+                            severity="ERROR",
+                            net=vp.net,
+                            layer="SCH",
+                            message=(
+                                f"Regulator {ref} input pin {vp.name} (net {vp.net}) "
+                                f"is missing a local input decoupling capacitor (CIN) to GND"
+                            ),
+                            details={"regulator": ref, "pin": vp.name, "kind": "missing_cin_cap"},
+                        )
+                    )
+                elif data.has_pcb_coords:
+                    valid_cin = [
+                        (d, c_ref)
+                        for c_ref in cin_caps
+                        if (d := data.pcb_dist(ref, c_ref, net_a=vp.net, net_b=vp.net, pin_a=vp.num)) is not None
+                    ]
+                    if valid_cin:
+                        nearest_d, nearest_c = min(valid_cin, key=lambda t: t[0])
+                        if nearest_d > cfg.cin_max_mm:
+                            findings.append(
+                                Finding(
+                                    check="dcdc_local_loop",
+                                    severity="WARN",
+                                    net=vp.net,
+                                    layer="PCB",
+                                    message=(
+                                        f"Regulator {ref} input cap (CIN) {nearest_c} hot-loop distance "
+                                        f"{nearest_d:.2f} mm > {cfg.cin_max_mm:.1f} mm limit"
+                                    ),
+                                    details={
+                                        "regulator": ref,
+                                        "pin": vp.name,
+                                        "cap": nearest_c,
+                                        "distance_mm": round(nearest_d, 3),
+                                        "max_mm": cfg.cin_max_mm,
+                                        "kind": "cin_cap_distant",
+                                    },
+                                )
+                            )
     return findings
 
 
@@ -1133,7 +1357,7 @@ def check_dcdc_local_loop(data: DesignData, cfg: CheckConfig) -> list[Finding]:
 
 def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[str, Any]:
     cfg = config or CheckConfig()
-    data = DesignData(raw)
+    data = DesignData(raw, units=cfg.units)
     enabled = set(cfg.enabled_checks)
     findings: list[Finding] = []
 
@@ -1158,6 +1382,7 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
 
     return {
         "has_pcb_coords": data.has_pcb_coords,
+        "pcb_units": data.pcb_units,
         "stats": {
             "sch_components": len(data.sch_comps),
             "sch_pins": len(data.sch_pins),
@@ -1285,6 +1510,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--esd-max-mm", type=float, default=5.0)
     p.add_argument("--bst-max-mm", type=float, default=3.0)
     p.add_argument("--fb-max-mm", type=float, default=4.0)
+    p.add_argument("--cin-max-mm", type=float, default=3.0)
+    p.add_argument("--units", choices=("auto", "mm", "mil"), default="auto", help="PCB coordinate units (default: auto)")
     _audit_output.add_output_filter_args(p)
     return p
 
@@ -1318,6 +1545,8 @@ def main(argv: list[str] | None = None) -> int:
         esd_max_mm=args.esd_max_mm,
         bst_max_mm=args.bst_max_mm,
         fb_max_mm=args.fb_max_mm,
+        cin_max_mm=args.cin_max_mm,
+        units=args.units,
         report_info=args.report_info,
         enabled_checks=enabled,
         rules_manifest=manifest_data,

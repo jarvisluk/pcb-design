@@ -488,6 +488,260 @@ class PcbSiCheckTests(unittest.TestCase):
         )
         self.assertEqual(r_rot_info["summary"]["by_check"]["fiber_weave_skew_risk"]["INFO"], 1)
 
+    # ------------------------------------------------------------------
+    # 13. Regression tests for swarm-si fixes
+    # ------------------------------------------------------------------
+    def test_isolation_barrier_wide_pad_boundary_intrusion(self):
+        board = {
+            "units": "mm",
+            "isolation_barriers": [
+                {"id": "ISO_U1", "bbox": [10.0, 0.0, 18.0, 20.0], "owner_refs": ["U_ISO1"]},
+            ],
+            "pads": [
+                # Center at x=8.5 is outside [10, 18], but width=4.0 extends to x=10.5 (intrudes!)
+                {"id": "P_WIDE", "net": "PRI_HV", "layer": "Top", "x": 8.5, "y": 10.0, "w": 4.0, "h": 1.0, "comp": "R1"},
+                # Center at x=7.0, width=2.0 ends at x=8.0 (safe!)
+                {"id": "P_SAFE", "net": "PRI_OK", "layer": "Top", "x": 7.0, "y": 5.0, "w": 2.0, "h": 1.0, "comp": "R2"},
+            ],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("isolation_barrier_and_hv_clearance",)))
+        pad_findings = [f for f in r["findings"] if f["details"].get("subcheck") == "isolation_barrier_pad"]
+        self.assertEqual(len(pad_findings), 1)
+        self.assertEqual(pad_findings[0]["details"]["pad_id"], "P_WIDE")
+
+    def test_hv_clearance_all_primitives(self):
+        cases = [
+            # pad-to-track
+            {
+                "pads": [{"id": "p1", "net": "HV_A", "layer": "Top", "x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}],
+                "tracks": [{"id": "t1", "net": "HV_B", "layer": "Top", "sx": 0.0, "sy": 1.5, "ex": 5.0, "ey": 1.5, "w": 0.2}],
+            },
+            # pad-to-pad
+            {
+                "pads": [
+                    {"id": "p1", "net": "HV_A", "layer": "Top", "x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0},
+                    {"id": "p2", "net": "HV_B", "layer": "Top", "x": 2.0, "y": 0.0, "w": 1.0, "h": 1.0},
+                ],
+            },
+            # via-to-track
+            {
+                "vias": [{"id": "v1", "net": "HV_A", "x": 2.0, "y": 0.0, "d": 0.6, "hole": 0.3}],
+                "tracks": [{"id": "t1", "net": "HV_B", "layer": "Top", "sx": 0.0, "sy": 1.2, "ex": 5.0, "ey": 1.2, "w": 0.2}],
+            },
+            # via-to-pad
+            {
+                "vias": [{"id": "v1", "net": "HV_A", "x": 1.5, "y": 0.0, "d": 0.6, "hole": 0.3}],
+                "pads": [{"id": "p1", "net": "HV_B", "layer": "Top", "x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}],
+            },
+            # via-to-via
+            {
+                "vias": [
+                    {"id": "v1", "net": "HV_A", "x": 0.0, "y": 0.0, "d": 0.6, "hole": 0.3},
+                    {"id": "v2", "net": "HV_B", "x": 1.5, "y": 0.0, "d": 0.6, "hole": 0.3},
+                ],
+            },
+            # pour-to-track
+            {
+                "pours": [{"id": "pr1", "net": "HV_A", "layer": "Top", "bbox": [0.0, 0.0, 10.0, 10.0]}],
+                "tracks": [{"id": "t1", "net": "HV_B", "layer": "Top", "sx": 10.8, "sy": 2.0, "ex": 10.8, "ey": 8.0, "w": 0.2}],
+            },
+        ]
+        for idx, extra in enumerate(cases):
+            board = {
+                "units": "mm",
+                "hv_rules": [{"net_a": "HV_A", "net_b": "HV_B", "min_clearance_mm": 2.5}],
+                **extra,
+            }
+            r = si.run_audit(board, si.SIConfig(enabled_checks=("isolation_barrier_and_hv_clearance",)))
+            hv_findings = [f for f in r["findings"] if f["details"].get("subcheck") == "hv_clearance"]
+            self.assertGreaterEqual(len(hv_findings), 1, f"HV case {idx} failed to detect violation")
+
+    def test_two_layer_l2_maps_to_b_cu(self):
+        from _si.models import canonical_layer_name
+        from _si.parsing import parse_board
+
+        self.assertEqual(canonical_layer_name("L2", total_layers=2), "B.Cu")
+        self.assertEqual(canonical_layer_name("layer2", total_layers=2), "B.Cu")
+        self.assertEqual(canonical_layer_name("L2", total_layers=4), "In1.Cu")
+        self.assertEqual(canonical_layer_name("L2"), "In1.Cu")
+
+        b2 = parse_board(
+            {
+                "units": "mm",
+                "stackup": [
+                    {"name": "L1", "type": "signal", "z_mm": 0.0, "dielectric_below_mm": 1.5},
+                    {"name": "L2", "type": "plane", "net": "GND", "z_mm": 1.5, "dielectric_below_mm": 0.0},
+                ],
+                "tracks": [{"id": "t1", "net": "SIG", "layer": "L2", "sx": 0, "sy": 0, "ex": 5, "ey": 0, "w": 0.2}],
+            }
+        )
+        self.assertEqual(b2.stackup[1].name, "B.Cu")
+        self.assertEqual(b2.tracks[0].layer, "B.Cu")
+
+        b4 = parse_board(
+            {
+                "units": "mm",
+                "stackup": [
+                    {"name": "L1", "type": "signal", "z_mm": 0.0, "dielectric_below_mm": 0.18},
+                    {"name": "L2", "type": "plane", "net": "GND", "z_mm": 0.18, "dielectric_below_mm": 1.2},
+                    {"name": "L3", "type": "plane", "net": "+3V3", "z_mm": 1.38, "dielectric_below_mm": 0.18},
+                    {"name": "L4", "type": "signal", "z_mm": 1.56, "dielectric_below_mm": 0.0},
+                ],
+                "tracks": [{"id": "t1", "net": "SIG", "layer": "L2", "sx": 0, "sy": 0, "ex": 5, "ey": 0, "w": 0.2}],
+            }
+        )
+        self.assertEqual(b4.stackup[1].name, "In1.Cu")
+        self.assertEqual(b4.tracks[0].layer, "In1.Cu")
+
+    def test_diff_pairs_aliases_and_unit_detection(self):
+        from _si.parsing import parse_board
+
+        b = parse_board(
+            {
+                "units": "mils",
+                "components": [{"ref": "U1", "x": 1000, "y": 500, "layer": "Top"}],
+                "diffPairs": [
+                    {"name": "DP1", "positiveNet": "P1", "negativeNet": "N1"},
+                    {"name": "DP2", "posNet": "P2", "negNet": "N2"},
+                    {"name": "DP3", "p": "P3", "n": "N3"},
+                ],
+            }
+        )
+        self.assertEqual(b.units_input, "mil")
+        self.assertAlmostEqual(b.components[0].x, 25.4, places=3)
+        pairs = {(dp.name, dp.pos_net, dp.neg_net) for dp in b.diff_pairs}
+        self.assertEqual(pairs, {("DP1", "P1", "N1"), ("DP2", "P2", "N2"), ("DP3", "P3", "N3")})
+
+        # Auto-detect mil from component coordinates > 1000
+        b_auto = parse_board({"components": [{"ref": "U1", "x": 2000, "y": 0, "layer": "Top"}]})
+        self.assertEqual(b_auto.units_input, "auto->mil")
+
+    def test_antipad_slot_crossing_picks_closest_pour_layer(self):
+        board = {
+            "units": "mm",
+            "stackup": [
+                {"name": "Top", "type": "signal", "z_mm": 0.0, "dielectric_below_mm": 0.18},
+                {"name": "In1.Cu", "type": "plane", "net": "GND", "z_mm": 0.18, "dielectric_below_mm": 0.20},
+                {"name": "Mid", "type": "signal", "z_mm": 0.38, "dielectric_below_mm": 0.20},
+                {"name": "In2.Cu", "type": "plane", "net": "GND", "z_mm": 0.58, "dielectric_below_mm": 0.18},
+                {"name": "Bottom", "type": "signal", "z_mm": 0.76, "dielectric_below_mm": 0.0},
+            ],
+            # Only In2.Cu has a pour (In1.Cu has no pour)
+            "pours": [{"id": "p_in2", "net": "GND", "layer": "In2.Cu", "bbox": [0, 0, 30, 30]}],
+            "vias": [
+                {"id": "v1", "net": "SIG_A", "x": 10.0, "y": 8.0, "d": 0.5, "hole": 0.3, "antipad_mm": 1.0, "start_layer": "Mid", "end_layer": "Bottom"},
+                {"id": "v2", "net": "SIG_B", "x": 10.0, "y": 8.9, "d": 0.5, "hole": 0.3, "antipad_mm": 1.0, "start_layer": "Mid", "end_layer": "Bottom"},
+                {"id": "v3", "net": "SIG_C", "x": 10.0, "y": 9.8, "d": 0.5, "hole": 0.3, "antipad_mm": 1.0, "start_layer": "Mid", "end_layer": "Bottom"},
+                {"id": "v4", "net": "SIG_D", "x": 10.0, "y": 10.7, "d": 0.5, "hole": 0.3, "antipad_mm": 1.0, "start_layer": "Mid", "end_layer": "Bottom"},
+            ],
+            "tracks": [
+                {"id": "t_mid", "net": "USB_DP", "layer": "Mid", "sx": 5.0, "sy": 9.35, "ex": 15.0, "ey": 9.35, "w": 0.2},
+            ],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("antipad_slot_crossing",)))
+        self.assertEqual(r["summary"]["by_check"]["antipad_slot_crossing"]["ERROR"], 1)
+        self.assertEqual(r["findings"][0]["details"]["ref_layer"], "In2.Cu")
+
+    def test_via_stub_length_single_layer_via(self):
+        board = {
+            "units": "mm",
+            "stackup": _std_4l_stackup(),  # Top=0.0, Bottom=1.56
+            "tracks": [
+                {"id": "t1", "net": "USB_DP", "layer": "Top", "sx": 0, "sy": 0, "ex": 5, "ey": 0, "w": 0.15},
+            ],
+            "vias": [
+                # Connected ONLY on Top -> entire 1.56 mm barrel is a stub
+                {"id": "v_single", "net": "USB_DP", "x": 5.0, "y": 0.0, "d": 0.45, "hole": 0.25, "layer_span": "through"},
+            ],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("via_stub_length",)))
+        self.assertEqual(r["summary"]["by_check"]["via_stub_length"]["ERROR"], 1)
+        det = r["findings"][0]["details"]
+        self.assertTrue(det["single_layer_via"])
+        self.assertAlmostEqual(det["stub_len_mm"], 1.56, places=2)
+
+    def test_inter_net_crosstalk_merges_chained_short_segments(self):
+        board = {
+            "units": "mm",
+            "diffPairs": [{"name": "USB", "pos": "USB_DP", "neg": "USB_DM"}],
+            "tracks": [
+                # Two chained 2.5 mm segments (= 5.0 mm total >= 3.0 mm threshold)
+                {"id": "p1", "net": "USB_DP", "layer": "Top", "sx": 0.0, "sy": 0.0, "ex": 2.5, "ey": 0.0, "w": 0.15},
+                {"id": "p2", "net": "USB_DP", "layer": "Top", "sx": 2.5, "sy": 0.0, "ex": 5.0, "ey": 0.0, "w": 0.15},
+                {"id": "c1", "net": "SYS_CLK", "layer": "Top", "sx": 0.0, "sy": 0.6, "ex": 2.5, "ey": 0.6, "w": 0.15},
+                {"id": "c2", "net": "SYS_CLK", "layer": "Top", "sx": 2.5, "sy": 0.6, "ex": 5.0, "ey": 0.6, "w": 0.15},
+            ],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("inter_net_crosstalk_spacing",)))
+        self.assertEqual(r["summary"]["by_check"]["inter_net_crosstalk_spacing"]["ERROR"], 1)
+        self.assertGreaterEqual(r["findings"][0]["details"]["parallel_len_mm"], 4.9)
+
+    def test_diff_pair_local_skew_monotonic_ordering(self):
+        from _si.checks_crosstalk_skew import _project_point_to_polyline_cumlen
+
+        # U-turn polyline: goes right (0->10), up (0->0.2), back left (10->0)
+        verts = [(0.0, 0.0), (10.0, 0.0), (10.0, 0.2), (0.0, 0.2)]
+        cum = [0.0, 10.0, 10.2, 20.2]
+        # Global projection near (5, 0.05) picks s=5.0, but with min_s=12.0 it must stay >= 12.0
+        s_global = _project_point_to_polyline_cumlen(5.0, 0.05, verts, cum)
+        s_mono = _project_point_to_polyline_cumlen(5.0, 0.05, verts, cum, min_s=12.0)
+        self.assertLess(s_global, 10.0)
+        self.assertGreaterEqual(s_mono, 12.0)
+
+    def test_esd_tvs_multi_segment_stub_and_detour(self):
+        board = {
+            "units": "mm",
+            "components": [
+                {"ref": "J1", "type": "connector"},
+                {"ref": "D1", "type": "tvs"},
+            ],
+            "pads": [
+                # Net USB_DP: multi-segment L-shaped T-stub (1.5 + 1.5 = 3.0 mm > 2.0 mm WARN)
+                {"id": "pc1", "net": "USB_DP", "layer": "Top", "x": 0.0, "y": 0.0, "w": 0.5, "h": 0.5, "comp": "J1"},
+                {"id": "pt1", "net": "USB_DP", "layer": "Top", "x": 7.5, "y": 1.5, "w": 0.5, "h": 0.5, "comp": "D1"},
+                # Net USB_DM: large routed detour between connector and TVS (direct=4 mm, routed=12 mm)
+                {"id": "pc2", "net": "USB_DM", "layer": "Top", "x": 0.0, "y": 5.0, "w": 0.5, "h": 0.5, "comp": "J1"},
+                {"id": "pt2", "net": "USB_DM", "layer": "Top", "x": 4.0, "y": 5.0, "w": 0.5, "h": 0.5, "comp": "D1"},
+            ],
+            "tracks": [
+                # USB_DP main line passes at y=0, tee at x=6, two-segment stub: (6,0)->(6,1.5)->(7.5,1.5)
+                {"id": "m1", "net": "USB_DP", "layer": "Top", "sx": 0.0, "sy": 0.0, "ex": 12.0, "ey": 0.0, "w": 0.2},
+                {"id": "s1", "net": "USB_DP", "layer": "Top", "sx": 6.0, "sy": 0.0, "ex": 6.0, "ey": 1.5, "w": 0.2},
+                {"id": "s2", "net": "USB_DP", "layer": "Top", "sx": 6.0, "sy": 1.5, "ex": 7.5, "ey": 1.5, "w": 0.2},
+                # USB_DM detour: (0,5)->(0,9)->(4,9)->(4,5) = 12 mm vs 4 mm direct
+                {"id": "d1", "net": "USB_DM", "layer": "Top", "sx": 0.0, "sy": 5.0, "ex": 0.0, "ey": 9.0, "w": 0.2},
+                {"id": "d2", "net": "USB_DM", "layer": "Top", "sx": 0.0, "sy": 9.0, "ex": 4.0, "ey": 9.0, "w": 0.2},
+                {"id": "d3", "net": "USB_DM", "layer": "Top", "sx": 4.0, "sy": 9.0, "ex": 4.0, "ey": 5.0, "w": 0.2},
+            ],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("esd_tvs_path_via_and_stub",)))
+        subchecks = {f["details"]["subcheck"] for f in r["findings"]}
+        self.assertIn("tvs_stub_too_long", subchecks)
+        self.assertIn("tvs_path_detour", subchecks)
+        stub_f = next(
+            f for f in r["findings"]
+            if f["details"]["subcheck"] == "tvs_stub_too_long" and f["net"] == "USB_DP"
+        )
+        self.assertAlmostEqual(stub_f["details"]["stub_length_mm"], 3.0, places=2)
+        self.assertEqual(stub_f["details"]["stub_segments"], 2)
+
+    def test_fiber_weave_per_layer_override_beats_board_glass_style(self):
+        board = {
+            "units": "mm",
+            "glass_style": "1078",  # board-level spread glass
+            "stackup": [
+                {"name": "Top", "type": "signal", "z_mm": 0.0, "dielectric_below_mm": 0.18, "glass_style": "1080"},  # explicit non-spread override
+                {"name": "In1.Cu", "type": "plane", "net": "GND", "z_mm": 0.18, "dielectric_below_mm": 1.2},
+            ],
+            "diffPairs": [{"name": "PCIE_TX0", "pos": "PCIE_TX0_P", "neg": "PCIE_TX0_N"}],
+            "tracks": [
+                {"id": "p1", "net": "PCIE_TX0_P", "layer": "Top", "sx": 0, "sy": 0, "ex": 60, "ey": 0, "w": 0.12},
+                {"id": "n1", "net": "PCIE_TX0_N", "layer": "Top", "sx": 0, "sy": -0.3, "ex": 60, "ey": -0.3, "w": 0.12},
+            ],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("fiber_weave_skew_risk",)))
+        self.assertEqual(r["summary"]["by_check"]["fiber_weave_skew_risk"]["WARN"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

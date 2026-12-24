@@ -179,11 +179,29 @@ class Pad:
         ew, eh = self.effective_dims()
         return OBB(self.x, self.y, ew * 0.5, eh * 0.5, math.radians(self.rotation_deg))
 
+    def _oval_capsule(self) -> tuple[float, float, float, float, float]:
+        """Return (x1, y1, x2, y2, radius) for an expanded oval/stadium pad."""
+        ew, eh = self.effective_dims()
+        if ew >= eh:
+            r = 0.5 * eh
+            half_len = 0.5 * (ew - eh)
+            ang = math.radians(self.rotation_deg)
+        else:
+            r = 0.5 * ew
+            half_len = 0.5 * (eh - ew)
+            ang = math.radians(self.rotation_deg) + 0.5 * math.pi
+        dx = math.cos(ang) * half_len
+        dy = math.sin(ang) * half_len
+        return (self.x - dx, self.y - dy, self.x + dx, self.y + dy, r)
+
     def aabb(self) -> tuple[float, float, float, float]:
         if self.shape == "circle":
             ew, eh = self.effective_dims()
             r = max(ew, eh) * 0.5
             return (self.x - r, self.y - r, self.x + r, self.y + r)
+        if self.shape == "oval":
+            x1, y1, x2, y2, r = self._oval_capsule()
+            return (min(x1, x2) - r, min(y1, y2) - r, max(x1, x2) + r, max(y1, y2) + r)
         return self.obb().aabb()
 
 
@@ -223,6 +241,7 @@ class ComponentBox:
     min_y: float
     max_x: float
     max_y: float
+    rotation_deg: float = 0.0
 
     @property
     def cx(self) -> float:
@@ -231,6 +250,20 @@ class ComponentBox:
     @property
     def cy(self) -> float:
         return 0.5 * (self.min_y + self.max_y)
+
+    def obb(self) -> OBB:
+        return OBB(
+            self.cx,
+            self.cy,
+            0.5 * max(self.max_x - self.min_x, 0.0),
+            0.5 * max(self.max_y - self.min_y, 0.0),
+            math.radians(self.rotation_deg),
+        )
+
+    def aabb(self) -> tuple[float, float, float, float]:
+        if abs(self.rotation_deg) <= EPS:
+            return (self.min_x, self.min_y, self.max_x, self.max_y)
+        return self.obb().aabb()
 
 
 @dataclass
@@ -253,7 +286,7 @@ class CheckConfig:
     edge_clearance_mm: float = 0.20
     min_text_height_mm: float = 0.80
     min_stroke_width_mm: float = 0.15
-    default_mask_expansion_mm: float = 0.0
+    default_mask_expansion_mm: float = 0.05
     char_aspect: float = 0.65
     hole_severity: str = "ERROR"
     via_severity: str = "WARN"
@@ -312,7 +345,7 @@ def _norm_silk_layer(layer: Any, strict_silk_only: bool = False) -> str | None:
     return None
 
 
-def _norm_pad_layer(layer: Any, is_th: bool) -> str:
+def _norm_pad_layer(layer: Any, is_th: bool, layer_count: int | None = None) -> str:
     if is_th:
         return "BOTH"
     if layer is None or str(layer).strip() == "":
@@ -320,7 +353,11 @@ def _norm_pad_layer(layer: Any, is_th: bool) -> str:
     s = str(layer).strip().lower()
     if s in BOTH_SIDE_ALIASES:
         return "BOTH"
-    if s in BOT_SIDE_ALIASES or "bot" in s or s.startswith("b."):
+    if s in ("l2", "layer2", "layer_2", "2"):
+        if layer_count is None or layer_count <= 2:
+            return "BOTTOM"
+        return "TOP"
+    if s in BOT_SIDE_ALIASES or "bot" in s or "back" in s or s.startswith("b.") or s.startswith("b_"):
         return "BOTTOM"
     return "TOP"
 
@@ -443,7 +480,12 @@ def _build_text_obb(
     return OBB(cx, cy, w_eff * 0.5, h_eff * 0.5, ang), has_explicit
 
 
-def _extract_pad_info(raw_pad: dict[str, Any], scale: float, default_sm: float) -> Pad:
+def _extract_pad_info(
+    raw_pad: dict[str, Any],
+    scale: float,
+    default_sm: float,
+    layer_count: int | None = None,
+) -> Pad:
     x = _to_float(_first_present(raw_pad, ("x", "centerX", "cx"))) * scale
     y = _to_float(_first_present(raw_pad, ("y", "centerY", "cy"))) * scale
     w = _to_float(_first_present(raw_pad, ("width", "w", "sizeX", "size_x")), 0.0)
@@ -474,7 +516,7 @@ def _extract_pad_info(raw_pad: dict[str, Any], scale: float, default_sm: float) 
     elif _to_float(_first_present(raw_pad, ("holeDiameter", "hole_diameter", "drill")), 0.0) > 0:
         is_th = True
 
-    layer = _norm_pad_layer(raw_pad.get("layer"), is_th)
+    layer = _norm_pad_layer(raw_pad.get("layer"), is_th, layer_count=layer_count)
     if layer == "BOTH":
         is_th = True
 
@@ -827,52 +869,253 @@ def parse_board(
                     )
                 )
 
+    def _discretize_arc(
+        lid_base: str,
+        layer_name: str,
+        cx: float,
+        cy: float,
+        radius: float,
+        start_deg: float,
+        end_deg: float,
+        line_w: float,
+        owner: str,
+    ) -> None:
+        if radius <= 1e-5:
+            return
+        sweep = end_deg - start_deg
+        if abs(sweep) <= 1e-6:
+            return
+        arc_len = abs(math.radians(sweep)) * radius
+        n_segs = max(8, min(64, int(math.ceil(arc_len / 0.2)))) if abs(sweep) < 359.999 else max(16, min(64, int(math.ceil(2.0 * math.pi * radius / 0.2))))
+        step = sweep / n_segs
+        prev_x = cx + radius * math.cos(math.radians(start_deg))
+        prev_y = cy + radius * math.sin(math.radians(start_deg))
+        for i in range(1, n_segs + 1):
+            ang = math.radians(start_deg + i * step)
+            nx = cx + radius * math.cos(ang)
+            ny = cy + radius * math.sin(ang)
+            if math.hypot(nx - prev_x, ny - prev_y) > 1e-5:
+                silk_lines.append(SilkLine(f"{lid_base}_{i - 1}", layer_name, prev_x, prev_y, nx, ny, line_w, owner))
+            prev_x, prev_y = nx, ny
+
+    def _append_polyline(
+        lid_base: str,
+        layer_name: str,
+        pts_raw: list[Any],
+        closed: bool,
+        line_w: float,
+        owner: str,
+    ) -> None:
+        pts: list[tuple[float, float]] = []
+        for p in pts_raw:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                pts.append((_to_float(p[0]) * scale, _to_float(p[1]) * scale))
+            elif isinstance(p, dict) and ("x" in p and "y" in p):
+                pts.append((_to_float(p["x"]) * scale, _to_float(p["y"]) * scale))
+        if len(pts) < 2:
+            return
+        n = len(pts)
+        count = n if closed else n - 1
+        for i in range(count):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % n]
+            if math.hypot(x2 - x1, y2 - y1) > 1e-5:
+                silk_lines.append(SilkLine(f"{lid_base}_{i}", layer_name, x1, y1, x2, y2, line_w, owner))
+
+    def _append_rect(
+        lid_base: str,
+        layer_name: str,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        line_w: float,
+        owner: str,
+        rot_deg: float = 0.0,
+    ) -> None:
+        if abs(x1 - x0) <= 1e-5 or abs(y1 - y0) <= 1e-5:
+            return
+        corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        if abs(rot_deg) > EPS:
+            cx_r, cy_r = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+            ca, sa = math.cos(math.radians(rot_deg)), math.sin(math.radians(rot_deg))
+            corners = [
+                (cx_r + (px - cx_r) * ca - (py - cy_r) * sa, cy_r + (px - cx_r) * sa + (py - cy_r) * ca)
+                for px, py in corners
+            ]
+        for i in range(4):
+            a_pt, b_pt = corners[i], corners[(i + 1) % 4]
+            if math.hypot(b_pt[0] - a_pt[0], b_pt[1] - a_pt[1]) > 1e-5:
+                silk_lines.append(SilkLine(f"{lid_base}_{i}", layer_name, a_pt[0], a_pt[1], b_pt[0], b_pt[1], line_w, owner))
+
+    def _append_graphic_item(
+        item: dict[str, Any],
+        default_layer: str | None,
+        default_comp: str,
+        lid_fallback: str,
+        strict_silk_only: bool,
+    ) -> None:
+        raw_layer = item.get("layer")
+        if raw_layer is None and default_layer is not None:
+            layer_name = default_layer
+        else:
+            layer_name = _norm_silk_layer(raw_layer, strict_silk_only=strict_silk_only)
+        if layer_name is None:
+            return
+        w = _to_float(_first_present(item, ("strokeWidth", "stroke_width", "lineWidth", "line_width", "thickness", "w", "width")), 0.0) * scale
+        comp = str(_first_present(item, ("comp", "component", "owner", "refdes", "ref", "parent"), default_comp)).strip()
+        lid = str(item.get("id") or lid_fallback)
+        ptype = str(_first_present(item, ("type", "kind", "shape", "primitive"), "")).strip().lower()
+
+        # Nested segments list
+        if isinstance(item.get("segments"), list):
+            for s_idx, seg in enumerate(item["segments"]):
+                if isinstance(seg, dict):
+                    _append_graphic_item(seg, layer_name, comp, f"{lid}_s{s_idx}", strict_silk_only=False)
+                elif isinstance(seg, (list, tuple)) and len(seg) == 2 and isinstance(seg[0], (list, tuple)):
+                    _append_polyline(f"{lid}_s{s_idx}", layer_name, list(seg), False, w, comp)
+            return
+
+        # Straight line segment
+        if _first_present(item, ("sx", "startX", "x1")) is not None and _first_present(item, ("ex", "endX", "x2")) is not None:
+            sx = _to_float(_first_present(item, ("sx", "startX", "x1"))) * scale
+            sy = _to_float(_first_present(item, ("sy", "startY", "y1"))) * scale
+            ex = _to_float(_first_present(item, ("ex", "endX", "x2"))) * scale
+            ey = _to_float(_first_present(item, ("ey", "endY", "y2"))) * scale
+            if math.hypot(ex - sx, ey - sy) > 1e-5:
+                silk_lines.append(SilkLine(lid, layer_name, sx, sy, ex, ey, w, comp))
+            return
+
+        # Circle primitive
+        if ptype == "circle" or (
+            ptype in ("", "silk_circle")
+            and _first_present(item, ("r", "radius")) is not None
+            and _first_present(item, ("startAngle", "start_angle", "endAngle", "end_angle", "sweepAngle", "sweep")) is None
+        ):
+            r = _to_float(_first_present(item, ("r", "radius", "diameter", "d")), 0.0) * scale
+            if _first_present(item, ("r", "radius")) is None and _first_present(item, ("diameter", "d")) is not None:
+                r *= 0.5
+            cx = _to_float(_first_present(item, ("cx", "centerX", "x"))) * scale
+            cy = _to_float(_first_present(item, ("cy", "centerY", "y"))) * scale
+            _discretize_arc(lid, layer_name, cx, cy, r, 0.0, 360.0, w, comp)
+            return
+
+        # Arc primitive
+        if ptype == "arc" or (
+            _first_present(item, ("startAngle", "start_angle")) is not None
+            and (
+                _first_present(item, ("endAngle", "end_angle", "sweepAngle", "sweep")) is not None
+            )
+        ):
+            cx = _to_float(_first_present(item, ("cx", "centerX", "x"))) * scale
+            cy = _to_float(_first_present(item, ("cy", "centerY", "y"))) * scale
+            r = _to_float(_first_present(item, ("r", "radius")), 0.0) * scale
+            start_a = _to_float(_first_present(item, ("startAngle", "start_angle")), 0.0)
+            end_raw = _first_present(item, ("endAngle", "end_angle"))
+            if end_raw is not None:
+                end_a = _to_float(end_raw, start_a)
+            else:
+                sweep = _to_float(_first_present(item, ("sweepAngle", "sweep")), 0.0)
+                end_a = start_a + sweep
+            _discretize_arc(lid, layer_name, cx, cy, r, start_a, end_a, w, comp)
+            return
+
+        # Polygon / vertices / polyline
+        for pk in ("polygon", "vertices"):
+            pts_raw = item.get(pk)
+            if isinstance(pts_raw, list) and len(pts_raw) >= 2:
+                closed = bool(item.get("closed", True))
+                _append_polyline(lid, layer_name, pts_raw, closed, w, comp)
+                return
+        if isinstance(item.get("points"), list) and len(item["points"]) >= 2:
+            closed = bool(item.get("closed", ptype in ("polygon", "poly")))
+            _append_polyline(lid, layer_name, item["points"], closed, w, comp)
+            return
+
+        # Rect primitive (bbox or minX/maxX or x/y/width/height or x/y/w/h)
+        bbox = item.get("bbox")
+        rot_deg = _to_float(_first_present(item, ("rotation", "rot", "angle")), 0.0)
+        if isinstance(bbox, list) and len(bbox) == 4:
+            x0, y0, x1, y1 = (_to_float(v) * scale for v in bbox)
+            _append_rect(lid, layer_name, min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), w, comp, rot_deg)
+            return
+        if isinstance(bbox, dict) and "minX" in bbox and "maxX" in bbox:
+            x0 = _to_float(bbox["minX"]) * scale
+            y0 = _to_float(bbox["minY"]) * scale
+            x1 = _to_float(bbox["maxX"]) * scale
+            y1 = _to_float(bbox["maxY"]) * scale
+            _append_rect(lid, layer_name, min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), w, comp, rot_deg)
+            return
+        if "minX" in item and "maxX" in item and "minY" in item and "maxY" in item:
+            x0 = _to_float(item["minX"]) * scale
+            y0 = _to_float(item["minY"]) * scale
+            x1 = _to_float(item["maxX"]) * scale
+            y1 = _to_float(item["maxY"]) * scale
+            _append_rect(lid, layer_name, min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), w, comp, rot_deg)
+            return
+        rect_w_raw = _first_present(item, ("rectWidth", "rect_width", "width", "w"))
+        rect_h_raw = _first_present(item, ("rectHeight", "rect_height", "height", "h"))
+        if rect_w_raw is not None and rect_h_raw is not None:
+            stroke_w = _to_float(_first_present(item, ("strokeWidth", "stroke_width", "lineWidth", "line_width", "thickness")), 0.0) * scale
+            rw = _to_float(rect_w_raw) * scale
+            rh = _to_float(rect_h_raw) * scale
+            if item.get("cx") is not None or item.get("centerX") is not None:
+                cx_r = _to_float(_first_present(item, ("cx", "centerX"))) * scale
+                cy_r = _to_float(_first_present(item, ("cy", "centerY"))) * scale
+                _append_rect(lid, layer_name, cx_r - 0.5 * rw, cy_r - 0.5 * rh, cx_r + 0.5 * rw, cy_r + 0.5 * rh, stroke_w, comp, rot_deg)
+            else:
+                x0 = _to_float(_first_present(item, ("x", "x1")), 0.0) * scale
+                y0 = _to_float(_first_present(item, ("y", "y1")), 0.0) * scale
+                _append_rect(lid, layer_name, x0, y0, x0 + rw, y0 + rh, stroke_w, comp, rot_deg)
+            return
+
     silk_lines: list[SilkLine] = []
     line_sources: list[tuple[str, bool]] = [
         ("silk_lines", False),
         ("silkLines", False),
         ("silkscreen_lines", False),
         ("silkscreen", False),
+        ("silk_graphics", False),
+        ("silkGraphics", False),
+        ("silk_outlines", False),
+        ("silkOutlines", False),
         ("graphics", True),
         ("lines", True),
     ]
     for key, mixed_layer in line_sources:
         for idx, item in enumerate(_unwrap_list(raw.get(key))):
-            if not isinstance(item, dict):
-                continue
-            layer = _norm_silk_layer(item.get("layer"), strict_silk_only=mixed_layer)
-            if layer is None:
-                continue
-            w = _to_float(_first_present(item, ("w", "width", "strokeWidth", "stroke_width", "lineWidth")), 0.0) * scale
-            comp = str(_first_present(item, ("comp", "component", "ref"), ""))
-            lid = str(item.get("id") or f"{key}_{idx}")
+            if isinstance(item, dict):
+                _append_graphic_item(item, None, "", f"{key}_{idx}", strict_silk_only=mixed_layer)
 
-            if _first_present(item, ("sx", "startX", "x1")) is not None and _first_present(item, ("ex", "endX", "x2")) is not None:
-                sx = _to_float(_first_present(item, ("sx", "startX", "x1"))) * scale
-                sy = _to_float(_first_present(item, ("sy", "startY", "y1"))) * scale
-                ex = _to_float(_first_present(item, ("ex", "endX", "x2"))) * scale
-                ey = _to_float(_first_present(item, ("ey", "endY", "y2"))) * scale
-                if math.hypot(ex - sx, ey - sy) > 1e-5:
-                    silk_lines.append(SilkLine(lid, layer, sx, sy, ex, ey, w, comp))
-            elif isinstance(item.get("points"), list) and len(item["points"]) >= 2:
-                pts = item["points"]
-                closed = bool(item.get("closed"))
-                n = len(pts)
-                count = n if closed else n - 1
-                for i in range(count):
-                    p1, p2 = pts[i], pts[(i + 1) % n]
-                    x1 = _to_float(p1[0] if isinstance(p1, (list, tuple)) else p1.get("x")) * scale
-                    y1 = _to_float(p1[1] if isinstance(p1, (list, tuple)) else p1.get("y")) * scale
-                    x2 = _to_float(p2[0] if isinstance(p2, (list, tuple)) else p2.get("x")) * scale
-                    y2 = _to_float(p2[1] if isinstance(p2, (list, tuple)) else p2.get("y")) * scale
-                    if math.hypot(x2 - x1, y2 - y1) > 1e-5:
-                        silk_lines.append(SilkLine(f"{lid}_{i}", layer, x1, y1, x2, y2, w, comp))
+    # Footprint/component-nested silkscreen graphics
+    for c_key in ("components", "footprints"):
+        for c_idx, comp_obj in enumerate(_unwrap_list(raw.get(c_key))):
+            if not isinstance(comp_obj, dict):
+                continue
+            comp_ref = str(_first_present(comp_obj, ("ref", "refdes", "designator", "name"), "")).strip()
+            if isinstance(comp_obj.get("designator"), dict):
+                comp_ref = str(_first_present(comp_obj["designator"], ("text", "value", "name"), comp_ref)).strip()
+            comp_layer = _norm_silk_layer(comp_obj.get("layer"), strict_silk_only=False) or "TOP"
+            for gk in ("silk_lines", "silkLines", "silkscreen_lines", "silkscreen", "silk_graphics", "silkGraphics", "graphics", "lines"):
+                strict = gk in ("graphics", "lines")
+                for g_idx, g_item in enumerate(_unwrap_list(comp_obj.get(gk))):
+                    if isinstance(g_item, dict):
+                        _append_graphic_item(
+                            g_item,
+                            None if (strict and g_item.get("layer") is not None) else comp_layer,
+                            comp_ref,
+                            f"{comp_ref or f'{c_key}_{c_idx}'}_{gk}_{g_idx}",
+                            strict_silk_only=strict and g_item.get("layer") is not None,
+                        )
+
+    layer_count_raw = _first_present(raw, ("layer_count", "layerCount", "copper_layers", "copperLayers", "num_layers", "numLayers"))
+    layer_count = int(layer_count_raw) if isinstance(layer_count_raw, (int, float)) and layer_count_raw > 0 else None
 
     pads: list[Pad] = []
     for idx, p in enumerate(_unwrap_list(raw.get("pads"))):
         if not isinstance(p, dict):
             continue
-        pad = _extract_pad_info(p, scale, config.default_mask_expansion_mm)
+        pad = _extract_pad_info(p, scale, config.default_mask_expansion_mm, layer_count=layer_count)
         if not pad.pad_id:
             pad = Pad(
                 pad_id=f"pad_{idx}",
@@ -1138,6 +1381,9 @@ def _pad_distance_to_obb(pad: Pad, obb: OBB) -> float:
     if pad.shape == "circle":
         ew, eh = pad.effective_dims()
         return _obb_to_circle_dist(obb, pad.x, pad.y, max(ew, eh) * 0.5)
+    if pad.shape == "oval":
+        x1, y1, x2, y2, r = pad._oval_capsule()
+        return _seg_to_obb_dist(x1, y1, x2, y2, obb) - r
     return _obb_to_obb_dist(pad.obb(), obb)
 
 
@@ -1146,7 +1392,22 @@ def _pad_distance_to_line(pad: Pad, line: SilkLine) -> float:
     if pad.shape == "circle":
         ew, eh = pad.effective_dims()
         return _pt_to_seg_dist(pad.x, pad.y, line.sx, line.sy, line.ex, line.ey) - max(ew, eh) * 0.5 - half_lw
+    if pad.shape == "oval":
+        x1, y1, x2, y2, r = pad._oval_capsule()
+        return _seg_to_seg_dist(line.sx, line.sy, line.ex, line.ey, x1, y1, x2, y2) - r - half_lw
     return _seg_to_obb_dist(line.sx, line.sy, line.ex, line.ey, pad.obb()) - half_lw
+
+
+def _classify_pad_ownership(silk_owner: str, pad_comp: str) -> tuple[bool, str]:
+    so = silk_owner.strip()
+    pc = pad_comp.strip()
+    if not pc:
+        return False, "unknown"
+    if not so:
+        return True, "foreign"
+    if so == pc:
+        return False, "own"
+    return True, "foreign"
 
 
 def check_silk_to_pad(
@@ -1161,14 +1422,17 @@ def check_silk_to_pad(
 
     for t in texts:
         ta = t.obb.aabb()
+        t_owner = t.comp.strip() or (t.text.strip() if t.kind == "designator" else "")
         for p, pa in zip(pads, pad_aabbs):
             if p.layer != "BOTH" and p.layer != t.layer:
                 continue
             if not _aabb_overlap(ta, pa, margin=clr):
                 continue
             dist = _pad_distance_to_obb(p, t.obb)
-            if dist < clr - EPS:
+            if dist <= EPS or dist < clr - EPS:
                 pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else (p.pad_id or "pad")
+                is_foreign, ownership = _classify_pad_ownership(t_owner, p.comp)
+                prefix = "Foreign-pad encroachment: " if is_foreign else ""
                 findings.append(
                     Finding(
                         check="silk_to_pad",
@@ -1176,7 +1440,8 @@ def check_silk_to_pad(
                         layer=t.layer,
                         element=f"{t.text} -> {pad_label}",
                         message=(
-                            f"Silkscreen text '{t.text}' on {t.layer} "
+                            f"{prefix}Silkscreen text '{t.text}' "
+                            f"(owner={t_owner or 'board'}) on {t.layer} "
                             f"{'overlaps' if dist <= 0 else 'violates clearance to'} pad {pad_label}: "
                             f"gap {max(dist, 0.0):.3f} mm < {clr:.2f} mm"
                         ),
@@ -1185,10 +1450,13 @@ def check_silk_to_pad(
                             "silk_type": "text",
                             "text": t.text,
                             "text_id": t.text_id,
+                            "silk_owner": t_owner,
                             "pad_id": p.pad_id,
                             "pad_comp": p.comp,
                             "pad_num": p.num,
                             "pad_layer": p.layer,
+                            "is_foreign_pad": is_foreign,
+                            "pad_ownership": ownership,
                             "gap_mm": round(dist, 4),
                             "threshold_mm": clr,
                             "overlapping": dist <= EPS,
@@ -1198,14 +1466,17 @@ def check_silk_to_pad(
 
     for ln in silk_lines:
         la = ln.aabb()
+        ln_owner = ln.comp.strip()
         for p, pa in zip(pads, pad_aabbs):
             if p.layer != "BOTH" and p.layer != ln.layer:
                 continue
             if not _aabb_overlap(la, pa, margin=clr):
                 continue
             dist = _pad_distance_to_line(p, ln)
-            if dist < clr - EPS:
+            if dist <= EPS or dist < clr - EPS:
                 pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else (p.pad_id or "pad")
+                is_foreign, ownership = _classify_pad_ownership(ln_owner, p.comp)
+                prefix = "Foreign-pad encroachment: " if is_foreign else ""
                 findings.append(
                     Finding(
                         check="silk_to_pad",
@@ -1213,7 +1484,8 @@ def check_silk_to_pad(
                         layer=ln.layer,
                         element=f"{ln.line_id} -> {pad_label}",
                         message=(
-                            f"Silkscreen line {ln.line_id} on {ln.layer} "
+                            f"{prefix}Silkscreen line {ln.line_id} "
+                            f"(owner={ln_owner or 'board'}) on {ln.layer} "
                             f"{'overlaps' if dist <= 0 else 'violates clearance to'} pad {pad_label}: "
                             f"gap {max(dist, 0.0):.3f} mm < {clr:.2f} mm"
                         ),
@@ -1224,10 +1496,13 @@ def check_silk_to_pad(
                         details={
                             "silk_type": "line",
                             "line_id": ln.line_id,
+                            "silk_owner": ln_owner,
                             "pad_id": p.pad_id,
                             "pad_comp": p.comp,
                             "pad_num": p.num,
                             "pad_layer": p.layer,
+                            "is_foreign_pad": is_foreign,
+                            "pad_ownership": ownership,
                             "gap_mm": round(dist, 4),
                             "threshold_mm": clr,
                             "overlapping": dist <= EPS,
@@ -1592,24 +1867,25 @@ def _extract_components(raw: dict[str, Any], pads: list[Pad], scale: float) -> l
             if not ref:
                 continue
             layer = _norm_silk_layer(item.get("layer"), strict_silk_only=False) or "TOP"
+            rot = _to_float(_first_present(item, ("rotation", "rot", "angle")), 0.0)
             bbox = item.get("bbox")
             if isinstance(bbox, list) and len(bbox) == 4:
                 x0, y0, x1, y1 = (_to_float(v) * scale for v in bbox)
-                comps[(ref, layer)] = ComponentBox(ref, layer, min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+                comps[(ref, layer)] = ComponentBox(ref, layer, min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), rot)
             elif isinstance(bbox, dict) and "minX" in bbox and "maxX" in bbox:
                 x0, y0 = _to_float(bbox["minX"]) * scale, _to_float(bbox["minY"]) * scale
                 x1, y1 = _to_float(bbox["maxX"]) * scale, _to_float(bbox["maxY"]) * scale
-                comps[(ref, layer)] = ComponentBox(ref, layer, min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+                comps[(ref, layer)] = ComponentBox(ref, layer, min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), rot)
             elif item.get("width") is not None and item.get("height") is not None:
                 cx = _to_float(_first_present(item, ("x", "cx", "centerX"))) * scale
                 cy = _to_float(_first_present(item, ("y", "cy", "centerY"))) * scale
                 hw = 0.5 * _to_float(item.get("width")) * scale
                 hh = 0.5 * _to_float(item.get("height")) * scale
-                comps[(ref, layer)] = ComponentBox(ref, layer, cx - hw, cy - hh, cx + hw, cy + hh)
+                comps[(ref, layer)] = ComponentBox(ref, layer, cx - hw, cy - hh, cx + hw, cy + hh, rot)
             elif item.get("x") is not None and item.get("y") is not None:
                 cx = _to_float(_first_present(item, ("x", "cx", "centerX"))) * scale
                 cy = _to_float(_first_present(item, ("y", "cy", "centerY"))) * scale
-                comps[(ref, layer)] = ComponentBox(ref, layer, cx, cy, cx, cy)
+                comps[(ref, layer)] = ComponentBox(ref, layer, cx, cy, cx, cy, rot)
 
     # Augment/derive component bboxes from pads when pads share a component ref
     pad_groups: dict[str, list[Pad]] = defaultdict(list)
@@ -1626,14 +1902,15 @@ def _extract_components(raw: dict[str, Any], pads: list[Pad], scale: float) -> l
         key = (ref, layer)
         if key in comps:
             old = comps[key]
-            comps[key] = ComponentBox(
-                ref,
-                layer,
-                min(old.min_x, min_x),
-                min(old.min_y, min_y),
-                max(old.max_x, max_x),
-                max(old.max_y, max_y),
-            )
+            if abs(old.rotation_deg) <= EPS:
+                comps[key] = ComponentBox(
+                    ref,
+                    layer,
+                    min(old.min_x, min_x),
+                    min(old.min_y, min_y),
+                    max(old.max_x, max_x),
+                    max(old.max_y, max_y),
+                )
         else:
             comps[key] = ComponentBox(ref, layer, min_x, min_y, max_x, max_y)
 
@@ -1641,6 +1918,15 @@ def _extract_components(raw: dict[str, Any], pads: list[Pad], scale: float) -> l
 
 
 def _pt_to_box_dist(px: float, py: float, box: ComponentBox) -> float:
+    if abs(box.rotation_deg) > EPS:
+        obb = box.obb()
+        dx, dy = px - obb.cx, py - obb.cy
+        ca, sa = math.cos(-obb.angle_rad), math.sin(-obb.angle_rad)
+        lx = dx * ca - dy * sa
+        ly = dx * sa + dy * ca
+        qx = max(-obb.half_w, min(obb.half_w, lx))
+        qy = max(-obb.half_h, min(obb.half_h, ly))
+        return math.hypot(lx - qx, ly - qy)
     dx = max(box.min_x - px, 0.0, px - box.max_x)
     dy = max(box.min_y - py, 0.0, py - box.max_y)
     return math.hypot(dx, dy)
@@ -1907,19 +2193,33 @@ def check_silk_outline_intrusion(
                 continue
             if owner_box is not None and _is_enclosing_box(owner_box, comp):
                 continue
-            ca = (comp.min_x, comp.min_y, comp.max_x, comp.max_y)
+            ca = comp.aabb()
             if not _aabb_overlap(la, ca, margin=clr):
                 continue
-            comp_obb = OBB(comp.cx, comp.cy, 0.5 * bw, 0.5 * bh, 0.0)
+            comp_obb = comp.obb()
             dist = _seg_to_obb_dist(ln.sx, ln.sy, ln.ex, ln.ey, comp_obb) - 0.5 * ln.width
             if dist < clr - EPS:
-                in_len = _seg_clip_length_in_aabb(
-                    ln.sx, ln.sy, ln.ex, ln.ey,
-                    comp.min_x - 0.5 * ln.width,
-                    comp.min_y - 0.5 * ln.width,
-                    comp.max_x + 0.5 * ln.width,
-                    comp.max_y + 0.5 * ln.width,
-                )
+                if abs(comp.rotation_deg) > EPS:
+                    cr, sr = math.cos(-comp_obb.angle_rad), math.sin(-comp_obb.angle_rad)
+                    s1x, s1y = ln.sx - comp_obb.cx, ln.sy - comp_obb.cy
+                    e1x, e1y = ln.ex - comp_obb.cx, ln.ey - comp_obb.cy
+                    lsx, lsy = s1x * cr - s1y * sr, s1x * sr + s1y * cr
+                    lex, ley = e1x * cr - e1y * sr, e1x * sr + e1y * cr
+                    in_len = _seg_clip_length_in_aabb(
+                        lsx, lsy, lex, ley,
+                        -comp_obb.half_w - 0.5 * ln.width,
+                        -comp_obb.half_h - 0.5 * ln.width,
+                        comp_obb.half_w + 0.5 * ln.width,
+                        comp_obb.half_h + 0.5 * ln.width,
+                    )
+                else:
+                    in_len = _seg_clip_length_in_aabb(
+                        ln.sx, ln.sy, ln.ex, ln.ey,
+                        comp.min_x - 0.5 * ln.width,
+                        comp.min_y - 0.5 * ln.width,
+                        comp.max_x + 0.5 * ln.width,
+                        comp.max_y + 0.5 * ln.width,
+                    )
                 owner_tag = f"{owner}:{ln.line_id}" if owner else ln.line_id
                 findings.append(
                     Finding(
@@ -2135,7 +2435,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--edge-clearance-mm", type=float, default=0.20, help="Min silkscreen-to-board-edge clearance (default 0.20 mm)")
     p.add_argument("--min-text-height-mm", type=float, default=0.80, help="Min silkscreen text height (default 0.80 mm)")
     p.add_argument("--min-stroke-width-mm", type=float, default=0.15, help="Min silkscreen stroke/line width (default 0.15 mm)")
-    p.add_argument("--default-mask-expansion-mm", type=float, default=0.0, help="Default solder mask expansion added to pads when unspecified")
+    p.add_argument("--default-mask-expansion-mm", "--mask-expansion-mm", dest="default_mask_expansion_mm", type=float, default=0.05, help="Default solder mask expansion added to pads when unspecified (default 0.05 mm)")
     p.add_argument("--char-aspect", type=float, default=0.65, help="Estimated character width/height ratio when bbox is absent")
     p.add_argument("--hole-severity", choices=("ERROR", "WARN"), default="ERROR", help="Severity for mounting hole / NPTH overlaps")
     p.add_argument("--via-severity", choices=("ERROR", "WARN"), default="WARN", help="Severity for un-tented via overlaps")
