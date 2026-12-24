@@ -25,6 +25,15 @@ jobs:
         run: python3 tests/pcb_antenna_check_tests.py
       - name: Run pcb_si_check unit tests
         run: python3 tests/pcb_si_check_tests.py
+      - name: Run audit_output unit tests
+        run: python3 tests/audit_output_tests.py
+      - name: Run easyeda_pro_adapter unit tests
+        run: python3 tests/easyeda_pro_adapter_tests.py
+      - name: Run Red/Blue regression unit tests
+        run: |
+          python3 tests/test_geom_redblue.py
+          python3 tests/test_si_redblue.py
+          python3 tests/test_silk_redblue.py
       - name: Verify zero EDA tool lock-in in skill
         run: |
           if grep -riE --exclude-dir=adapters 'easyeda|lceda|bridge-server|49620' skills/pcb-design/; then
