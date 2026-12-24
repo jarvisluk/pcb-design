@@ -2221,6 +2221,99 @@ class PcbGeomCheckTests(unittest.TestCase):
         expected = math.hypot(0.5, 0.5) - 0.5
         self.assertAlmostEqual(_circle_to_pad_edge_dist(1.0, 0.5, 0.0, p_oval), expected, places=4)
 
+    # ------------------------------------------------------------------
+    # 32. Blind-spot fixes: single-seg oblique, fanout 90/hook, acute micro-hook & 2D self-crossing
+    # ------------------------------------------------------------------
+    def test_blind_spots_single_seg_oblique_fanout_90_foldback_and_self_crossing(self):
+        board = {
+            "units": "mm",
+            "diffPairs": [
+                {"name": "HUB_DN4", "pos": "HUB_SSTXP_DN4", "neg": "HUB_SSTXM_DN4", "width": 0.127, "spacing": 0.14},
+            ],
+            "pads": [
+                _pad("p_led", "DN4_LED_K", "Top", 62.199, -38.771, 0.899, 0.300),
+                _pad("p_xtal1", "XTAL_XI", "Top", 25.801, -30.350, 1.399, 1.199),
+                _pad("p_snap", "SNAP_SIG", "Top", 10.0, 10.0, 0.80, 0.80),
+            ],
+            "vias": [
+                _via("v_led1", "DN4_LED_K", 63.565, -38.490),
+                _via("v_led2", "DN4_LED_K", 70.180, -38.670),
+                _via("v_dn4", "HUB_SSTXP_DN4", 66.550, -25.600),
+                _via("v_rx1", "DN1_RX1P", 11.650, -41.420),
+                _via("v_rx2", "DN1_RX1P", 13.150, -41.070),
+            ],
+            "tracks": [
+                # A: Single-segment 11.6 deg Pad->Via & -1.56 deg long Via->Via
+                _seg("led_t1", "DN4_LED_K", "Top", 62.199, -38.771, 63.565, -38.490, 0.1524),
+                _seg("led_i1", "DN4_LED_K", "In2.Cu", 63.565, -38.490, 70.180, -38.670, 0.1524),
+                # B: XTAL_XI 90 deg corner near pad with legs >= 0.40 mm -> ERROR
+                _seg("xt1", "XTAL_XI", "Top", 25.801, -30.350, 24.900, -29.449, 0.1524),
+                _seg("xt2", "XTAL_XI", "Top", 24.900, -29.449, 23.999, -30.350, 0.1524),
+                # C1: < 0.05 mm acute micro-hook on +3V3 -> ERROR
+                _seg("mh1", "+3V3", "Top", 37.073, -15.027, 37.099, -15.001, 0.25),
+                _seg("mh2", "+3V3", "Top", 37.099, -15.001, 37.099, -15.622, 0.25),
+                # C2 + B: HUB_SSTXP_DN4 short-bevel foldback hook into via -> ERROR
+                _seg("hb1", "HUB_SSTXP_DN4", "Top", 62.141, -25.187, 66.803, -25.187, 0.127),
+                _seg("hb2", "HUB_SSTXP_DN4", "Top", 66.803, -25.187, 66.867, -25.250, 0.127),
+                _seg("hb3", "HUB_SSTXP_DN4", "Top", 66.867, -25.250, 66.550, -25.567, 0.127),
+                # D1: Single-hop diverging 11.8/12.8 deg QFP exit -> ERROR
+                _seg("dp1", "HUB_SSTXP_DN4", "Top", 39.550, -25.049, 41.750, -25.550, 0.127),
+                _seg("dp2", "HUB_SSTXP_DN4", "Top", 41.750, -25.550, 41.917, -25.717, 0.127),
+                _seg("dm1", "HUB_SSTXM_DN4", "Top", 39.550, -24.549, 41.950, -25.049, 0.127),
+                _seg("dm2", "HUB_SSTXM_DN4", "Top", 41.950, -25.049, 42.351, -25.450, 0.127),
+                # D2 + B: DN1_RX1P 90 deg peak near via + multi-layer 2D self-crossing S-hook
+                _seg("rx_t1", "DN1_RX1P", "Top", 11.999, -42.295, 12.580, -41.714, 0.127),
+                _seg("rx_t2", "DN1_RX1P", "Top", 12.580, -41.714, 12.580, -41.564, 0.127),
+                _seg("rx_t3", "DN1_RX1P", "Top", 12.580, -41.564, 12.006, -40.990, 0.127),
+                _seg("rx_t4", "DN1_RX1P", "Top", 12.006, -40.990, 11.650, -41.346, 0.127),
+                _seg("rx_b1", "DN1_RX1P", "Bottom", 11.650, -41.420, 11.833, -41.603, 0.127),
+                _seg("rx_b2", "DN1_RX1P", "Bottom", 11.833, -41.603, 13.150, -41.603, 0.127),
+                # False-positive guard 1: < 0.25 mm stub wholly inside pad copper -> EXEMPT
+                _seg("sn1", "SNAP_SIG", "Top", 10.0, 10.0, 10.12, 10.03, 0.15),
+                _seg("sn2", "SNAP_SIG", "Top", 10.12, 10.03, 15.0, 10.03, 0.15),
+                # False-positive guard 2: Clean wide 135-deg U-turn (mid_L = 0.80 mm >= 0.50 mm) -> EXEMPT
+                _seg("ut1", "CLEAN_UTURN", "Top", 0.0, 0.0, 4.0, 0.0, 0.15),
+                _seg("ut2", "CLEAN_UTURN", "Top", 4.0, 0.0, 4.4, -0.4, 0.15),
+                _seg("ut3", "CLEAN_UTURN", "Top", 4.4, -0.4, 4.4, -1.2, 0.15),
+                _seg("ut4", "CLEAN_UTURN", "Top", 4.4, -1.2, 4.0, -1.6, 0.15),
+                _seg("ut5", "CLEAN_UTURN", "Top", 4.0, -1.6, 0.0, -1.6, 0.15),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("bad_angle", "closed_loop")))
+        by_net_kinds: dict[str, set[str]] = {}
+        for f in r["findings"]:
+            kind = f["details"].get("kind") or f["details"].get("loop_type") or ""
+            by_net_kinds.setdefault(f["net"], set()).add(kind)
+
+        self.assertIn("non_45_segment", by_net_kinds.get("DN4_LED_K", set()))
+        self.assertIn("right_angle_90", by_net_kinds.get("XTAL_XI", set()))
+        self.assertIn("acute_micro_hook", by_net_kinds.get("+3V3", set()))
+        self.assertIn("short_bevel_foldback", by_net_kinds.get("HUB_SSTXP_DN4", set()))
+        self.assertIn("asymmetric_diff_oblique_bend", by_net_kinds.get("HUB_SSTXP_DN4", set()))
+        self.assertIn("right_angle_90", by_net_kinds.get("DN1_RX1P", set()))
+        self.assertIn("multilayer_self_crossing_hook", by_net_kinds.get("DN1_RX1P", set()))
+        self.assertNotIn("SNAP_SIG", by_net_kinds)
+        self.assertNotIn("CLEAN_UTURN", by_net_kinds)
+
+    def test_local_geom_reviewer_fixes(self):
+        from _geom.cli import build_parser
+        from _geom.models import HIGH_SPEED_NET_RE
+
+        # UART_TX1 / UART_RX1 should not false-positive as high-speed
+        self.assertIsNone(HIGH_SPEED_NET_RE.search("UART_TX1"))
+        self.assertIsNone(HIGH_SPEED_NET_RE.search("UART_RX1"))
+        self.assertIsNotNone(HIGH_SPEED_NET_RE.search("DN1_RX1P"))
+        self.assertIsNotNone(HIGH_SPEED_NET_RE.search("USB_TX1_P"))
+
+        # CLI flags exposed for long-seg angle check
+        args = build_parser().parse_args([
+            "dummy.json",
+            "--long-seg-angle-check-mm", "3.5",
+            "--long-seg-angle-tol-deg", "0.75",
+        ])
+        self.assertAlmostEqual(args.long_seg_angle_check_mm, 3.5)
+        self.assertAlmostEqual(args.long_seg_angle_tol_deg, 0.75)
+
 
 import math  # noqa: E402
 

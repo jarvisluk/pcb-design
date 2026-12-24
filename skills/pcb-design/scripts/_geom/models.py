@@ -207,7 +207,7 @@ POWER_NET_RE = re.compile(
 
 
 HIGH_SPEED_NET_RE = re.compile(
-    r"(?:USB|SSTX|SSRX|PCIE|HDMI|TMDS|MIPI|LVDS|CLK|CLOCK|XTAL|OSC|RF_|_RF|ANT_|_ANT|ETH|RGMII|MDIO|SDIO|QSPI|DDR|DQS|SCLK|MCLK|BCLK|DP$|DM$)",
+    r"(?:USB|SSTX|SSRX|(?:^|(?<!UART)(?<!UART\d)[_-])(?:TX[12]|RX[12])(?:$|[_-]|[PMN0-9])|PCIE|HDMI|TMDS|MIPI|LVDS|CLK|CLOCK|XTAL|OSC|RF_|_RF|ANT_|_ANT|ETH|RGMII|MDIO|SDIO|QSPI|DDR|DQS|SCLK|MCLK|BCLK|DP$|DM$)",
     re.IGNORECASE,
 )
 
@@ -399,3 +399,11 @@ class CheckConfig:
     report_info: bool = False
     enabled_checks: tuple[str, ...] = ALL_CHECKS
     rules_manifest: dict[str, Any] | None = None
+    weave_pair_angle_tol_deg: float = 1.0
+    weave_min_segments: int = 2
+    acute_micro_hook_min_mm: float = 0.015
+    angle_fanout_long_leg_mm: float = 0.40
+    pad_stub_exempt_max_len_mm: float = 0.25
+    long_seg_angle_check_mm: float = 2.0
+    long_seg_angle_tol_deg: float = 1.0
+    foldback_min_mid_mm: float = 0.50

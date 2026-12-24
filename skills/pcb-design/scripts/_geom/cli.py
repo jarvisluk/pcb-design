@@ -83,7 +83,15 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
     enabled = set(cfg.enabled_checks)
 
     if "closed_loop" in enabled:
-        findings.extend(check_closed_loops(segments_by_net, vias_by_net, pads_by_net, cfg))
+        findings.extend(
+            check_closed_loops(
+                segments_by_net,
+                vias_by_net,
+                pads_by_net,
+                cfg,
+                diff_net_set=diff_net_set,
+            )
+        )
     if "bad_angle" in enabled:
         findings.extend(
             check_bad_angles(
@@ -245,6 +253,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--angle-fanout-mm", type=float, default=0.6, help="Exempt non-acute pad/via entry jogs within this radius unless --strict-angles (default 0.6 mm)")
     p.add_argument("--strict-angles", action="store_true")
     p.add_argument("--no-fiber-weave-angle-exempt", action="store_true", help="Disable exemption for 7-35 deg fiber-weave zig-zag bends on high-speed/diff-pair nets")
+    p.add_argument("--weave-pair-angle-tol-deg", type=float, default=1.0, help="Max |ang_P - ang_N| difference for lockstep fiber-weave diff-pair exemption (default 1.0 deg)")
+    p.add_argument("--angle-fanout-long-leg-mm", type=float, default=0.40, help="Do not exempt fanout 90-deg/oblique corners when both legs >= this length (default 0.40 mm)")
+    p.add_argument("--foldback-min-mid-mm", type=float, default=0.50, help="Min middle-segment length floor for clean 135-deg U-turn vs short-bevel foldback hook (default 0.50 mm)")
+    p.add_argument("--long-seg-angle-check-mm", type=float, default=2.0, help="Min segment length for tighter long-segment non-45 angle check (default 2.0 mm)")
+    p.add_argument("--long-seg-angle-tol-deg", type=float, default=1.0, help="Max off-45 angle deviation for segments >= --long-seg-angle-check-mm (default 1.0 deg)")
     p.add_argument("--pad-fanout-mm", type=float, default=1.5)
     p.add_argument("--diff-via-fanout-mm", type=float, default=1.0, help="Exempt diff-pair uncoupled samples within this radius of pair vias (default 1.0 mm)")
     p.add_argument("--diff-sample-step-mm", type=float, default=0.2)
@@ -479,6 +492,11 @@ def main(argv: list[str] | None = None) -> int:
         angle_fanout_mm=args.angle_fanout_mm,
         strict_angles=args.strict_angles,
         allow_fiber_weave_angles=not args.no_fiber_weave_angle_exempt,
+        weave_pair_angle_tol_deg=args.weave_pair_angle_tol_deg,
+        angle_fanout_long_leg_mm=args.angle_fanout_long_leg_mm,
+        foldback_min_mid_mm=args.foldback_min_mid_mm,
+        long_seg_angle_check_mm=args.long_seg_angle_check_mm,
+        long_seg_angle_tol_deg=args.long_seg_angle_tol_deg,
         pad_fanout_mm=args.pad_fanout_mm,
         diff_via_fanout_mm=args.diff_via_fanout_mm,
         diff_sample_step_mm=args.diff_sample_step_mm,

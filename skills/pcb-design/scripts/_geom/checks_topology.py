@@ -103,6 +103,7 @@ def check_closed_loops(
     vias_by_net: dict[str, list[Via]],
     pads_by_net: dict[str, list[Pad]],
     config: CheckConfig,
+    diff_net_set: set[str] | None = None,
 ) -> list[Finding]:
     findings: list[Finding] = []
     snap = config.snap_tol_mm
@@ -405,6 +406,83 @@ def check_closed_loops(
                 )
             )
 
+        # ------------------------------------------------------------------
+        # Pass C: Multi-layer 2D self-crossing S-hooks on signal nets
+        # (Catches double-via S-hook detours where a trace crosses over its
+        #  own path on another layer near a local via transition.)
+        # ------------------------------------------------------------------
+        if not net_is_gnd and not net_is_pwr and len(split_by_layer) >= 2:
+            net_vias_list = vias_by_net.get(net, [])
+            net_pads_list = pads_by_net.get(net, [])
+            if len(net_vias_list) >= 2:
+                via_clear = max(snap * 2.0, 0.28)
+                layer_names = sorted(split_by_layer.keys())
+                seen_cross_pts: list[tuple[float, float]] = []
+                is_crit_net = is_high_speed_or_rf(net, diff_net_set or set())
+                for li in range(len(layer_names)):
+                    for lj in range(li + 1, len(layer_names)):
+                        for s1 in split_by_layer[layer_names[li]]:
+                            if s1.length < 0.08:
+                                continue
+                            for s2 in split_by_layer[layer_names[lj]]:
+                                if s2.length < 0.08:
+                                    continue
+                                if (
+                                    max(s1.sx, s1.ex) + 1e-6 < min(s2.sx, s2.ex)
+                                    or max(s2.sx, s2.ex) + 1e-6 < min(s1.sx, s1.ex)
+                                    or max(s1.sy, s1.ey) + 1e-6 < min(s2.sy, s2.ey)
+                                    or max(s2.sy, s2.ey) + 1e-6 < min(s1.sy, s1.ey)
+                                ):
+                                    continue
+                                denom = s1.dx * s2.dy - s1.dy * s2.dx
+                                if abs(denom) <= 1e-9:
+                                    continue
+                                rx = s2.sx - s1.sx
+                                ry = s2.sy - s1.sy
+                                t1 = (rx * s2.dy - ry * s2.dx) / denom
+                                t2 = (rx * s1.dy - ry * s1.dx) / denom
+                                if not (-1e-6 <= t1 <= 1.0 + 1e-6 and -1e-6 <= t2 <= 1.0 + 1e-6):
+                                    continue
+                                ix = s1.sx + max(0.0, min(1.0, t1)) * s1.dx
+                                iy = s1.sy + max(0.0, min(1.0, t1)) * s1.dy
+                                if any(
+                                    math.hypot(ix - v.x, iy - v.y) <= max(v.diameter * 0.5 + 0.05, via_clear)
+                                    for v in net_vias_list
+                                ):
+                                    continue
+                                if any(
+                                    abs(lx) <= p.width * 0.5 + 0.08 and abs(ly) <= p.height * 0.5 + 0.08
+                                    for p in net_pads_list
+                                    for lx, ly in (_pad_local_coords(ix, iy, p),)
+                                ):
+                                    continue
+                                near_vias = [v for v in net_vias_list if math.hypot(ix - v.x, iy - v.y) <= 3.5]
+                                if len(near_vias) < 2:
+                                    continue
+                                if any(math.hypot(ix - px, iy - py) <= 0.15 for px, py in seen_cross_pts):
+                                    continue
+                                seen_cross_pts.append((ix, iy))
+                                sev_cross = "ERROR" if (is_crit_net or config.strict_angles) else "WARN"
+                                findings.append(
+                                    Finding(
+                                        check="closed_loop",
+                                        severity=sev_cross,
+                                        net=net,
+                                        layer=f"{layer_names[li]},{layer_names[lj]}",
+                                        message=(
+                                            f"Multi-layer 2D self-crossing S-hook on {net} "
+                                            f"({layer_names[li]} vs {layer_names[lj]}) at ({ix:.2f}, {iy:.2f}) mm"
+                                        ),
+                                        coords_mm=[_round_pt(ix, iy)],
+                                        details={
+                                            "loop_type": "multilayer_self_crossing_hook",
+                                            "net_class": net_class,
+                                            "layers": [layer_names[li], layer_names[lj]],
+                                            "segment_ids": [s1.seg_id, s2.seg_id],
+                                        },
+                                    )
+                                )
+
     return findings
 
 
@@ -414,14 +492,37 @@ def _seg_axis_deviation_deg(s: Segment) -> float:
     return min(ang, 90.0 - ang)
 
 
+def _seg_inside_pad_rect(s: Segment, layer: str, net_pads: list[Pad], margin: float = 0.03) -> bool:
+    """Return True if segment lies wholly within a single same-net pad's copper box."""
+    for p in net_pads:
+        if not p.is_through_hole and p.layer != layer:
+            continue
+        rx = p.width * 0.5 + margin
+        ry = p.height * 0.5 + margin
+        lsx, lsy = _pad_local_coords(s.sx, s.sy, p)
+        lex, ley = _pad_local_coords(s.ex, s.ey, p)
+        if abs(lsx) <= rx and abs(lsy) <= ry and abs(lex) <= rx and abs(ley) <= ry:
+            return True
+    return False
+
+
+def _seg_off_45_deviation_deg(s: Segment) -> float:
+    """Smallest deviation in [0, 22.5] deg from 0/45/90 deg axes."""
+    dev_orth = _seg_axis_deviation_deg(s)
+    return min(dev_orth, abs(dev_orth - 45.0))
+
+
 def _is_fiber_weave_mitigation_bend(
     s1: Segment,
     s2: Segment,
     angle_deg: float,
     is_critical: bool,
+    layer_weave_seg_count: int,
     config: CheckConfig,
 ) -> bool:
     if not (config.allow_fiber_weave_angles and is_critical):
+        return False
+    if layer_weave_seg_count < config.weave_min_segments:
         return False
     if angle_deg < config.weave_min_bend_angle_deg - EPS:
         return False
@@ -485,7 +586,7 @@ def _has_asymmetric_diff_partner_oblique(
     if not oblique_segs:
         return False, partner_net, dp.name
 
-    angle_match_tol = max(config.angle_tol_deg * 2.5, 5.0)
+    angle_match_tol = max(config.weave_pair_angle_tol_deg, 0.25)
     for os in oblique_segs:
         w_nom = dp.width_mm or os.width or 0.15
         s_nom = dp.spacing_mm or w_nom
@@ -520,6 +621,9 @@ def check_bad_angles(
         partner_by_net[dp.pos_net] = (dp.neg_net, dp)
         partner_by_net[dp.neg_net] = (dp.pos_net, dp)
 
+    w_min_band = config.weave_angle_min_deg - tol
+    w_max_band = config.weave_angle_max_deg + tol
+
     for net, raw_segs in sorted(segments_by_net.items()):
         is_critical = is_high_speed_or_rf(net, diff_net_set)
         is_dc_or_gnd = is_gnd_net(net, net_classes.get("gnd")) or is_power_net(
@@ -533,13 +637,22 @@ def check_bad_angles(
                 segs_by_layer[s.layer].append(s)
 
         for layer, segs in sorted(segs_by_layer.items()):
+            layer_weave_seg_count = sum(
+                1
+                for s in segs
+                if s.length >= 0.25 and (w_min_band <= _seg_axis_deviation_deg(s) <= w_max_band)
+            )
+            vertex_exempt_seg_ids: set[str] = set()
+            vertex_flagged_seg_ids: set[str] = set()
+
             # Group endpoints into vertices using ALL segments first so short segments
             # don't distort a 3-way T-junction into a false 2-way bend.
             nodes: list[tuple[float, float]] = []
             node_vecs: list[list[tuple[float, float, Segment]]] = []
             buckets: dict[tuple[int, int], list[int]] = defaultdict(list)
+            seg_endpoints_nid: dict[str, tuple[int, int]] = {}
 
-            def add_endpoint(x: float, y: float, vx: float, vy: float, seg: Segment) -> None:
+            def add_endpoint(x: float, y: float, vx: float, vy: float, seg: Segment) -> int:
                 gx = int(round(x / snap))
                 gy = int(round(y / snap))
                 target = -1
@@ -562,10 +675,12 @@ def check_bad_angles(
                 mag = math.hypot(vx, vy)
                 if mag > 1e-9:
                     node_vecs[target].append((vx / mag, vy / mag, seg))
+                return target
 
             for s in segs:
-                add_endpoint(s.sx, s.sy, s.ex - s.sx, s.ey - s.sy, s)
-                add_endpoint(s.ex, s.ey, s.sx - s.ex, s.sy - s.ey, s)
+                u_nid = add_endpoint(s.sx, s.sy, s.ex - s.sx, s.ey - s.sy, s)
+                v_nid = add_endpoint(s.ex, s.ey, s.sx - s.ex, s.sy - s.ey, s)
+                seg_endpoints_nid[s.seg_id] = (u_nid, v_nid)
 
             for nid, vecs in enumerate(node_vecs):
                 if len(vecs) < 2:
@@ -574,13 +689,46 @@ def check_bad_angles(
 
                 if len(vecs) == 2:
                     (u1x, u1y, s1), (u2x, u2y, s2) = vecs
-                    if s1.length < config.min_angle_seg_mm or s2.length < config.min_angle_seg_mm:
-                        continue
                     dot = max(-1.0, min(1.0, u1x * u2x + u1y * u2y))
                     angle = math.degrees(math.acos(dot))
+
+                    # C1: Catch < min_angle_seg_mm acute micro-hooks before length skip
+                    if s1.length < config.min_angle_seg_mm or s2.length < config.min_angle_seg_mm:
+                        if (
+                            angle < 90.0 - tol
+                            and min(s1.length, s2.length) >= config.acute_micro_hook_min_mm
+                            and max(s1.length, s2.length) >= config.min_angle_seg_mm
+                            and not (
+                                _seg_inside_pad_rect(s1, layer, net_pads)
+                                and _seg_inside_pad_rect(s2, layer, net_pads)
+                            )
+                        ):
+                            vertex_flagged_seg_ids.update((s1.seg_id, s2.seg_id))
+                            findings.append(
+                                Finding(
+                                    check="bad_angle",
+                                    severity="ERROR",
+                                    net=net,
+                                    layer=layer,
+                                    message=(
+                                        f"acute_micro_hook ({angle:.1f} deg) on net {net} "
+                                        f"layer {layer} at ({nx:.2f}, {ny:.2f}) mm"
+                                    ),
+                                    coords_mm=[_round_pt(nx, ny)],
+                                    details={
+                                        "angle_deg": round(angle, 2),
+                                        "kind": "acute_micro_hook",
+                                        "is_critical_net": is_critical,
+                                        "segment_ids": [s1.seg_id, s2.seg_id],
+                                    },
+                                )
+                            )
+                        continue
+
                     if abs(angle - 180.0) <= tol or abs(angle - 135.0) <= tol:
                         continue
                     if not config.strict_angles and angle >= config.near_straight_angle_deg - EPS:
+                        vertex_exempt_seg_ids.update((s1.seg_id, s2.seg_id))
                         if config.report_info:
                             findings.append(
                                 Finding(
@@ -603,11 +751,19 @@ def check_bad_angles(
                                 )
                             )
                         continue
-                    if _is_fiber_weave_mitigation_bend(s1, s2, angle, is_critical, config):
+                    if (
+                        is_critical
+                        and net in partner_by_net
+                        and (
+                            (w_min_band <= _seg_axis_deviation_deg(s1) <= w_max_band)
+                            or (w_min_band <= _seg_axis_deviation_deg(s2) <= w_max_band)
+                        )
+                    ):
                         is_asym_diff, asym_partner, asym_pair = _has_asymmetric_diff_partner_oblique(
                             net, layer, s1, s2, partner_by_net, segments_by_net, config
                         )
                         if is_asym_diff:
+                            vertex_flagged_seg_ids.update((s1.seg_id, s2.seg_id))
                             findings.append(
                                 Finding(
                                     check="bad_angle",
@@ -632,6 +788,10 @@ def check_bad_angles(
                                 )
                             )
                             continue
+                    if _is_fiber_weave_mitigation_bend(
+                        s1, s2, angle, is_critical, layer_weave_seg_count, config
+                    ):
+                        vertex_exempt_seg_ids.update((s1.seg_id, s2.seg_id))
                         if config.report_info:
                             findings.append(
                                 Finding(
@@ -654,21 +814,26 @@ def check_bad_angles(
                                 )
                             )
                         continue
-                    # Exempt non-acute, non-90-deg off-grid pad/via entry jogs on non-critical nets inside angle_fanout_mm
+                    # Exempt non-acute, non-90-deg short (< angle_fanout_long_leg_mm) off-grid pad/via entry jogs
+                    # on non-critical nets inside angle_fanout_mm.
+                    near_fanout_pad = _pt_near_pad(nx, ny, layer, net_pads, config.angle_fanout_mm)
                     near_fanout_via = any(
                         math.hypot(nx - v.x, ny - v.y) <= max(v.diameter * 0.5, config.angle_fanout_mm)
                         for v in net_vias
                     )
+                    short_stub_fanout = min(s1.length, s2.length) < config.angle_fanout_long_leg_mm
                     if (
                         not config.strict_angles
                         and not is_critical
                         and angle > 90.0 + tol
                         and config.angle_fanout_mm > 0
-                        and (
-                            _pt_near_pad(nx, ny, layer, net_pads, config.angle_fanout_mm)
-                            or near_fanout_via
-                        )
+                        and short_stub_fanout
+                        and (near_fanout_pad or near_fanout_via)
                     ):
+                        if s1.length <= s2.length:
+                            vertex_exempt_seg_ids.add(s1.seg_id)
+                        else:
+                            vertex_exempt_seg_ids.add(s2.seg_id)
                         if config.report_info:
                             findings.append(
                                 Finding(
@@ -723,6 +888,7 @@ def check_bad_angles(
                     else:
                         kind = "non_45_bend"
                         sev = "ERROR" if (is_critical or config.strict_angles) else "WARN"
+                    vertex_flagged_seg_ids.update((s1.seg_id, s2.seg_id))
                     findings.append(
                         Finding(
                             check="bad_angle",
@@ -765,6 +931,7 @@ def check_bad_angles(
                         a2 = math.atan2(u2y, u2x)
                         diff = math.degrees((a2 - a1) % (2.0 * math.pi))
                         if diff < 90.0 - tol and diff > 1.0:
+                            vertex_flagged_seg_ids.update((s1.seg_id, s2.seg_id))
                             findings.append(
                                 Finding(
                                     check="bad_angle",
@@ -846,6 +1013,7 @@ def check_bad_angles(
                             axis_dev = min(ang_mod90, 90.0 - ang_mod90)
                             if 30.0 <= axis_dev <= 60.0:
                                 seen_pad_exits.add(key)
+                                vertex_flagged_seg_ids.add(s.seg_id)
                                 pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else p.pad_id
                                 sev = "ERROR" if (is_critical or config.strict_angles) else "WARN"
                                 findings.append(
@@ -869,6 +1037,105 @@ def check_bad_angles(
                                         },
                                     )
                                 )
+
+            # C2: Short-bevel foldback / hairpin hooks (two consecutive same-sign bends across a short bevel)
+            for s_mid in segs:
+                mid_floor = max(3.0 * max(s_mid.width, 0.10), config.foldback_min_mid_mm)
+                if s_mid.length < config.acute_micro_hook_min_mm or s_mid.length >= mid_floor:
+                    continue
+                u_nid, v_nid = seg_endpoints_nid.get(s_mid.seg_id, (-1, -1))
+                if u_nid < 0 or v_nid < 0 or u_nid == v_nid:
+                    continue
+                if len(node_vecs[u_nid]) != 2 or len(node_vecs[v_nid]) != 2:
+                    continue
+                sa_list = [item[2] for item in node_vecs[u_nid] if item[2].seg_id != s_mid.seg_id]
+                sc_list = [item[2] for item in node_vecs[v_nid] if item[2].seg_id != s_mid.seg_id]
+                if not sa_list or not sc_list:
+                    continue
+                sa, sc = sa_list[0], sc_list[0]
+                if sa.length < 0.15 or sc.length < 0.15:
+                    continue
+                if (
+                    _seg_inside_pad_rect(sa, layer, net_pads)
+                    and _seg_inside_pad_rect(s_mid, layer, net_pads)
+                    and _seg_inside_pad_rect(sc, layer, net_pads)
+                ):
+                    continue
+                ux, uy = nodes[u_nid]
+                vx, vy = nodes[v_nid]
+                a_far = (sa.sx, sa.sy) if math.hypot(sa.ex - ux, sa.ey - uy) <= snap else (sa.ex, sa.ey)
+                c_far = (sc.ex, sc.ey) if math.hypot(sc.sx - vx, sc.sy - vy) <= snap else (sc.sx, sc.sy)
+                d1x, d1y = ux - a_far[0], uy - a_far[1]
+                d2x, d2y = vx - ux, vy - uy
+                d3x, d3y = c_far[0] - vx, c_far[1] - vy
+                l1, l2, l3 = math.hypot(d1x, d1y), math.hypot(d2x, d2y), math.hypot(d3x, d3y)
+                if l1 <= 1e-9 or l2 <= 1e-9 or l3 <= 1e-9:
+                    continue
+                cross1 = d1x * d2y - d1y * d2x
+                cross2 = d2x * d3y - d2y * d3x
+                if cross1 * cross2 <= 1e-12:
+                    continue
+                dot_ac = max(-1.0, min(1.0, (d1x * d3x + d1y * d3y) / (l1 * l3)))
+                turn_deg = math.degrees(math.acos(dot_ac))
+                if turn_deg >= 135.0 - tol:
+                    sev_fb = "ERROR" if (is_critical or config.strict_angles) else "WARN"
+                    vertex_flagged_seg_ids.update((sa.seg_id, s_mid.seg_id, sc.seg_id))
+                    findings.append(
+                        Finding(
+                            check="bad_angle",
+                            severity=sev_fb,
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"short_bevel_foldback (turn {turn_deg:.1f} deg across {s_mid.length:.3f} mm bevel) "
+                                f"on net {net} layer {layer} at ({ux:.2f}, {uy:.2f})->({vx:.2f}, {vy:.2f}) mm"
+                            ),
+                            coords_mm=[_round_pt(ux, uy), _round_pt(vx, vy)],
+                            details={
+                                "turn_deg": round(turn_deg, 2),
+                                "mid_length_mm": round(s_mid.length, 4),
+                                "kind": "short_bevel_foldback",
+                                "is_critical_net": is_critical,
+                                "segment_ids": [sa.seg_id, s_mid.seg_id, sc.seg_id],
+                            },
+                        )
+                    )
+
+            # A: Single-segment / unflagged non-0/45/90 arbitrary oblique segments
+            for s in segs:
+                if s.length < config.min_angle_seg_mm:
+                    continue
+                if s.seg_id in vertex_exempt_seg_ids or s.seg_id in vertex_flagged_seg_ids:
+                    continue
+                if s.length <= config.pad_stub_exempt_max_len_mm and _seg_inside_pad_rect(s, layer, net_pads):
+                    continue
+                dev45 = _seg_off_45_deviation_deg(s)
+                eff_tol = min(tol, config.long_seg_angle_tol_deg) if s.length >= config.long_seg_angle_check_mm else tol
+                if dev45 > eff_tol:
+                    raw_ang = math.degrees(math.atan2(s.ey - s.sy, s.ex - s.sx))
+                    sev_seg = "ERROR" if (is_critical or config.strict_angles) else "WARN"
+                    mx, my = 0.5 * (s.sx + s.ex), 0.5 * (s.sy + s.ey)
+                    findings.append(
+                        Finding(
+                            check="bad_angle",
+                            severity=sev_seg,
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"non_45_segment ({raw_ang:.1f} deg, off-axis {dev45:.1f} deg, L={s.length:.2f} mm) "
+                                f"on net {net} layer {layer} at ({mx:.2f}, {my:.2f}) mm"
+                            ),
+                            coords_mm=[_round_pt(s.sx, s.sy), _round_pt(s.ex, s.ey)],
+                            details={
+                                "angle_deg": round(raw_ang, 2),
+                                "off_45_deg": round(dev45, 2),
+                                "length_mm": round(s.length, 3),
+                                "kind": "non_45_segment",
+                                "is_critical_net": is_critical,
+                                "segment_ids": [s.seg_id],
+                            },
+                        )
+                    )
 
     return findings
 
