@@ -1943,14 +1943,14 @@ def _extract_components(raw: dict[str, Any], pads: list[Pad], scale: float) -> l
             if body_rect is not None:
                 x0, y0, x1, y1 = body_rect
                 src = explicit_src or "assembly"
-                comps[(ref, layer)] = ComponentBox(ref, layer, x0, y0, x1, y1, rot, bbox_source=src, enclosure=enclosure)
+                comps[(ref, layer)] = ComponentBox(ref, layer, x0, y0, x1, y1, 0.0, bbox_source=src, enclosure=enclosure)
             elif courtyard_rect is not None:
                 x0, y0, x1, y1 = courtyard_rect
                 src = explicit_src or "courtyard"
-                comps[(ref, layer)] = ComponentBox(ref, layer, x0, y0, x1, y1, rot, bbox_source=src, enclosure=enclosure)
+                comps[(ref, layer)] = ComponentBox(ref, layer, x0, y0, x1, y1, 0.0, bbox_source=src, enclosure=enclosure)
             elif bbox_rect is not None:
                 x0, y0, x1, y1 = bbox_rect
-                comps[(ref, layer)] = ComponentBox(ref, layer, x0, y0, x1, y1, rot, bbox_source=explicit_src, enclosure=enclosure)
+                comps[(ref, layer)] = ComponentBox(ref, layer, x0, y0, x1, y1, 0.0, bbox_source=explicit_src, enclosure=enclosure)
             elif item.get("width") is not None and item.get("height") is not None:
                 cx = _to_float(_first_present(item, ("x", "cx", "centerX"))) * scale
                 cy = _to_float(_first_present(item, ("y", "cy", "centerY"))) * scale

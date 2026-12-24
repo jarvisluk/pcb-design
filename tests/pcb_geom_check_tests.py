@@ -2609,7 +2609,24 @@ class PlacementAndMechanicalHardGateTests(unittest.TestCase):
         self.assertEqual(r["summary"]["by_check"]["mounting_hole_screw_head_clearance"]["ERROR"], 1)
 
 
+    def test_world_space_aabb_body_bbox_not_double_rotated(self):
+        """A 4-element [xmin, ymin, xmax, ymax] body_bbox is already world-space and must not be rotated again."""
+        # Two 0603 caps rotated 270 deg (0.8mm wide in X, 1.6mm tall in Y), 1.50mm apart in X -> 0.70mm real gap.
+        board = {
+            "units": "mm",
+            "components": [
+                {"ref": "C13", "side": "top", "rotation": 270.0, "body_bbox": [9.6, 9.2, 10.4, 10.8], "bbox_source": "assembly"},
+                {"ref": "C14", "side": "top", "rotation": 270.0, "body_bbox": [11.1, 9.2, 11.9, 10.8], "bbox_source": "assembly"},
+            ],
+            "pads": [],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("component_body_collision",)))
+        self.assertEqual(r["summary"]["by_check"]["component_body_collision"]["ERROR"], 0)
+        self.assertEqual(r["summary"]["by_check"]["component_body_collision"]["WARN"], 0)
+
+
 import math  # noqa: E402
+
 
 if __name__ == "__main__":
     unittest.main()

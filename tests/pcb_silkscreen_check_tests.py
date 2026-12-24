@@ -544,5 +544,25 @@ class PcbSilkscreenCheckTests(unittest.TestCase):
         self.assertEqual(for_f["details"]["bbox_source"], "courtyard")
 
 
+    def test_world_space_body_bbox_not_double_rotated(self):
+        """World-space [x0, y0, x1, y1] body_bbox with rotation=270 must not rotate a second time."""
+        # 0.8mm wide in X (9.6..10.4), 1.6mm tall in Y (9.2..10.8); text at x=10.95 is outside the real box,
+        # but would falsely collide if body_bbox were rotated 270 deg into 1.6mm wide (9.2..10.8).
+        board = {
+            "units": "mm",
+            "components": [
+                {"ref": "C13", "layer": "TOP", "rotation": 270.0, "body_bbox": [9.6, 9.2, 10.4, 10.8], "bbox_source": "assembly"},
+            ],
+            "silk_texts": [
+                {"id": "t1", "text": "X", "comp": "C13", "kind": "designator", "layer": "TOP",
+                 "x": 10.65, "y": 10.0, "height": 0.25, "strokeWidth": 0.10, "rotation": 0},
+            ],
+            "pads": [],
+        }
+        report = sc.run_audit(board)
+        under = [f for f in report["findings"] if f["check"] == "silk_under_component_body"]
+        self.assertEqual(under, [])
+
+
 if __name__ == "__main__":
     unittest.main()

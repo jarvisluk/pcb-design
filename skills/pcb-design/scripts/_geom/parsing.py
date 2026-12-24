@@ -396,7 +396,8 @@ def _parse_box_to_obb(
         w = abs(x1 - x0)
         h = abs(y1 - y0)
         if w > 0 and h > 0:
-            return (0.5 * (x0 + x1), 0.5 * (y0 + y1), w, h, default_rot)
+            # 4-element [xmin, ymin, xmax, ymax] is already a world-space AABB.
+            return (0.5 * (x0 + x1), 0.5 * (y0 + y1), w, h, 0.0)
     if isinstance(raw_box, dict):
         if "width" in raw_box or "w" in raw_box:
             cx = _to_float(_first_present(raw_box, ("x", "cx", "centerX")), 0.0) * scale
@@ -411,7 +412,7 @@ def _parse_box_to_obb(
             x0, y0, x1, y1 = bbox
             w = abs(x1 - x0)
             h = abs(y1 - y0)
-            rot = _to_float(_first_present(raw_box, ("rotation", "angle", "rot")), default_rot)
+            rot = _to_float(_first_present(raw_box, ("rotation", "angle", "rot")), 0.0)
             if w > 0 and h > 0:
                 return (0.5 * (x0 + x1), 0.5 * (y0 + y1), w, h, rot)
     return None
