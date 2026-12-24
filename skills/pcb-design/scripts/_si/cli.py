@@ -13,7 +13,12 @@ import _audit_output
 
 from .checks_crosstalk_skew import _P2run_checks
 from .checks_plane import (
+    check_ac_coupling_cap_pad_void_and_placement,
     check_antipad_slot_crossing,
+    check_dcdc_hot_loop_l2_gnd_and_cin_vias,
+    check_dcdc_inductor_copper_keepout,
+    check_ddr4_reference_plane_net,
+    check_diff_pair_via_antipad_and_nfp,
     check_plane_edge_clearance,
     check_ref_plane_transition_return,
     check_reference_plane_split_crossing,
@@ -162,8 +167,28 @@ def run_audit(raw: Dict[str, Any], config: Optional[SIConfig] = None) -> Dict[st
         findings.extend(_convert_p1_finding(f) for f in check_antipad_slot_crossing(board1, p1_cfg))
     if "via_antipad_grazing" in enabled:
         findings.extend(_convert_p1_finding(f) for f in check_via_antipad_grazing(board1, p1_cfg))
+    if "ac_coupling_cap_pad_void_and_placement" in enabled:
+        findings.extend(_convert_p1_finding(f) for f in check_ac_coupling_cap_pad_void_and_placement(board1, p1_cfg))
+    if "diff_pair_via_antipad_and_nfp" in enabled:
+        findings.extend(_convert_p1_finding(f) for f in check_diff_pair_via_antipad_and_nfp(board1, p1_cfg))
+    if "ddr4_reference_plane_net_check" in enabled:
+        findings.extend(_convert_p1_finding(f) for f in check_ddr4_reference_plane_net(board1, p1_cfg))
+    if "dcdc_inductor_copper_keepout" in enabled:
+        findings.extend(_convert_p1_finding(f) for f in check_dcdc_inductor_copper_keepout(board1, p1_cfg))
+    if "dcdc_hot_loop_l2_gnd_and_cin_vias" in enabled:
+        findings.extend(_convert_p1_finding(f) for f in check_dcdc_hot_loop_l2_gnd_and_cin_vias(board1, p1_cfg))
 
-    p2_checks = [c for c in ("inter_net_crosstalk_spacing", "via_stub_length", "diff_pair_local_skew") if c in enabled]
+    p2_checks = [
+        c for c in (
+            "inter_net_crosstalk_spacing",
+            "inter_layer_broadside_crosstalk",
+            "via_stub_length",
+            "diff_pair_local_skew",
+            "diff_pair_breakout_and_meander_5w",
+            "diff_pair_inter_pair_skew",
+        )
+        if c in enabled
+    ]
     if p2_checks:
         board2 = _board1_to_p2(board1)
         p2_report = _P2run_checks(board2, config=p2_cfg, only=p2_checks)
@@ -295,7 +320,7 @@ def format_text_report(
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Zero-dependency, EDA-agnostic PCB SI & return-path audit gate (12 checks)."
+        description="Zero-dependency, EDA-agnostic PCB SI & return-path audit gate (20 checks)."
     )
     p.add_argument("input_json", help="Path to exported PCB geometry JSON file (or '-' for stdin).")
     p.add_argument("--json", action="store_true", help="Print full JSON report to stdout.")

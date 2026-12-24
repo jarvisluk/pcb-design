@@ -481,7 +481,9 @@ def via_stub_length(
         z_max = max(layer_z[ly] for ly in connected)
         stub_top = max(0.0, z_min - z_top)
         stub_bottom = max(0.0, z_bottom - z_max)
-        stub_len_mm = max(stub_top, stub_bottom)
+        raw_stub_mm = max(stub_top, stub_bottom)
+        backdrill_mm = via.backdrill_depth_mm if (via.backdrill_depth_mm is not None and via.backdrill_depth_mm > 0) else 0.0
+        stub_len_mm = max(0.0, raw_stub_mm - backdrill_mm)
 
         if stub_len_mm <= cfg.stub_warn_mm:
             continue
@@ -491,28 +493,56 @@ def via_stub_length(
         severity = "ERROR" if stub_len_mm > cfg.stub_error_mm else "WARN"
         stub_side = "top" if stub_top >= stub_bottom else "bottom"
 
+        # Check quarter-wave resonance against Nyquist if data_rate_gbps is available on matching diff pair
+        data_rate_gbps: Optional[float] = None
+        for dp in board.diff_pairs:
+            if via.net in (dp.pos_net, dp.neg_net) and dp.data_rate_gbps is not None:
+                data_rate_gbps = dp.data_rate_gbps
+                break
+        nyquist_ghz: Optional[float] = None
+        resonance_margin_ghz: Optional[float] = None
+        if data_rate_gbps is not None and data_rate_gbps > 0:
+            nyquist_ghz = data_rate_gbps * 0.5
+            resonance_margin_ghz = f_res_ghz - nyquist_ghz
+            if f_res_ghz <= nyquist_ghz:
+                severity = "ERROR"
+
+        bd_note = f", backdrilled {backdrill_mm:.3f} mm" if backdrill_mm > 0 else ""
+        nyq_note = (
+            f" vs Nyquist {nyquist_ghz:.2f} GHz"
+            if nyquist_ghz is not None
+            else ""
+        )
+        metrics: Dict[str, Any] = {
+            "stub_len_mm": round(stub_len_mm, 4),
+            "stub_len_mil": round(stub_len_mil, 2),
+            "raw_stub_mm": round(raw_stub_mm, 4),
+            "backdrill_depth_mm": round(backdrill_mm, 4) if backdrill_mm > 0 else None,
+            "f_res_ghz": round(f_res_ghz, 3),
+            "er_eff": round(er_eff, 3),
+            "connected_layers": sorted(connected),
+            "stub_side": stub_side,
+            "single_layer_via": is_single_layer_via,
+        }
+        if nyquist_ghz is not None:
+            metrics["data_rate_gbps"] = round(data_rate_gbps, 3)  # type: ignore[arg-type]
+            metrics["nyquist_ghz"] = round(nyquist_ghz, 3)
+            metrics["resonance_margin_ghz"] = round(resonance_margin_ghz, 3)  # type: ignore[arg-type]
+
         findings.append(
             _P2Finding(
                 check="via_stub_length",
                 severity=severity,
                 message=(
                     f"_P2Via on {via.net} at ({via.x:.2f}, {via.y:.2f}) has "
-                    f"{stub_len_mm:.3f} mm ({stub_len_mil:.1f} mil) {stub_side} stub "
-                    f"(f_res ~ {f_res_ghz:.2f} GHz, connected {sorted(connected)})"
+                    f"{stub_len_mm:.3f} mm ({stub_len_mil:.1f} mil) {stub_side} stub{bd_note} "
+                    f"(f_res ~ {f_res_ghz:.2f} GHz{nyq_note}, connected {sorted(connected)})"
                     + (" [single-layer via]" if is_single_layer_via else "")
                 ),
                 nets=(via.net,),
                 layer=f"{top_layer}-{bottom_layer}",
                 coord_mm=(via.x, via.y),
-                metrics={
-                    "stub_len_mm": round(stub_len_mm, 4),
-                    "stub_len_mil": round(stub_len_mil, 2),
-                    "f_res_ghz": round(f_res_ghz, 3),
-                    "er_eff": round(er_eff, 3),
-                    "connected_layers": sorted(connected),
-                    "stub_side": stub_side,
-                    "single_layer_via": is_single_layer_via,
-                },
+                metrics=metrics,
                 recommendation=(
                     "Recommend back-drilling, switching to a blind/buried via, or "
                     "routing to an outer layer to keep stub <= 0.381 mm (15 mil)."
@@ -836,10 +866,336 @@ def diff_pair_local_skew(
     return findings
 
 
+def inter_layer_broadside_crosstalk(
+    board: _P2BoardData,
+    config: Optional[_P2SIConfig] = None,
+) -> List[_P2Finding]:
+    """P1: Flag parallel overlapping HS/clock/analog traces on adjacent signal layers with no intervening plane."""
+    cfg = config or _P2SIConfig()
+    if len(board.stackup) < 2 or len(board.tracks) < 2:
+        return []
+
+    adj_signal_pairs: List[Tuple[str, str]] = []
+    for i in range(len(board.stackup) - 1):
+        la = board.stackup[i]
+        lb = board.stackup[i + 1]
+        if la.layer_type.lower() == "signal" and lb.layer_type.lower() == "signal":
+            adj_signal_pairs.append((la.name, lb.name))
+    if not adj_signal_pairs:
+        return []
+
+    dp_map = _diff_pair_map(board)
+    segs_by_layer: Dict[str, List[_P2TrackSegment]] = defaultdict(list)
+    for seg in board.tracks:
+        if seg.length_mm <= 1e-6 or _is_power_or_gnd_net(seg.net, board):
+            continue
+        segs_by_layer[seg.layer].append(seg)
+
+    findings: List[_P2Finding] = []
+    seen_net_layer_pairs: Set[Tuple[str, str, str, str]] = set()
+    for l_a, l_b in adj_signal_pairs:
+        segs_a = segs_by_layer.get(l_a, [])
+        segs_b = segs_by_layer.get(l_b, [])
+        if not segs_a or not segs_b:
+            continue
+        for sa in segs_a:
+            for sb in segs_b:
+                if sa.net == sb.net:
+                    continue
+                dpa = dp_map.get(sa.net)
+                dpb = dp_map.get(sb.net)
+                if dpa is not None and dpa == dpb:
+                    continue
+                if not (_is_hs_or_rf_or_clock_net(sa.net, board, dp_map) or _is_hs_or_rf_or_clock_net(sb.net, board, dp_map)):
+                    continue
+                overlap = _segment_pair_overlap(sa, sb, cfg.parallel_angle_deg)
+                if overlap is None:
+                    continue
+                l_par, d_cc, mid = overlap
+                w_max = max(sa.width_mm, sb.width_mm)
+                if l_par >= cfg.min_parallel_len_mm and d_cc < 2.0 * w_max:
+                    nets_sorted = tuple(sorted((sa.net, sb.net)))
+                    key = (nets_sorted[0], nets_sorted[1], l_a, l_b)
+                    if key in seen_net_layer_pairs:
+                        continue
+                    seen_net_layer_pairs.add(key)
+                    findings.append(
+                        _P2Finding(
+                            check="inter_layer_broadside_crosstalk",
+                            severity="WARN",
+                            message=(
+                                f"Broadside coupling between {nets_sorted[0]} ({l_a}) and "
+                                f"{nets_sorted[1]} ({l_b}): parallel overlap {l_par:.2f} mm "
+                                f"with lateral offset {d_cc:.3f} mm (< 2W = {2.0 * w_max:.3f} mm)"
+                            ),
+                            nets=nets_sorted,
+                            layer=f"{l_a}/{l_b}",
+                            coord_mm=mid,
+                            metrics={
+                                "parallel_len_mm": round(l_par, 4),
+                                "lateral_offset_mm": round(d_cc, 4),
+                                "threshold_mm": round(2.0 * w_max, 4),
+                                "w_max_mm": round(w_max, 4),
+                            },
+                            recommendation="Route adjacent signal layers orthogonally or insert a reference plane between them.",
+                        )
+                    )
+    return findings
+
+
+def _is_5g_or_strict_dp(dp: _P2DiffPair) -> bool:
+    if dp.data_rate_gbps is not None:
+        return dp.data_rate_gbps >= 5.0
+    label = f"{dp.interface} {dp.name} {dp.pos_net} {dp.neg_net}"
+    return bool(STRICT_SKEW_RE.search(label))
+
+
+def diff_pair_breakout_and_meander_5w(
+    board: _P2BoardData,
+    config: Optional[_P2SIConfig] = None,
+) -> List[_P2Finding]:
+    """P1: Flag uncoupled diff-pair breakout > 6.35 mm and meander self-spacing < 5W (>= 5 Gbps) or < 3W."""
+    cfg = config or _P2SIConfig()
+    if not board.diff_pairs:
+        return []
+
+    tracks_by_net: Dict[str, List[_P2TrackSegment]] = defaultdict(list)
+    for t in board.tracks:
+        if t.length_mm > 1e-6:
+            tracks_by_net[t.net].append(t)
+
+    vias_by_net: Dict[str, List[_P2Via]] = defaultdict(list)
+    for v in board.vias:
+        vias_by_net[v.net].append(v)
+
+    findings: List[_P2Finding] = []
+    for dp in sorted(board.diff_pairs, key=lambda d: (d.name, d.pos_net, d.neg_net)):
+        p_tracks = tracks_by_net.get(dp.pos_net, [])
+        n_tracks = tracks_by_net.get(dp.neg_net, [])
+        if not p_tracks or not n_tracks:
+            continue
+
+        pair_label = dp.name or f"{dp.pos_net}/{dp.neg_net}"
+        w_nom = dp.width_mm if dp.width_mm is not None else max(p_tracks[0].width_mm, n_tracks[0].width_mm)
+        coupled_cc_max = (
+            2.0 * (dp.width_mm + dp.spacing_mm)
+            if (dp.width_mm is not None and dp.spacing_mm is not None)
+            else max(3.0 * w_nom, 0.6)
+        )
+
+        # (a) Uncoupled breakout check (> 6.35 mm from start/end)
+        verts_p, cum_p = _reconstruct_ordered_path(p_tracks, vias_by_net.get(dp.pos_net, ()), cfg.endpoint_snap_mm)
+        verts_n, cum_n = _reconstruct_ordered_path(n_tracks, vias_by_net.get(dp.neg_net, ()), cfg.endpoint_snap_mm)
+        if len(verts_p) >= 2 and len(verts_n) >= 2:
+            d_same = (
+                math.hypot(verts_p[0][0] - verts_n[0][0], verts_p[0][1] - verts_n[0][1])
+                + math.hypot(verts_p[-1][0] - verts_n[-1][0], verts_p[-1][1] - verts_n[-1][1])
+            )
+            d_flip = (
+                math.hypot(verts_p[0][0] - verts_n[-1][0], verts_p[0][1] - verts_n[-1][1])
+                + math.hypot(verts_p[-1][0] - verts_n[0][0], verts_p[-1][1] - verts_n[0][1])
+            )
+            if d_flip < d_same:
+                verts_n = list(reversed(verts_n))
+                total_n_rev = cum_n[-1]
+                cum_n = [total_n_rev - s for s in reversed(cum_n)]
+
+            samples_p = _sample_polyline(verts_p, cum_p, 0.5)
+            # Check leading uncoupled run from start
+            lead_uncoupled = 0.0
+            for x, y, s_p in samples_p:
+                min_d = min(
+                    _point_to_segment_dist(x, y, verts_n[i][0], verts_n[i][1], verts_n[i + 1][0], verts_n[i + 1][1])
+                    for i in range(len(verts_n) - 1)
+                )
+                if min_d > coupled_cc_max:
+                    lead_uncoupled = s_p
+                else:
+                    break
+            # Check trailing uncoupled run from end
+            trail_uncoupled = 0.0
+            total_p = cum_p[-1]
+            for x, y, s_p in reversed(samples_p):
+                min_d = min(
+                    _point_to_segment_dist(x, y, verts_n[i][0], verts_n[i][1], verts_n[i + 1][0], verts_n[i + 1][1])
+                    for i in range(len(verts_n) - 1)
+                )
+                if min_d > coupled_cc_max:
+                    trail_uncoupled = total_p - s_p
+                else:
+                    break
+            worst_breakout = max(lead_uncoupled, trail_uncoupled)
+            if worst_breakout > 6.35:
+                end_pt = verts_p[0] if lead_uncoupled >= trail_uncoupled else verts_p[-1]
+                findings.append(
+                    _P2Finding(
+                        check="diff_pair_breakout_and_meander_5w",
+                        severity="WARN",
+                        message=(
+                            f"Pair {pair_label}: uncoupled breakout length {worst_breakout:.2f} mm "
+                            f"exceeds 6.35 mm (0.25 in) limit"
+                        ),
+                        nets=(dp.pos_net, dp.neg_net),
+                        coord_mm=end_pt,
+                        metrics={
+                            "subcheck": "uncoupled_breakout",
+                            "breakout_len_mm": round(worst_breakout, 4),
+                            "limit_mm": 6.35,
+                            "coupled_cc_max_mm": round(coupled_cc_max, 4),
+                        },
+                        recommendation="Bring P and N legs into tight coupled spacing within 6.35 mm (0.25 in) of package pads.",
+                    )
+                )
+
+        # (b) Meander self-spacing check (5W for >= 5 Gbps / STRICT_SKEW_RE, 3W for lower speeds)
+        is_hs = _is_5g_or_strict_dp(dp)
+        mult = 5.0 if is_hs else 3.0
+        for leg_net, leg_segs in ((dp.pos_net, p_tracks), (dp.neg_net, n_tracks)):
+            if len(leg_segs) < 3:
+                continue
+            found_meander = False
+            for i in range(len(leg_segs)):
+                if found_meander:
+                    break
+                si = leg_segs[i]
+                for j in range(i + 1, len(leg_segs)):
+                    sj = leg_segs[j]
+                    if si.layer != sj.layer:
+                        continue
+                    # Skip segments that share an endpoint (directly connected)
+                    if (
+                        math.hypot(si.x1 - sj.x1, si.y1 - sj.y1) <= cfg.endpoint_snap_mm
+                        or math.hypot(si.x1 - sj.x2, si.y1 - sj.y2) <= cfg.endpoint_snap_mm
+                        or math.hypot(si.x2 - sj.x1, si.y2 - sj.y1) <= cfg.endpoint_snap_mm
+                        or math.hypot(si.x2 - sj.x2, si.y2 - sj.y2) <= cfg.endpoint_snap_mm
+                    ):
+                        continue
+                    overlap = _segment_pair_overlap(si, sj, cfg.parallel_angle_deg)
+                    if overlap is None:
+                        continue
+                    l_par, d_cc, mid = overlap
+                    if l_par < 0.5:
+                        continue
+                    w_max = max(si.width_mm, sj.width_mm)
+                    gap = d_cc - 0.5 * (si.width_mm + sj.width_mm)
+                    req_gap = mult * w_max
+                    if gap < req_gap - 1e-6:
+                        findings.append(
+                            _P2Finding(
+                                check="diff_pair_breakout_and_meander_5w",
+                                severity="WARN",
+                                message=(
+                                    f"Pair {pair_label} ({leg_net}) meander self-spacing gap {gap:.3f} mm "
+                                    f"< {mult:.0f}W ({req_gap:.3f} mm)"
+                                ),
+                                nets=(leg_net,),
+                                layer=si.layer,
+                                coord_mm=mid,
+                                metrics={
+                                    "subcheck": "meander_self_spacing",
+                                    "gap_mm": round(gap, 4),
+                                    "required_gap_mm": round(req_gap, 4),
+                                    "w_mult": mult,
+                                    "w_max_mm": round(w_max, 4),
+                                    "is_high_speed": is_hs,
+                                },
+                                recommendation=f"Increase serpentine meander spacing to >= {mult:.0f}W ({req_gap:.3f} mm).",
+                            )
+                        )
+                        found_meander = True
+                        break
+    return findings
+
+
+def _inter_pair_budget_mm(group_name: str, dp: _P2DiffPair, er_eff: float) -> Tuple[float, str]:
+    label = f"{group_name} {dp.interface} {dp.name}".upper()
+    if "PCIE" in label:
+        return 13.97, "PCIe 550 mil (13.97 mm)"
+    if "MIPI" in label:
+        v_mm_per_ns = SPEED_OF_LIGHT_MM_GHZ / math.sqrt(max(1.0, er_eff))
+        budget = 0.040 * v_mm_per_ns  # 40 ps
+        return budget, f"MIPI 40 ps ({budget:.2f} mm)"
+    if "DDR" in label or "LPDDR" in label:
+        if "CA" in label or "CK" in label or "CMD" in label or "ADDR" in label:
+            return 1.0, "DDR4 CA/CK (1.00 mm)"
+        return 0.5, "DDR4 DQ (0.50 mm)"
+    return 5.0, "default (5.00 mm)"
+
+
+def diff_pair_inter_pair_skew(
+    board: _P2BoardData,
+    config: Optional[_P2SIConfig] = None,
+) -> List[_P2Finding]:
+    """P1: Check inter-pair length/delay skew across diff pairs sharing an explicit bus_group."""
+    cfg = config or _P2SIConfig()
+    if not board.diff_pairs:
+        return []
+
+    groups: Dict[str, List[_P2DiffPair]] = defaultdict(list)
+    for dp in board.diff_pairs:
+        bg = dp.bus_group.strip()
+        if bg:
+            groups[bg].append(dp)
+    if not groups:
+        return []
+
+    len_by_net: Dict[str, float] = defaultdict(float)
+    for t in board.tracks:
+        len_by_net[t.net] += t.length_mm
+
+    _, _, _, er_eff = _resolve_stackup_z(board.stackup, cfg.default_er_eff)
+    findings: List[_P2Finding] = []
+    for bg, dps in sorted(groups.items()):
+        if len(dps) < 2:
+            continue
+        pair_lens: List[Tuple[str, float]] = []
+        for dp in dps:
+            lp = len_by_net.get(dp.pos_net, 0.0)
+            ln = len_by_net.get(dp.neg_net, 0.0)
+            if lp <= 0.0 and ln <= 0.0:
+                continue
+            avg_l = 0.5 * (lp + ln) if (lp > 0 and ln > 0) else max(lp, ln)
+            pair_lens.append((dp.name or f"{dp.pos_net}/{dp.neg_net}", avg_l))
+        if len(pair_lens) < 2:
+            continue
+        min_pair, min_len = min(pair_lens, key=lambda kv: kv[1])
+        max_pair, max_len = max(pair_lens, key=lambda kv: kv[1])
+        skew_mm = max_len - min_len
+        budget_mm, basis = _inter_pair_budget_mm(bg, dps[0], er_eff)
+        if skew_mm > budget_mm + 1e-6:
+            findings.append(
+                _P2Finding(
+                    check="diff_pair_inter_pair_skew",
+                    severity="WARN",
+                    message=(
+                        f"Bus group '{bg}': inter-pair skew {skew_mm:.3f} mm "
+                        f"({max_pair}={max_len:.2f} mm - {min_pair}={min_len:.2f} mm) "
+                        f"exceeds {basis}"
+                    ),
+                    nets=(max_pair, min_pair),
+                    metrics={
+                        "bus_group": bg,
+                        "inter_pair_skew_mm": round(skew_mm, 4),
+                        "budget_mm": round(budget_mm, 4),
+                        "budget_basis": basis,
+                        "max_pair": max_pair,
+                        "max_len_mm": round(max_len, 4),
+                        "min_pair": min_pair,
+                        "min_len_mm": round(min_len, 4),
+                    },
+                    recommendation=f"Length-match pairs in bus_group '{bg}' within {basis}.",
+                )
+            )
+    return findings
+
+
 _P2CHECKS: Dict[str, Callable[[_P2BoardData, _P2SIConfig], List[_P2Finding]]] = {
     "inter_net_crosstalk_spacing": inter_net_crosstalk_spacing,
+    "inter_layer_broadside_crosstalk": inter_layer_broadside_crosstalk,
     "via_stub_length": via_stub_length,
     "diff_pair_local_skew": diff_pair_local_skew,
+    "diff_pair_breakout_and_meander_5w": diff_pair_breakout_and_meander_5w,
+    "diff_pair_inter_pair_skew": diff_pair_inter_pair_skew,
 }
 
 

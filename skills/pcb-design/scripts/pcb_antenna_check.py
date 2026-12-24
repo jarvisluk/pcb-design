@@ -40,6 +40,7 @@ ALL_CHECKS: Tuple[str, ...] = (
     "antenna_cutout_vs_keepout",
     "antenna_orientation_check",
     "rf_feed_via_and_trace_check",
+    "rf_matching_stub_and_ipex_void",
 )
 
 MIL_TO_MM = 0.0254
@@ -1329,6 +1330,44 @@ def run_checks(
                                 },
                             ))
 
+                        # Bilateral CPWG GND via fence symmetry check (rf_feed_mode == "cpwg", seg >= 3.0 mm)
+                        feed_mode = str(z_raw.get("rf_feed_mode") or data.get("rf_feed_mode") or "").strip().lower()
+                        if feed_mode == "cpwg":
+                            for seg in segs:
+                                a, b = seg
+                                seg_len = math.hypot(b[0] - a[0], b[1] - a[1])
+                                if seg_len < 3.0 - EPS:
+                                    continue
+                                has_left = False
+                                has_right = False
+                                for gp in gnd_via_pts:
+                                    if point_to_segment_dist(gp, a, b) <= rf_gnd_via_max_dist_mm + EPS:
+                                        cr = _cross(a, b, gp)
+                                        if cr > EPS:
+                                            has_left = True
+                                        elif cr < -EPS:
+                                            has_right = True
+                                if has_left != has_right:
+                                    mid = ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5)
+                                    side = "left" if has_left else "right"
+                                    all_findings.append(_make_finding(
+                                        check="rf_feed_via_and_trace_check",
+                                        severity="WARN",
+                                        zone_id=zone_id,
+                                        net=rf_net,
+                                        layer=t_layer,
+                                        message=(
+                                            f"CPWG RF feed net '{rf_net}' (len={seg_len:.2f}mm) has GND stitching "
+                                            f"vias on only the {side} side (bilateral symmetry required)."
+                                        ),
+                                        coords_mm=_round_pt(mid),
+                                        details={
+                                            "reason": "cpwg_one_sided_gnd_fence",
+                                            "seg_len_mm": round(seg_len, 4),
+                                            "populated_side": side,
+                                        },
+                                    ))
+
                 if len(widths) >= 2:
                     min_w, max_w = min(widths), max(widths)
                     if (max_w - min_w) > rf_width_tol_mm + EPS:
@@ -1351,6 +1390,144 @@ def run_checks(
                                 "width_tol_mm": rf_width_tol_mm,
                             },
                         ))
+
+    # 9. rf_matching_stub_and_ipex_void (P1)
+    if "rf_matching_stub_and_ipex_void" in enabled:
+        all_rf_nets: set = norm_net_set(data.get("rf_feed_nets"))
+        for z_raw in raw_zones:
+            all_rf_nets |= norm_net_set(z_raw.get("rf_feed_nets"))
+
+        # (a) 0201 shunt matching cap on rf_feed_net (>= 0402 exempt)
+        if all_rf_nets:
+            l2_gnd_pours: List[Tuple[str, Polygon, List[Polygon]]] = []
+            for pour in pours:
+                p_layer = normalize_layer(pour.get("layer", ""), layer_count=layer_count)
+                if p_layer in ("In1.Cu", "Bottom") and is_gnd_net(pour.get("net")):
+                    p_poly = parse_polygon(pour, factor)
+                    if p_poly:
+                        p_holes = [hp for h_raw in (pour.get("holes") or pour.get("voids") or []) if (hp := parse_polygon(h_raw, factor))]
+                        l2_gnd_pours.append((p_layer, p_poly, p_holes))
+
+            for comp in components:
+                c_ref = str(comp.get("ref") or comp.get("designator") or "").strip()
+                c_type = str(comp.get("type") or comp.get("category") or "").strip().lower()
+                is_cap = c_type in ("capacitor", "cap", "c") or (len(c_ref) >= 2 and c_ref[0].upper() == "C" and c_ref[1].isdigit())
+                if not is_cap:
+                    continue
+                pkg_text = f"{comp.get('package', '')} {comp.get('footprint', '')} {comp.get('value', '')}"
+                if not re.search(r"\b0201\b", pkg_text):
+                    continue
+                c_nets = [str(n) for n in (comp.get("nets") or []) if n]
+                comp_pads = [p for p in pads if str(p.get("ref") or p.get("comp") or p.get("component") or "").strip() == c_ref]
+                for p in comp_pads:
+                    pn = str(p.get("net") or "")
+                    if pn and pn not in c_nets:
+                        c_nets.append(pn)
+                on_rf = any(n.strip().lower() in all_rf_nets for n in c_nets)
+                on_gnd = any(is_gnd_net(n) for n in c_nets)
+                if not (on_rf and on_gnd):
+                    continue
+                c_pt = _pt_from_any(comp.get("pos") or comp.get("center") or comp, factor) or (0.0, 0.0)
+                rf_net_hit = next(n for n in c_nets if n.strip().lower() in all_rf_nets)
+                unvoided_l2 = [
+                    pl for pl, pp, ph in l2_gnd_pours
+                    if point_in_polygon_with_holes(c_pt, pp, ph or None)
+                ]
+                if unvoided_l2:
+                    all_findings.append(_make_finding(
+                        check="rf_matching_stub_and_ipex_void",
+                        severity="WARN",
+                        zone_id="RF_MATCH",
+                        net=rf_net_hit,
+                        layer=unvoided_l2[0],
+                        message=(
+                            f"0201 shunt matching cap '{c_ref}' on RF feed '{rf_net_hit}' sits over "
+                            f"unvoided GND plane on {unvoided_l2[0]}; evaluate L2 pad clearance to control shunt stub/parasitics."
+                        ),
+                        coords_mm=_round_pt(c_pt),
+                        details={"reason": "rf_0201_shunt_l2_clearance", "comp_ref": c_ref, "package": "0201", "plane_layer": unvoided_l2[0]},
+                    ))
+                else:
+                    all_findings.append(_make_finding(
+                        check="rf_matching_stub_and_ipex_void",
+                        severity="INFO",
+                        zone_id="RF_MATCH",
+                        net=rf_net_hit,
+                        layer=normalize_layer(comp.get("layer", "Top"), layer_count=layer_count),
+                        message=(
+                            f"0201 shunt matching cap '{c_ref}' on RF feed '{rf_net_hit}': verify L2 clearance/harmonic-stub tuning."
+                        ),
+                        coords_mm=_round_pt(c_pt),
+                        details={"reason": "rf_0201_shunt_note", "comp_ref": c_ref, "package": "0201"},
+                    ))
+
+        # (b) IPEX/U.FL connector inner/bottom non-GND copper check beneath RF signal pad
+        ipex_re = re.compile(r"\b(?:IPEX|U\.?FL|UFL)\b", re.IGNORECASE)
+        rf_conn_refs = {str(r).strip() for r in (data.get("rf_connectors") or []) if r}
+        for comp in components:
+            c_ref = str(comp.get("ref") or comp.get("designator") or "").strip()
+            meta_text = f"{comp.get('package', '')} {comp.get('footprint', '')} {comp.get('value', '')} {comp.get('name', '')}"
+            if c_ref not in rf_conn_refs and not ipex_re.search(meta_text):
+                continue
+            comp_pads = [
+                p for p in pads
+                if str(p.get("ref") or p.get("comp") or p.get("component") or "").strip() == c_ref
+                and not is_gnd_net(p.get("net"))
+            ]
+            if not comp_pads:
+                continue
+            for rf_pad in comp_pads:
+                p_pt = _pt_from_any(rf_pad.get("pos") or rf_pad.get("center") or rf_pad, factor)
+                if not p_pt:
+                    continue
+                p_net = str(rf_pad.get("net") or "")
+                pad_layer = normalize_layer(rf_pad.get("layer", "Top"), layer_count=layer_count)
+                # Check non-GND pours on inner/bottom layers beneath RF signal pad
+                for p_idx, pour in enumerate(pours):
+                    pl = normalize_layer(pour.get("layer", ""), layer_count=layer_count)
+                    if pl == pad_layer or is_gnd_net(pour.get("net")):
+                        continue
+                    p_poly = parse_polygon(pour, factor)
+                    if not p_poly:
+                        continue
+                    p_holes = [hp for h_raw in (pour.get("holes") or pour.get("voids") or []) if (hp := parse_polygon(h_raw, factor))]
+                    if point_in_polygon_with_holes(p_pt, p_poly, p_holes or None):
+                        p_id = str(pour.get("id") or f"pour_{p_idx + 1}")
+                        all_findings.append(_make_finding(
+                            check="rf_matching_stub_and_ipex_void",
+                            severity="ERROR",
+                            zone_id=c_ref,
+                            net=str(pour.get("net") or ""),
+                            layer=pl,
+                            message=(
+                                f"Non-GND copper pour '{p_id}' ({pour.get('net', '')}) on {pl} sits directly "
+                                f"beneath IPEX/U.FL connector '{c_ref}' RF pad ({p_net})."
+                            ),
+                            coords_mm=_round_pt(p_pt),
+                            details={"reason": "ipex_pad_underneath_pour", "connector_ref": c_ref, "pour_id": p_id, "rf_net": p_net},
+                        ))
+                # Check non-GND traces on inner/bottom layers beneath RF signal pad
+                for t_idx, tr in enumerate(tracks):
+                    tl = normalize_layer(tr.get("layer", ""), layer_count=layer_count)
+                    if tl == pad_layer or is_gnd_net(tr.get("net")):
+                        continue
+                    w_mm = _to_float(tr.get("width", 0.0)) * factor
+                    for seg in _extract_track_segments(tr, factor):
+                        if point_to_segment_dist(p_pt, seg[0], seg[1]) <= max(0.5, w_mm * 0.5 + 0.25):
+                            all_findings.append(_make_finding(
+                                check="rf_matching_stub_and_ipex_void",
+                                severity="ERROR",
+                                zone_id=c_ref,
+                                net=str(tr.get("net") or ""),
+                                layer=tl,
+                                message=(
+                                    f"Non-GND trace ({tr.get('net', '')}) on {tl} routes directly "
+                                    f"beneath IPEX/U.FL connector '{c_ref}' RF pad ({p_net})."
+                                ),
+                                coords_mm=_round_pt(p_pt),
+                                details={"reason": "ipex_pad_underneath_trace", "connector_ref": c_ref, "track_index": t_idx, "rf_net": p_net},
+                            ))
+                            break
 
     by_check_total: Dict[str, int] = {}
     sev_counts = {"ERROR": 0, "WARN": 0, "INFO": 0}
