@@ -180,6 +180,10 @@ def parse_board(
             span = str(v.get("viaType") or "through")
         raw_tented = _first_present(v, ("tented", "is_tented", "isTented"))
         tented: bool | None = raw_tented if isinstance(raw_tented, bool) else None
+        raw_fill = _first_present(v, ("via_fill", "viaFill", "fill"), "")
+        via_fill = str(raw_fill or "").strip().lower()
+        raw_plugged = _first_present(v, ("plugged", "is_plugged", "isPlugged"))
+        plugged: bool | None = raw_plugged if isinstance(raw_plugged, bool) else None
         vias.append(
             Via(
                 via_id=str(v.get("id") or f"via_{idx}"),
@@ -190,6 +194,8 @@ def parse_board(
                 hole=hole,
                 layer_span=span,
                 tented=tented,
+                via_fill=via_fill,
+                plugged=plugged,
             )
         )
 
@@ -219,6 +225,65 @@ def parse_board(
         is_test_pad = bool(raw_is_tp) if isinstance(raw_is_tp, bool) else False
         comp_id = str(_first_present(p, ("comp_id", "compId", "component_id", "componentId"), "") or "").strip()
         castellated = bool(_first_present(p, ("castellated", "is_castellated", "isCastellated"), False))
+        # Solder mask expansion
+        sm_exp: float | None = None
+        if "solder_mask_expansion_mm" in p and p["solder_mask_expansion_mm"] is not None:
+            sm_exp = _to_float(p["solder_mask_expansion_mm"], 0.0)
+        else:
+            raw_sm = _first_present(p, ("solder_mask_expansion", "solderMaskExpansion"))
+            if raw_sm is not None:
+                sm_exp = _to_float(raw_sm, 0.0) * scale
+        # Paste apertures (for QFN stencil window-pane check)
+        raw_pa = _first_present(p, ("paste_apertures", "pasteApertures"))
+        paste_apertures: tuple[tuple[float, float, float, float], ...] | None = None
+        if isinstance(raw_pa, list):
+            parsed_pa: list[tuple[float, float, float, float]] = []
+            for ap in raw_pa:
+                if isinstance(ap, dict):
+                    aw = _to_float(_first_present(ap, ("w", "width")), 0.0) * scale
+                    ah = _to_float(_first_present(ap, ("h", "height")), 0.0) * scale
+                    ax = _to_float(_first_present(ap, ("x", "cx", "centerX")), 0.0) * scale
+                    ay = _to_float(_first_present(ap, ("y", "cy", "centerY")), 0.0) * scale
+                    if aw > 0 and ah > 0:
+                        parsed_pa.append((ax, ay, aw, ah))
+                elif isinstance(ap, (list, tuple)) and len(ap) >= 4:
+                    ax, ay, aw, ah = (
+                        _to_float(ap[0]) * scale,
+                        _to_float(ap[1]) * scale,
+                        _to_float(ap[2]) * scale,
+                        _to_float(ap[3]) * scale,
+                    )
+                    if aw > 0 and ah > 0:
+                        parsed_pa.append((ax, ay, aw, ah))
+                elif isinstance(ap, (list, tuple)) and len(ap) == 2:
+                    aw, ah = _to_float(ap[0]) * scale, _to_float(ap[1]) * scale
+                    if aw > 0 and ah > 0:
+                        parsed_pa.append((0.0, 0.0, aw, ah))
+            paste_apertures = tuple(parsed_pa)
+        # Hole diameter & plated flag
+        hole_dia = 0.0
+        for hk in ("drill_mm", "hole_mm", "holeDiameter_mm"):
+            if p.get(hk) is not None:
+                hole_dia = _to_float(p.get(hk), 0.0)
+                break
+        if hole_dia <= 0:
+            raw_hole = p.get("hole")
+            if isinstance(raw_hole, list) and len(raw_hole) >= 2:
+                hole_dia = _to_float(raw_hole[1], 0.0) * scale
+            elif isinstance(raw_hole, (int, float)) and float(raw_hole) > 0:
+                hole_dia = float(raw_hole) * scale
+            else:
+                hole_dia = _to_float(_first_present(p, ("holeDiameter", "drill", "drillDiameter", "holeSize")), 0.0) * scale
+        ptype = str(_first_present(p, ("pad_type", "padType", "type"), "") or "").strip().lower()
+        raw_plated = _first_present(p, ("plated", "is_plated", "isPlated"))
+        if isinstance(raw_plated, bool):
+            plated = raw_plated
+        elif ptype in ("npth", "mounting_hole", "mechanical", "hole"):
+            plated = False
+        else:
+            plated = True
+        raw_thermal = _first_present(p, ("thermal", "is_thermal", "isThermal"))
+        thermal: bool | None = raw_thermal if isinstance(raw_thermal, bool) else None
         pads.append(
             Pad(
                 pad_id=str(p.get("id") or f"pad_{idx}"),
@@ -237,6 +302,11 @@ def parse_board(
                 is_test_pad=is_test_pad,
                 comp_id=comp_id,
                 castellated=castellated,
+                solder_mask_expansion=sm_exp,
+                paste_apertures=paste_apertures,
+                hole_diameter=hole_dia,
+                plated=plated,
+                thermal=thermal,
             )
         )
 
@@ -345,6 +415,9 @@ def parse_pours(raw: dict[str, Any], scale: float = 1.0) -> list[Pour]:
             xs = [pt[0] for pt in poly]
             ys = [pt[1] for pt in poly]
             bbox = (min(xs), min(ys), max(xs), max(ys))
+        connect_mode = str(
+            _first_present(pr, ("connect_mode", "connectMode", "pad_connect", "thermal_connect"), "") or ""
+        ).strip().lower()
         pours.append(
             Pour(
                 pour_id=str(pr.get("id") or f"pour_{idx}"),
@@ -353,6 +426,7 @@ def parse_pours(raw: dict[str, Any], scale: float = 1.0) -> list[Pour]:
                 name=str(pr.get("name") or ""),
                 bbox=bbox,
                 polygon=poly,
+                connect_mode=connect_mode,
             )
         )
     return pours
@@ -558,6 +632,7 @@ def parse_board_geometry(raw: dict[str, Any], scale: float = 1.0) -> BoardGeomet
             outline_bbox = (min(xs), min(ys), max(xs), max(ys))
 
     cutouts: list[tuple[tuple[float, float], ...]] = []
+    cutout_plated: list[bool] = []
     for key in ("cutouts", "slots", "board_cutouts", "boardCutouts", "internal_cutouts"):
         arr = raw.get(key)
         if isinstance(arr, dict) and isinstance(arr.get("result"), list):
@@ -570,19 +645,24 @@ def parse_board_geometry(raw: dict[str, Any], scale: float = 1.0) -> BoardGeomet
                     bb = _parse_pour_bbox(item, scale)
                     if bb is not None:
                         cutouts.append(_bbox_to_rect_poly(bb))
+                        cutout_plated.append(False)
                 else:
                     poly = _parse_pour_polygon(item, scale)
                     if poly is not None:
                         cutouts.append(poly)
+                        cutout_plated.append(False)
             elif isinstance(item, dict):
+                is_plated = bool(_first_present(item, ("plated", "is_plated", "isPlated"), False))
                 poly = _parse_pour_polygon(_first_present(item, ("polygon", "points", "outline")), scale)
                 if poly is not None:
                     cutouts.append(poly)
+                    cutout_plated.append(is_plated)
                     continue
                 if item.get("bbox") is not None:
                     bb = _parse_pour_bbox(item["bbox"], scale)
                     if bb is not None:
                         cutouts.append(_bbox_to_rect_poly(bb))
+                        cutout_plated.append(is_plated)
                         continue
                 if item.get("width") is not None and item.get("height") is not None:
                     cx = _to_float(_first_present(item, ("x", "cx", "centerX"))) * scale
@@ -591,6 +671,7 @@ def parse_board_geometry(raw: dict[str, Any], scale: float = 1.0) -> BoardGeomet
                     hh = _to_float(_first_present(item, ("height", "h"))) * scale * 0.5
                     if hw > 0 and hh > 0:
                         cutouts.append(((cx - hw, cy - hh), (cx + hw, cy - hh), (cx + hw, cy + hh), (cx - hw, cy + hh)))
+                        cutout_plated.append(is_plated)
                         continue
                 dia = _first_present(item, ("diameter", "d"))
                 rad = _first_present(item, ("radius", "r"))
@@ -606,9 +687,11 @@ def parse_board_geometry(raw: dict[str, Any], scale: float = 1.0) -> BoardGeomet
                         for k in range(16)
                     )
                     cutouts.append(pts)
+                    cutout_plated.append(is_plated)
 
     return BoardGeometry(
         outline_polygon=outline_poly,
         outline_bbox=outline_bbox,
         cutouts=tuple(cutouts),
+        cutout_plated=tuple(cutout_plated),
     )

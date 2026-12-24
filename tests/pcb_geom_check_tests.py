@@ -344,10 +344,10 @@ class PcbGeomCheckTests(unittest.TestCase):
             "units": "mm",
             "diffPairs": [{"name": "USB_HS", "positiveNet": "USB_DP", "negativeNet": "USB_DM", "spacing_mm": 0.15}],
             "pads": [
-                _pad("p_dp1", "USB_DP", 1, 0, 0),
-                _pad("p_dm1", "USB_DM", 1, 0, -d),
-                _pad("p_dp2", "USB_DP", 1, 10, 5.5),
-                _pad("p_dm2", "USB_DM", 1, 10 + d, 5.5),
+                _pad("p_dp1", "USB_DP", 1, 0, 0, 0.15, 0.15),
+                _pad("p_dm1", "USB_DM", 1, 0, -d, 0.15, 0.15),
+                _pad("p_dp2", "USB_DP", 1, 10, 5.5, 0.15, 0.15),
+                _pad("p_dm2", "USB_DM", 1, 10 + d, 5.5, 0.15, 0.15),
                 _pad("p_pwr", "+5V", 1, 0, 10, 0.5, 0.5),
             ],
             "tracks": [
@@ -2623,6 +2623,279 @@ class PlacementAndMechanicalHardGateTests(unittest.TestCase):
         r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("component_body_collision",)))
         self.assertEqual(r["summary"]["by_check"]["component_body_collision"]["ERROR"], 0)
         self.assertEqual(r["summary"]["by_check"]["component_body_collision"]["WARN"], 0)
+
+    # ------------------------------------------------------------------
+    # New P0/P1 Routing, DFM, HDI, QFN, Crystal & Power Hard Gates
+    # ------------------------------------------------------------------
+    def test_trace_to_trace_pad_clearance_and_exemptions(self):
+        board = {
+            "units": "mm",
+            "layer_count": 4,
+            "tracks": [
+                # Too narrow (< 0.09 mm on 4L)
+                _seg("w1", "SIG_NARROW", "Top", 0, 0, 5, 0, 0.07),
+                # Foreign trace-to-trace violation: gap = 0.18 - 0.12 = 0.06 < 0.09
+                _seg("t1", "NET_A", "Top", 10, 0, 15, 0, 0.12),
+                _seg("t2", "NET_B", "Top", 10, 0.18, 15, 0.18, 0.12),
+                # Clean trace-to-trace: gap = 0.25 - 0.12 = 0.13 >= 0.09
+                _seg("t3", "NET_C", "Top", 20, 0, 25, 0, 0.12),
+                _seg("t4", "NET_D", "Top", 20, 0.25, 25, 0.25, 0.12),
+            ],
+            "pads": [
+                # Same-comp fine-pitch IC (pitch 0.50 < 0.55, gap 0.12 >= 0.10 hard short) -> exempt
+                {"id": "ic1", "net": "PA0", "layer": "Top", "x": 30.0, "y": 0.0, "width": 0.38, "height": 0.8, "comp": "U1", "num": "1"},
+                {"id": "ic2", "net": "PA1", "layer": "Top", "x": 30.5, "y": 0.0, "width": 0.38, "height": 0.8, "comp": "U1", "num": "2"},
+                # Cross-comp SMD pad-to-pad gap 0.10 < 0.15 -> ERROR
+                {"id": "c1", "net": "X1", "layer": "Top", "x": 40.0, "y": 0.0, "width": 0.5, "height": 0.5, "comp": "R1", "num": "1"},
+                {"id": "c2", "net": "X2", "layer": "Top", "x": 40.6, "y": 0.0, "width": 0.5, "height": 0.5, "comp": "R2", "num": "1"},
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("trace_to_trace_pad_clearance",)))
+        kinds = [f["details"]["kind"] for f in r["findings"]]
+        self.assertIn("min_trace_width", kinds)
+        self.assertIn("trace_to_trace", kinds)
+        self.assertIn("smd_pad_to_pad", kinds)
+        self.assertEqual(len([k for k in kinds if k == "smd_pad_to_pad"]), 1)
+
+    def test_solder_mask_bridge_web(self):
+        # Silent skip when solder_mask_expansion is absent
+        r_skip = gc.run_audit(
+            {"units": "mm", "pads": [_pad("p1", "A", "Top", 0, 0, 0.5, 0.5), _pad("p2", "B", "Top", 0.65, 0, 0.5, 0.5)]},
+            gc.CheckConfig(enabled_checks=("solder_mask_bridge_web",)),
+        )
+        self.assertEqual(len(r_skip["findings"]), 0)
+
+        # Violation: edge_gap = 0.20, exp = 0.06 each -> web = 0.08 < 0.10 (green) / 0.13 (black)
+        board = {
+            "units": "mm",
+            "solder_mask_color": "black",
+            "pads": [
+                {"id": "p1", "net": "A", "layer": "Top", "x": 0.0, "y": 0.0, "width": 0.5, "height": 0.5, "solder_mask_expansion": 0.06},
+                {"id": "p2", "net": "B", "layer": "Top", "x": 0.70, "y": 0.0, "width": 0.5, "height": 0.5, "solder_mask_expansion": 0.06},
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("solder_mask_bridge_web",)))
+        self.assertEqual(len(r["findings"]), 1)
+        self.assertEqual(r["findings"][0]["details"]["min_web_mm"], 0.13)
+
+    def test_qfn_stencil_window_pane(self):
+        # Silent skip when absent
+        r_skip = gc.run_audit(
+            {"units": "mm", "pads": [{"id": "ep", "net": "GND", "layer": "Top", "x": 0, "y": 0, "width": 3.0, "height": 3.0, "comp": "U1"}]},
+            gc.CheckConfig(enabled_checks=("qfn_stencil_window_pane",)),
+        )
+        self.assertEqual(len(r_skip["findings"]), 0)
+
+        # Unsegmented 1:1 opening -> ERROR on 9 mm^2 pad
+        board_bad = {
+            "units": "mm",
+            "pads": [{
+                "id": "ep", "net": "GND", "layer": "Top", "x": 0, "y": 0, "width": 3.0, "height": 3.0, "comp": "U1",
+                "paste_apertures": [{"x": 0, "y": 0, "w": 2.9, "h": 2.9}],
+            }],
+        }
+        r_bad = gc.run_audit(board_bad, gc.CheckConfig(enabled_checks=("qfn_stencil_window_pane",)))
+        self.assertEqual(r_bad["summary"]["by_check"]["qfn_stencil_window_pane"]["ERROR"], 1)
+
+        # Clean 2x2 window-pane grid (~64% coverage, 0.4 mm web)
+        board_ok = {
+            "units": "mm",
+            "pads": [{
+                "id": "ep", "net": "GND", "layer": "Top", "x": 0, "y": 0, "width": 3.0, "height": 3.0, "comp": "U1",
+                "paste_apertures": [
+                    {"x": -0.8, "y": -0.8, "w": 1.2, "h": 1.2},
+                    {"x": 0.8, "y": -0.8, "w": 1.2, "h": 1.2},
+                    {"x": -0.8, "y": 0.8, "w": 1.2, "h": 1.2},
+                    {"x": 0.8, "y": 0.8, "w": 1.2, "h": 1.2},
+                ],
+            }],
+        }
+        r_ok = gc.run_audit(board_ok, gc.CheckConfig(enabled_checks=("qfn_stencil_window_pane",)))
+        self.assertEqual(len(r_ok["findings"]), 0)
+
+    def test_drill_to_copper_and_hole_to_hole(self):
+        board = {
+            "units": "mm",
+            "vias": [
+                _via("v1", "GND", 0.0, 0.0, d=0.5, hole=0.3),
+                _via("v2", "GND", 0.4, 0.0, d=0.5, hole=0.3),  # same-net wall gap 0.10 < 0.20 -> ERROR
+            ],
+            "tracks": [
+                _seg("s1", "SIG1", "Top", 0.0, 0.35, 5.0, 0.35, 0.15),  # gap = 0.35 - 0.15 - 0.075 = 0.125 < 0.20
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("drill_to_copper_and_hole_to_hole",)))
+        kinds = [f["details"]["kind"] for f in r["findings"]]
+        self.assertIn("hole_to_hole", kinds)
+        self.assertIn("drill_to_copper", kinds)
+
+    def test_bga_vip_pofv_exemption_and_microvia(self):
+        board = {
+            "units": "mm",
+            "components": [{"ref": "U1", "package": "BGA-100", "x": 0, "y": 0, "width": 5, "height": 5}],
+            "pads": [
+                {"id": "p1", "net": "NET1", "layer": "Top", "x": 0, "y": 0, "width": 0.3, "height": 0.3, "comp": "U1", "num": "A1"},
+                {"id": "p2", "net": "NET2", "layer": "Top", "x": 2, "y": 0, "width": 0.3, "height": 0.3, "comp": "U1", "num": "A2"},
+            ],
+            "vias": [
+                # POFV exempts drill_in_pad ERROR -> INFO
+                _via("v_pofv", "NET1", 0, 0, d=0.25, hole=0.10, via_fill="pofv"),
+                # No POFV -> ERROR in bga_vip_without_pofv_and_microvia
+                _via("v_nopofv", "NET2", 2, 0, d=0.25, hole=0.10),
+                # Microvia with drill > 0.10 and aspect ratio > 0.75 (0.10 / 0.12 = 0.83)
+                _via("v_uv", "NET3", 5, 0, d=0.25, hole=0.12, viaType="microvia"),
+            ],
+            "stackup": {"dielectric_mm": 0.10},
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("via_pad_clearance", "bga_vip_without_pofv_and_microvia")))
+        vpc = [f for f in r["findings"] if f["check"] == "via_pad_clearance" and f["net"] == "NET1"]
+        self.assertTrue(any(f["severity"] == "INFO" and f["details"]["kind"] == "drill_in_pad_pofv" for f in vpc))
+        bga_kinds = [f["details"]["kind"] for f in r["findings"] if f["check"] == "bga_vip_without_pofv_and_microvia"]
+        self.assertIn("bga_vip_without_pofv", bga_kinds)
+        self.assertIn("microvia_drill_limit", bga_kinds)
+        self.assertIn("microvia_aspect_ratio", bga_kinds)
+
+    def test_qfn_thermal_via_pitch_tenting_and_density(self):
+        board = {
+            "units": "mm",
+            "pads": [
+                {"id": "ep_empty", "net": "GND", "layer": "Top", "x": 0, "y": 0, "width": 3.0, "height": 3.0, "comp": "U1"},
+                {"id": "ep_bad", "net": "GND", "layer": "Top", "x": 10, "y": 0, "width": 3.0, "height": 3.0, "comp": "U2"},
+                # Mechanical shield lug should be excluded
+                {"id": "lug", "net": "GND", "layer": "Top", "x": 20, "y": 0, "width": 3.0, "height": 3.0, "comp": "SHD1"},
+            ],
+            "vias": [
+                _via("tv1", "GND", 9.8, 0, d=0.45, hole=0.25, tented=True),
+                _via("tv2", "GND", 10.2, 0, d=0.45, hole=0.25, tented=False),  # pitch 0.40 < 0.65
+            ],
+            "pours": [
+                {"id": "gnd_in", "net": "GND", "layer": "Bottom", "bbox": [8, -2, 12, 2], "connect_mode": "spoke"},
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("thermal_via_array_density", "qfn_thermal_via_pitch_and_tenting")))
+        dens = [f for f in r["findings"] if f["check"] == "thermal_via_array_density"]
+        self.assertEqual(len(dens), 1)
+        self.assertEqual(dens[0]["details"]["pad_id"], "ep_empty")
+        qfn_kinds = [f["details"]["kind"] for f in r["findings"] if f["check"] == "qfn_thermal_via_pitch_and_tenting"]
+        self.assertIn("thermal_via_pitch", qfn_kinds)
+        self.assertIn("thermal_via_tented_no_pofv", qfn_kinds)
+        self.assertIn("thermal_plane_spoke_connect", qfn_kinds)
+
+    def test_via_dfm_limits_pth_and_plugged_drill(self):
+        board = {
+            "units": "mm",
+            "layer_count": 2,
+            "pads": [
+                {"id": "pth1", "net": "VIN", "layer": "Multi", "x": 0, "y": 0, "width": 1.2, "height": 1.2, "holeDiameter": 1.0},  # AR = 0.10 < 0.18
+            ],
+            "vias": [
+                _via("vp", "GND", 5, 0, d=0.9, hole=0.6, plugged=True),  # > 0.50 plugged drill
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("via_dfm_limits",)))
+        metrics = [f["details"]["metric"] for f in r["findings"]]
+        self.assertIn("pth_annular_ring", metrics)
+        self.assertIn("plugged_via_drill", metrics)
+
+    def test_crystal_layout_symmetry_keepout_and_side(self):
+        board = {
+            "units": "mm",
+            "components": [
+                {"ref": "Y1", "side": "top", "x": 5, "y": 5, "width": 4, "height": 4},
+                {"ref": "C1", "side": "bottom", "x": 8, "y": 5, "width": 1, "height": 0.5},
+            ],
+            "pads": [
+                {"id": "yp1", "net": "XTAL_IN", "layer": "Top", "x": 4, "y": 5, "width": 0.5, "height": 0.5, "comp": "Y1", "num": "1"},
+                {"id": "c1p1", "net": "XTAL_IN", "layer": "Bottom", "x": 8, "y": 5, "width": 0.5, "height": 0.5, "comp": "C1", "num": "1"},
+            ],
+            "tracks": [
+                _seg("x1", "XTAL_IN", "Top", 4, 5, 6, 5, 0.15),      # 2 mm
+                _seg("x2", "XTAL_OUT", "Bottom", 4, 6, 9, 6, 0.15),  # 5 mm (|dL| = 3.0 > 2.0, diff layer)
+                _seg("sw1", "SW1", "Inner1", 3, 5, 7, 5, 0.3),       # Aggressor under Y1 keepout
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("crystal_layout_check",)))
+        kinds = [f["details"]["kind"] for f in r["findings"]]
+        self.assertIn("crystal_pair_length_mismatch", kinds)
+        self.assertIn("crystal_pair_layer_mismatch", kinds)
+        self.assertIn("crystal_keepout_violation", kinds)
+        self.assertIn("crystal_load_cap_opposite_side", kinds)
+
+    def test_sw_bst_pour_area_and_test_point(self):
+        board = {
+            "units": "mm",
+            "pours": [{"id": "sw_p", "net": "SW1", "layer": "Top", "bbox": [0, 0, 6, 6]}],  # 36 mm^2 > 25
+            "pads": [{"id": "tp1", "net": "SW1", "layer": "Top", "x": 1, "y": 1, "width": 0.8, "height": 0.8, "comp": "TP1", "is_test_pad": True}],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("sw_bst_via_check",)))
+        kinds = [f["details"]["kind"] for f in r["findings"]]
+        self.assertIn("sw_pour_area_excessive", kinds)
+        self.assertIn("sw_test_point_attached", kinds)
+
+    def test_power_via_and_trace_ampacity(self):
+        # Silent skip when rail_currents_a absent
+        r_skip = gc.run_audit(
+            {"units": "mm", "tracks": [_seg("p1", "VBUS", "Top", 0, 0, 5, 0, 0.2)]},
+            gc.CheckConfig(enabled_checks=("power_via_ampacity_count", "power_trace_ampacity_ipc2152")),
+        )
+        self.assertEqual(len(r_skip["findings"]), 0)
+
+        board = {
+            "units": "mm",
+            "copper_weight_oz": 1.0,
+            "rail_currents_a": {"VBUS": 3.0},
+            "tracks": [
+                _seg("p1", "VBUS", "Top", 0, 0, 5, 0, 0.5),     # needs 1.14 mm
+                _seg("p2", "VBUS", "Bottom", 5, 0, 10, 0, 1.5),
+            ],
+            "vias": [_via("v1", "VBUS", 5, 0, d=0.5, hole=0.3)],  # needs 15 vias, has 1 -> ERROR
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("power_via_ampacity_count", "power_trace_ampacity_ipc2152")))
+        self.assertEqual(r["summary"]["by_check"]["power_via_ampacity_count"]["ERROR"], 1)
+        self.assertEqual(r["summary"]["by_check"]["power_trace_ampacity_ipc2152"]["ERROR"], 1)
+
+    def test_trace_to_board_edge_and_slot_clearance(self):
+        board = {
+            "units": "mm",
+            "board_outline": [[0, 0], [20, 0], [20, 20], [0, 20]],
+            "cutouts": [
+                {"polygon": [[8, 8], [12, 8], [12, 12], [8, 12]], "plated": False},
+                {"polygon": [[14, 14], [16, 14], [16, 16], [14, 16]], "plated": True},
+            ],
+            "tracks": [
+                _seg("e1", "SIG1", "Top", 0.2, 2, 0.2, 6, 0.15),   # edge gap 0.125 < 0.25 -> ERROR
+                _seg("s1", "SIG2", "Top", 7.85, 9, 7.85, 11, 0.15),  # slot gap 0.075 < 0.20 -> ERROR
+                _seg("p1", "SIG3", "Top", 13.9, 14, 13.9, 16, 0.15),  # plated cutout -> exempt
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("trace_to_board_edge_and_slot_clearance",)))
+        kinds = [f["details"]["kind"] for f in r["findings"]]
+        self.assertEqual(kinds.count("trace_to_board_edge"), 1)
+        self.assertEqual(kinds.count("trace_to_cutout"), 1)
+
+    def test_pad_entry_thermal_symmetry_and_ground_tie(self):
+        board = {
+            "units": "mm",
+            "components": [{"ref": "R1", "package": "0402", "side": "top", "x": 0, "y": 0, "width": 1.0, "height": 0.5}],
+            "pads": [
+                {"id": "r1_1", "net": "SIG", "layer": "Top", "x": -0.45, "y": 0, "width": 0.5, "height": 0.5, "comp": "R1", "num": "1"},
+                {"id": "r1_2", "net": "AGND", "layer": "Top", "x": 0.45, "y": 0, "width": 0.5, "height": 0.5, "comp": "R1", "num": "2"},
+            ],
+            "tracks": [
+                _seg("ra", "SIG", "Top", -2, 0, -0.45, 0, 0.15),
+                _seg("rb", "AGND", "Top", 0.45, 0, 2, 0, 0.50),  # ratio 3.33x > 2.0 -> WARN
+            ],
+            "vias": [
+                # Two separated AGND/PGND tie points (> 2.0 mm apart)
+                _via("va1", "AGND", 10, 0, d=0.5, hole=0.3),
+                _via("vp1", "PGND", 10.1, 0, d=0.5, hole=0.3),
+                _via("va2", "AGND", 20, 0, d=0.5, hole=0.3),
+                _via("vp2", "PGND", 20.1, 0, d=0.5, hole=0.3),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("pad_entry_thermal_symmetry", "agnd_pgnd_single_point_tie")))
+        self.assertEqual(r["summary"]["by_check"]["pad_entry_thermal_symmetry"]["WARN"], 1)
+        self.assertEqual(r["summary"]["by_check"]["agnd_pgnd_single_point_tie"]["WARN"], 1)
 
 
 import math  # noqa: E402

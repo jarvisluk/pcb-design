@@ -12,6 +12,12 @@ from typing import Any
 
 import _audit_output
 
+from .checks_dfm import (
+    _detect_layer_count,
+    check_qfn_stencil_window_pane,
+    check_solder_mask_bridge_web,
+    check_trace_to_trace_pad_clearance,
+)
 from .checks_diff_pair import (
     check_diff_pair_length_limit,
     check_diff_pair_skew,
@@ -20,7 +26,10 @@ from .checks_diff_pair import (
     check_high_speed_short_via_bridge,
     check_meander_in_via_crossing_zone,
 )
-from .checks_mechanical import check_mounting_hole_screw_head_clearance
+from .checks_mechanical import (
+    check_mounting_hole_screw_head_clearance,
+    check_trace_to_board_edge_and_slot_clearance,
+)
 from .checks_placement import (
     check_board_outline_overhang,
     check_component_body_collision,
@@ -30,28 +39,38 @@ from .checks_placement import (
     check_th_opposite_side_clearance,
 )
 from .checks_topology import (
+    check_agnd_pgnd_single_point_tie,
     check_bad_angles,
     check_closed_loops,
     check_dangling_trace_stub,
     check_micro_segment_staircase,
     check_narrow_serpentine,
+    check_pad_entry_thermal_symmetry,
     check_same_net_overlap,
     check_same_net_trace_in_pour,
     check_staircase_routing,
 )
 from .checks_via_special import (
+    check_bga_vip_without_pofv_and_microvia,
     check_close_redundant_vias,
     check_crystal_layout,
     check_diff_pair_via_asymmetry,
+    check_drill_to_copper_and_hole_to_hole,
     check_gnd_stitching_via_distance,
     check_power_plane_via_transition,
+    check_power_via_ampacity_count,
+    check_qfn_thermal_via_pitch_and_tenting,
     check_signal_via_count_limit,
     check_single_layer_via_stub,
     check_sw_bst_vias,
+    check_thermal_via_array_density,
     check_via_dfm_limits,
     check_via_pad_clearance,
 )
-from .checks_width import check_trace_width_uniformity
+from .checks_width import (
+    check_power_trace_ampacity_ipc2152,
+    check_trace_width_uniformity,
+)
 from .models import ALL_CHECKS, CHECK_GROUPS, CheckConfig, FAB_PRESETS, Finding, MIL_TO_MM, Pad, Segment, Via
 from .nets import _apply_manifest_exemptions, _apply_manifest_to_config, load_rules_manifest
 from .parsing import _parse_via_count_limits_json, parse_board, parse_board_geometry, parse_components, parse_pours
@@ -164,12 +183,37 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
         findings.extend(check_diff_pair_length_limit(segments_by_net, diff_pairs, cfg))
     if "via_pad_clearance" in enabled:
         findings.extend(check_via_pad_clearance(vias, pads, cfg))
+    layer_count = _detect_layer_count(raw, segments, pads, pours)
     if "via_dfm_limits" in enabled:
-        findings.extend(check_via_dfm_limits(vias, pads_by_net, cfg))
+        findings.extend(check_via_dfm_limits(vias, pads_by_net, cfg, all_pads=pads, layer_count=layer_count))
     if "crystal_layout_check" in enabled:
-        findings.extend(check_crystal_layout(segments_by_net, vias_by_net, cfg))
+        findings.extend(check_crystal_layout(segments_by_net, vias_by_net, cfg, pads=pads, components=components, pours=pours))
     if "sw_bst_via_check" in enabled:
-        findings.extend(check_sw_bst_vias(segments_by_net, vias_by_net))
+        findings.extend(check_sw_bst_vias(segments_by_net, vias_by_net, pours=pours, pads=pads, raw=raw, config=cfg))
+    if "trace_to_trace_pad_clearance" in enabled:
+        findings.extend(check_trace_to_trace_pad_clearance(segments, pads, components, raw, cfg, pours=pours))
+    if "solder_mask_bridge_web" in enabled:
+        findings.extend(check_solder_mask_bridge_web(pads, components, raw, cfg))
+    if "qfn_stencil_window_pane" in enabled:
+        findings.extend(check_qfn_stencil_window_pane(pads, components, cfg))
+    if "drill_to_copper_and_hole_to_hole" in enabled:
+        findings.extend(check_drill_to_copper_and_hole_to_hole(vias, pads, segments, cfg))
+    if "bga_vip_without_pofv_and_microvia" in enabled:
+        findings.extend(check_bga_vip_without_pofv_and_microvia(vias, pads, segments, components, raw, cfg))
+    if "qfn_thermal_via_pitch_and_tenting" in enabled:
+        findings.extend(check_qfn_thermal_via_pitch_and_tenting(vias, pads, pours, components, cfg))
+    if "thermal_via_array_density" in enabled:
+        findings.extend(check_thermal_via_array_density(vias, pads, components, cfg))
+    if "power_via_ampacity_count" in enabled:
+        findings.extend(check_power_via_ampacity_count(vias_by_net, segments_by_net, raw, cfg))
+    if "power_trace_ampacity_ipc2152" in enabled:
+        findings.extend(check_power_trace_ampacity_ipc2152(segments_by_net, pads_by_net, pours, raw, cfg))
+    if "trace_to_board_edge_and_slot_clearance" in enabled:
+        findings.extend(check_trace_to_board_edge_and_slot_clearance(segments, vias, pads, pours, board_geom, cfg))
+    if "pad_entry_thermal_symmetry" in enabled:
+        findings.extend(check_pad_entry_thermal_symmetry(segments_by_net, pads, pours, components, cfg))
+    if "agnd_pgnd_single_point_tie" in enabled:
+        findings.extend(check_agnd_pgnd_single_point_tie(segments_by_net, vias_by_net, pads, pours, cfg))
     if "same_net_overlap" in enabled:
         findings.extend(check_same_net_overlap(segments_by_net, cfg))
     mounting_hole_count = 0
@@ -358,6 +402,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--annular-ring-tol-mm", type=float, default=0.002, help="Rounding tolerance for annular ring check in mm (default 0.002 mm to avoid false ERRORs on imperial-to-metric rounding)")
     p.add_argument("--max-thermal-via-drill-mm", type=float, default=0.30, help="Max thermal-pad via drill before WARN (default 0.30 mm)")
     p.add_argument("--crystal-max-len-mm", type=float, default=8.0, help="Max passive crystal net length before WARN (default 8.0 mm)")
+    p.add_argument("--max-sw-area-mm2", type=float, default=25.0, help="Max SW/LX pour area in mm^2 before WARN (default 25.0 mm^2)")
     p.add_argument("--screw-head-pad-clearance-mm", type=float, default=0.50, help="Min clearance from tightened screw head/washer outer edge to exposed pads/bodies in mm (default 0.50 mm)")
     p.add_argument("--screw-head-trace-clearance-mm", type=float, default=0.30, help="Min clearance from tightened screw head/washer outer edge to outer-layer traces in mm (default 0.30 mm)")
     p.add_argument("--screw-include-washer", action="store_true", help="Use ISO 7089 / DIN 125 flat-washer outer diameter instead of bare pan-head diameter")
@@ -615,6 +660,7 @@ def main(argv: list[str] | None = None) -> int:
         annular_ring_tol_mm=args.annular_ring_tol_mm,
         max_thermal_via_drill_mm=args.max_thermal_via_drill_mm,
         crystal_max_len_mm=args.crystal_max_len_mm,
+        max_sw_area_mm2=args.max_sw_area_mm2,
         screw_head_pad_clearance_mm=args.screw_head_pad_clearance_mm,
         screw_head_trace_clearance_mm=args.screw_head_trace_clearance_mm,
         screw_include_washer=args.screw_include_washer,

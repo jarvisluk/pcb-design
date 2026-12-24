@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import math
+import re
 from collections import defaultdict
 from typing import Any
 
@@ -21,7 +22,7 @@ from .geometry import (
     _split_t_junctions,
     _weighted_median_width,
 )
-from .models import CheckConfig, DiffPair, EPS, Finding, MIL_TO_MM, Pad, Pour, RF_ANTENNA_STUB_EXEMPT_RE, Segment, Via
+from .models import CheckConfig, Component, DiffPair, EPS, Finding, MIL_TO_MM, Pad, Pour, RF_ANTENNA_STUB_EXEMPT_RE, Segment, Via
 from .nets import _manifest_net_classes, is_gnd_net, is_high_speed_or_rf, is_power_net
 
 
@@ -940,6 +941,16 @@ def check_bad_angles(
                         a2 = math.atan2(u2y, u2x)
                         diff = math.degrees((a2 - a1) % (2.0 * math.pi))
                         if diff < 90.0 - tol and diff > 1.0:
+                            # Exempt <= 0.8 mm pad/via teardrops at T/X junctions
+                            min_leg = min(s1.length, s2.length)
+                            if (
+                                min_leg <= config.teardrop_max_len_mm + EPS
+                                and (
+                                    _pt_near_pad(nx, ny, layer, net_pads, config.teardrop_max_len_mm)
+                                    or _pt_near_any_via(nx, ny, net_vias, config.teardrop_max_len_mm)
+                                )
+                            ):
+                                continue
                             vertex_flagged_seg_ids.update((s1.seg_id, s2.seg_id))
                             findings.append(
                                 Finding(
@@ -2799,3 +2810,178 @@ def check_same_net_trace_in_pour(
             )
 
     return findings
+
+
+_SMALL_PASSIVE_REF_RE = re.compile(r"^(?:R|C|L|FB)\d+$", re.IGNORECASE)
+_SMALL_PASSIVE_PKG_RE = re.compile(r"(?:0201|0402|R0201|R0402|C0201|C0402|L0201|L0402)", re.IGNORECASE)
+_NAMED_GND_DOMAIN_RE = re.compile(r"^(?:A|D|P|S|CHASSIS|EARTH)?_?GND\d*$", re.IGNORECASE)
+
+
+def check_pad_entry_thermal_symmetry(
+    segments_by_net: dict[str, list[Segment]],
+    pads: list[Pad],
+    pours: list[Pour],
+    components: list[Component],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Flag severe pad-entry trace width ratio > 2.0x on 2-pin 0201/0402 passives (tombstoning risk)."""
+    comp_by_ref = {c.ref: c for c in components}
+    pads_by_comp: dict[str, list[Pad]] = defaultdict(list)
+    for p in pads:
+        if p.comp and not p.is_through_hole:
+            pads_by_comp[p.comp].append(p)
+
+    pours_by_net: dict[str, list[Pour]] = defaultdict(list)
+    for pr in pours:
+        pours_by_net[pr.net].append(pr)
+
+    findings: list[Finding] = []
+    for ref, cpads in sorted(pads_by_comp.items()):
+        if len(cpads) != 2:
+            continue
+        if not _SMALL_PASSIVE_REF_RE.match(ref.strip()):
+            continue
+        comp = comp_by_ref.get(ref)
+        pkg = comp.package if comp is not None else ""
+        is_small = bool(pkg and _SMALL_PASSIVE_PKG_RE.search(pkg))
+        if not is_small:
+            # Fallback heuristic: both pads small and close together (0201/0402)
+            p1, p2 = cpads
+            cc_dist = math.hypot(p1.x - p2.x, p1.y - p2.y)
+            max_pdim = max(p1.width, p1.height, p2.width, p2.height)
+            if cc_dist <= 1.2 and max_pdim <= 0.85:
+                is_small = True
+        if not is_small:
+            continue
+
+        def _entry_width(p: Pad) -> float:
+            w = 0.0
+            net_segs = segments_by_net.get(p.net, [])
+            for s in net_segs:
+                if s.layer != p.layer or s.width <= 0:
+                    continue
+                if _pt_near_pad(s.sx, s.sy, p.layer, [p], 0.1) or _pt_near_pad(s.ex, s.ey, p.layer, [p], 0.1):
+                    w = max(w, s.width)
+            # Check direct pour without thermal relief
+            for pr in pours_by_net.get(p.net, []):
+                if pr.layer != p.layer:
+                    continue
+                if pr.connect_mode in ("spoke", "thermal_relief", "relief"):
+                    continue
+                if _pt_in_same_net_pour(p.x, p.y, p.layer, [pr], 0.05):
+                    w = max(w, max(p.width, p.height, 1.0))
+            return w
+
+        p1, p2 = cpads
+        w1 = _entry_width(p1)
+        w2 = _entry_width(p2)
+        if w1 <= 0 or w2 <= 0:
+            continue
+        ratio = max(w1, w2) / min(w1, w2)
+        if ratio > 2.0 + EPS:
+            findings.append(
+                Finding(
+                    check="pad_entry_thermal_symmetry",
+                    severity="WARN",
+                    net=f"{p1.net}/{p2.net}",
+                    layer=p1.layer,
+                    message=(
+                        f"Passive {ref} ({pkg or '0201/0402'}) has asymmetric pad-entry copper width "
+                        f"({w1:.3f} mm vs {w2:.3f} mm, ratio {ratio:.2f}x > 2.0x; tombstoning risk)"
+                    ),
+                    coords_mm=[_round_pt(0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y))],
+                    details={
+                        "comp": ref,
+                        "package": pkg,
+                        "pad1_width_mm": round(w1, 4),
+                        "pad2_width_mm": round(w2, 4),
+                        "ratio": round(ratio, 3),
+                    },
+                )
+            )
+    return findings
+
+
+def check_agnd_pgnd_single_point_tie(
+    segments_by_net: dict[str, list[Segment]],
+    vias_by_net: dict[str, list[Via]],
+    pads: list[Pad],
+    pours: list[Pour],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Warn if >= 2 distinct named ground domains (e.g. AGND/PGND) have > 1 separated tie point (> 2.0 mm)."""
+    all_nets = set(segments_by_net.keys()) | set(vias_by_net.keys()) | {p.net for p in pads if p.net} | {pr.net for pr in pours if pr.net}
+    gnd_domains = sorted(n for n in all_nets if _NAMED_GND_DOMAIN_RE.match(n.strip()))
+    if len(gnd_domains) < 2:
+        return []
+
+    tie_pts: list[tuple[float, float]] = []
+    # 1. Overlapping vias between different ground domains
+    for i in range(len(gnd_domains)):
+        n1 = gnd_domains[i]
+        vs1 = vias_by_net.get(n1, [])
+        for j in range(i + 1, len(gnd_domains)):
+            n2 = gnd_domains[j]
+            vs2 = vias_by_net.get(n2, [])
+            for v1 in vs1:
+                for v2 in vs2:
+                    if math.hypot(v1.x - v2.x, v1.y - v2.y) <= (v1.diameter + v2.diameter) * 0.5 + 0.05:
+                        tie_pts.append((0.5 * (v1.x + v2.x), 0.5 * (v1.y + v2.y)))
+
+    # 2. Same-layer touching/overlapping segments between different ground domains
+    for i in range(len(gnd_domains)):
+        n1 = gnd_domains[i]
+        ss1 = segments_by_net.get(n1, [])
+        for j in range(i + 1, len(gnd_domains)):
+            n2 = gnd_domains[j]
+            ss2 = segments_by_net.get(n2, [])
+            for s1 in ss1:
+                for s2 in ss2:
+                    if s1.layer != s2.layer:
+                        continue
+                    d = _seg_to_seg_dist(s1, s2)
+                    if d <= (s1.width + s2.width) * 0.5 + 0.05:
+                        tie_pts.append((0.25 * (s1.sx + s1.ex + s2.sx + s2.ex), 0.25 * (s1.sy + s1.ey + s2.sy + s2.ey)))
+
+    # 3. Overlapping pads between different ground domains
+    gnd_pads = [p for p in pads if p.net in gnd_domains]
+    for i in range(len(gnd_pads)):
+        p1 = gnd_pads[i]
+        for j in range(i + 1, len(gnd_pads)):
+            p2 = gnd_pads[j]
+            if p1.net == p2.net:
+                continue
+            if not (p1.is_through_hole or p2.is_through_hole) and p1.layer != p2.layer:
+                continue
+            if math.hypot(p1.x - p2.x, p1.y - p2.y) <= max(p1.width, p1.height, p2.width, p2.height) * 0.5 + 0.1:
+                tie_pts.append((0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y)))
+
+    if len(tie_pts) < 2:
+        return []
+
+    # Cluster tie points separated by <= 2.0 mm
+    clusters: list[tuple[float, float]] = []
+    for tx, ty in tie_pts:
+        if not any(math.hypot(tx - cx, ty - cy) <= 2.0 for cx, cy in clusters):
+            clusters.append((tx, ty))
+
+    if len(clusters) <= 1:
+        return []
+
+    return [
+        Finding(
+            check="agnd_pgnd_single_point_tie",
+            severity="WARN",
+            net="/".join(gnd_domains),
+            layer="ALL",
+            message=(
+                f"Multiple ground-domain tie points ({len(clusters)} clusters > 2.0 mm apart) "
+                f"between {', '.join(gnd_domains)} (keep single-point star tie)"
+            ),
+            coords_mm=[_round_pt(cx, cy) for cx, cy in clusters],
+            details={
+                "ground_domains": gnd_domains,
+                "tie_cluster_count": len(clusters),
+            },
+        )
+    ]

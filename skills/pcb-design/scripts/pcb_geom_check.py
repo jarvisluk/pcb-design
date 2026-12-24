@@ -12,6 +12,11 @@ standalone CLI entrypoint and backward-compatible Python API facade.
 
 from __future__ import annotations
 
+from _geom.checks_dfm import (
+    check_qfn_stencil_window_pane,
+    check_solder_mask_bridge_web,
+    check_trace_to_trace_pad_clearance,
+)
 from _geom.checks_diff_pair import (
     check_diff_pair_length_limit,
     check_diff_pair_skew,
@@ -19,30 +24,38 @@ from _geom.checks_diff_pair import (
 )
 from _geom.checks_mechanical import (
     check_mounting_hole_screw_head_clearance,
+    check_trace_to_board_edge_and_slot_clearance,
     parse_mounting_holes,
 )
 from _geom.checks_topology import (
+    check_agnd_pgnd_single_point_tie,
     check_bad_angles,
     check_closed_loops,
     check_dangling_trace_stub,
     check_micro_segment_staircase,
     check_narrow_serpentine,
+    check_pad_entry_thermal_symmetry,
     check_same_net_overlap,
     check_staircase_routing,
 )
 from _geom.checks_via_special import (
+    check_bga_vip_without_pofv_and_microvia,
     check_close_redundant_vias,
     check_crystal_layout,
     check_diff_pair_via_asymmetry,
+    check_drill_to_copper_and_hole_to_hole,
     check_gnd_stitching_via_distance,
     check_power_plane_via_transition,
+    check_power_via_ampacity_count,
+    check_qfn_thermal_via_pitch_and_tenting,
     check_signal_via_count_limit,
     check_single_layer_via_stub,
     check_sw_bst_vias,
+    check_thermal_via_array_density,
     check_via_dfm_limits,
     check_via_pad_clearance,
 )
-from _geom.checks_width import check_trace_width_uniformity
+from _geom.checks_width import check_power_trace_ampacity_ipc2152, check_trace_width_uniformity
 from _geom.cli import build_parser, format_text_report, main, run_audit
 from _geom.models import (
     ALL_CHECKS,

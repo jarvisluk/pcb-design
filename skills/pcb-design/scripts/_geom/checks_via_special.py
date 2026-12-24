@@ -7,9 +7,14 @@ import math
 import re
 from collections import defaultdict
 
+from typing import Any
+
+from .checks_dfm import _detect_bga_comps, _detect_layer_count, _is_exposed_thermal_pad
 from .geometry import (
     _circle_to_pad_edge_dist,
     _pad_aabb_half_extents,
+    _pad_local_coords,
+    _point_to_seg_dist,
     _pt_in_same_net_pour,
     _round_pt,
     _via_connected_pads,
@@ -18,10 +23,12 @@ from .geometry import (
 from .models import (
     CRYSTAL_NET_RE,
     CheckConfig,
+    Component,
     DEFAULT_DIFF_SKEW_RULES,
     DiffPair,
     EPS,
     Finding,
+    HIGH_SPEED_NET_RE,
     MIL_TO_MM,
     Pad,
     Pour,
@@ -580,7 +587,10 @@ def check_via_pad_clearance(
             drill_gap = _circle_to_pad_edge_dist(v.x, v.y, hr, p)
             pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else p.pad_id
             if drill_gap < 0.0:
-                if same_net and _is_test_pad_no_paste(p):
+                if same_net and v.via_fill == "pofv":
+                    sev = "INFO"
+                    kind = "drill_in_pad_pofv"
+                elif same_net and _is_test_pad_no_paste(p):
                     sev = "WARN"
                     kind = "drill_in_pad"
                 else:
@@ -623,6 +633,8 @@ def check_via_dfm_limits(
     vias: list[Via],
     pads_by_net: dict[str, list[Pad]],
     config: CheckConfig,
+    all_pads: list[Pad] | None = None,
+    layer_count: int = 2,
 ) -> list[Finding]:
     findings: list[Finding] = []
     for v in vias:
@@ -702,6 +714,23 @@ def check_via_dfm_limits(
                     )
                 )
         if (
+            v.plugged is True
+            and v.hole > 0.50 + EPS
+        ):
+            findings.append(
+                Finding(
+                    check="via_dfm_limits",
+                    severity="WARN",
+                    net=v.net,
+                    layer=v.layer_span,
+                    message=(
+                        f"Plugged via {v.via_id} drill {v.hole:.3f} mm > 0.50 mm max plugged drill"
+                    ),
+                    coords_mm=[_round_pt(v.x, v.y)],
+                    details={"metric": "plugged_via_drill", "via_id": v.via_id, "value_mm": round(v.hole, 4), "max_mm": 0.50},
+                )
+            )
+        if (
             v.hole > config.max_thermal_via_drill_mm + EPS
             and _via_on_thermal_pad(v, pads_by_net.get(v.net, []), config.thermal_pad_min_dim_mm)
         ):
@@ -719,22 +748,97 @@ def check_via_dfm_limits(
                     details={"metric": "thermal_via_drill", "via_id": v.via_id, "value_mm": round(v.hole, 4), "max_mm": config.max_thermal_via_drill_mm},
                 )
             )
+    # PTH component pad annular ring check
+    pth_min_ar = 0.15 if layer_count >= 4 else 0.18
+    pad_pool = all_pads if all_pads is not None else [p for plist in pads_by_net.values() for p in plist]
+    for p in pad_pool:
+        if not (p.is_through_hole and p.plated and p.hole_diameter > 0 and p.width > 0 and p.height > 0):
+            continue
+        pth_ar = 0.5 * (min(p.width, p.height) - p.hole_diameter)
+        if pth_ar + config.annular_ring_tol_mm < pth_min_ar:
+            pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else p.pad_id
+            findings.append(
+                Finding(
+                    check="via_dfm_limits",
+                    severity="ERROR",
+                    net=p.net,
+                    layer=p.layer,
+                    message=(
+                        f"PTH pad {pad_label} annular ring {pth_ar:.3f} mm < min {pth_min_ar:.2f} mm "
+                        f"({layer_count}-layer)"
+                    ),
+                    coords_mm=[_round_pt(p.x, p.y)],
+                    details={
+                        "metric": "pth_annular_ring",
+                        "pad_id": p.pad_id,
+                        "value_mm": round(pth_ar, 4),
+                        "min_mm": pth_min_ar,
+                        "layer_count": layer_count,
+                    },
+                )
+            )
     return findings
+
+
+def _crystal_pair_key(net: str) -> tuple[str, str] | None:
+    """Return (group_key, 'in'|'out') if net looks like a paired XIN/XOUT crystal net."""
+    u = net.upper().strip()
+    for suf_in, suf_out in (
+        ("_XIN", "_XOUT"),
+        ("_X_IN", "_X_OUT"),
+        ("_XTAL_IN", "_XTAL_OUT"),
+        ("_OSC_IN", "_OSC_OUT"),
+        ("_HSE_IN", "_HSE_OUT"),
+        ("_LSE_IN", "_LSE_OUT"),
+        ("_IN", "_OUT"),
+        ("XIN", "XOUT"),
+    ):
+        if u.endswith(suf_in):
+            return (u[: -len(suf_in)] or "XTAL", "in")
+        if u.endswith(suf_out):
+            return (u[: -len(suf_out)] or "XTAL", "out")
+    return None
+
+
+def _pour_area_mm2(pr: Pour) -> float:
+    if pr.polygon is not None and len(pr.polygon) >= 3:
+        n = len(pr.polygon)
+        area = 0.0
+        for i in range(n):
+            x1, y1 = pr.polygon[i]
+            x2, y2 = pr.polygon[(i + 1) % n]
+            area += x1 * y2 - x2 * y1
+        return abs(area) * 0.5
+    if pr.bbox is not None:
+        x0, y0, x1, y1 = pr.bbox
+        return abs(x1 - x0) * abs(y1 - y0)
+    return 0.0
+
+
+def _is_outer_layer(layer: str) -> bool:
+    return layer.strip().lower() in ("top", "bottom", "toplayer", "bottomlayer", "f.cu", "b.cu", "l1", "l2")
 
 
 def check_crystal_layout(
     segments_by_net: dict[str, list[Segment]],
     vias_by_net: dict[str, list[Via]],
     config: CheckConfig,
+    pads: list[Pad] | None = None,
+    components: list[Component] | None = None,
+    pours: list[Pour] | None = None,
 ) -> list[Finding]:
     findings: list[Finding] = []
     net_classes = _manifest_net_classes(config)
     all_nets = sorted(set(segments_by_net.keys()) | set(vias_by_net.keys()))
+    crystal_nets: list[str] = []
+    pair_map: dict[str, dict[str, tuple[str, float, set[str]]]] = defaultdict(dict)
+
     for net in all_nets:
         if is_gnd_net(net, net_classes.get("gnd")) or is_power_net(net, config.power_net_patterns, net_classes.get("signal")):
             continue
         if not CRYSTAL_NET_RE.search(net):
             continue
+        crystal_nets.append(net)
         net_vias = vias_by_net.get(net, [])
         if net_vias:
             findings.append(
@@ -764,15 +868,196 @@ def check_crystal_layout(
                     details={"kind": "crystal_length", "total_length_mm": round(total_len, 3), "limit_mm": config.crystal_max_len_mm},
                 )
             )
+        pk = _crystal_pair_key(net)
+        if pk is not None and net_segs:
+            grp, side = pk
+            pair_map[grp][side] = (net, total_len, {s.layer for s in net_segs})
+
+    # (a) Paired XIN/XOUT length symmetry & same-layer routing
+    for grp, sides in sorted(pair_map.items()):
+        if "in" not in sides or "out" not in sides:
+            continue
+        in_net, in_len, in_layers = sides["in"]
+        out_net, out_len, out_layers = sides["out"]
+        if abs(in_len - out_len) > 2.0 + EPS:
+            findings.append(
+                Finding(
+                    check="crystal_layout_check",
+                    severity="WARN",
+                    net=f"{in_net}/{out_net}",
+                    layer="ALL",
+                    message=(
+                        f"Crystal pair {in_net}/{out_net} length mismatch: "
+                        f"{in_len:.2f} mm vs {out_len:.2f} mm (|dL|={abs(in_len - out_len):.2f} mm > 2.0 mm)"
+                    ),
+                    details={
+                        "kind": "crystal_pair_length_mismatch",
+                        "in_net": in_net,
+                        "out_net": out_net,
+                        "in_length_mm": round(in_len, 3),
+                        "out_length_mm": round(out_len, 3),
+                    },
+                )
+            )
+        if in_layers and out_layers and not (in_layers & out_layers):
+            findings.append(
+                Finding(
+                    check="crystal_layout_check",
+                    severity="WARN",
+                    net=f"{in_net}/{out_net}",
+                    layer=f"{','.join(sorted(in_layers))}|{','.join(sorted(out_layers))}",
+                    message=(
+                        f"Crystal pair {in_net}/{out_net} routed on different layers: "
+                        f"{sorted(in_layers)} vs {sorted(out_layers)}"
+                    ),
+                    details={
+                        "kind": "crystal_pair_layer_mismatch",
+                        "in_net": in_net,
+                        "out_net": out_net,
+                        "in_layers": sorted(in_layers),
+                        "out_layers": sorted(out_layers),
+                    },
+                )
+            )
+
+    # (b) Adjacent-layer keepout beneath crystal component bbox / XIN-XOUT loop
+    crystal_net_set = set(crystal_nets)
+    comp_by_ref = {c.ref: c for c in (components or ())}
+    crystal_comps = [
+        c for c in (components or ())
+        if re.match(r"^(?:Y|XTAL|X)\d+$", c.ref.strip(), re.IGNORECASE)
+    ]
+    if crystal_net_set:
+        keepout_boxes: list[tuple[float, float, float, float, str, str]] = []  # x0, y0, x1, y1, crystal_layer, label
+        for cc in crystal_comps:
+            hw, hh = cc.width * 0.5, cc.height * 0.5
+            if hw > 0 and hh > 0:
+                c_layer = "Top" if cc.side == "top" else ("Bottom" if cc.side == "bottom" else "ALL")
+                keepout_boxes.append((cc.x - hw, cc.y - hh, cc.x + hw, cc.y + hh, c_layer, cc.ref))
+        if not keepout_boxes:
+            for cn in crystal_nets:
+                csegs = segments_by_net.get(cn, [])
+                if not csegs:
+                    continue
+                xs = [pt for s in csegs for pt in (s.sx, s.ex)]
+                ys = [pt for s in csegs for pt in (s.sy, s.ey)]
+                keepout_boxes.append((min(xs), min(ys), max(xs), max(ys), csegs[0].layer, cn))
+
+        seen_keepout: set[tuple[str, str, str]] = set()
+        for fnet, fsegs in sorted(segments_by_net.items()):
+            if fnet in crystal_net_set:
+                continue
+            if is_gnd_net(fnet, net_classes.get("gnd")):
+                continue
+            is_aggressor = bool(SW_BST_NET_RE.match(fnet.strip()) or HIGH_SPEED_NET_RE.search(fnet))
+            for s in fsegs:
+                sx0, sx1 = min(s.sx, s.ex), max(s.sx, s.ex)
+                sy0, sy1 = min(s.sy, s.ey), max(s.sy, s.ey)
+                for x0, y0, x1, y1, c_layer, label in keepout_boxes:
+                    if c_layer != "ALL" and s.layer == c_layer:
+                        continue
+                    if sx1 < x0 or sx0 > x1 or sy1 < y0 or sy0 > y1:
+                        continue
+                    key = (label, fnet, s.layer)
+                    if key in seen_keepout:
+                        continue
+                    seen_keepout.add(key)
+                    sev = "ERROR" if is_aggressor else "WARN"
+                    findings.append(
+                        Finding(
+                            check="crystal_layout_check",
+                            severity=sev,
+                            net=fnet,
+                            layer=s.layer,
+                            message=(
+                                f"Foreign {'aggressor ' if is_aggressor else ''}trace {s.seg_id} (net {fnet}) "
+                                f"runs under crystal keepout {label} on layer {s.layer}"
+                            ),
+                            coords_mm=[_round_pt(0.5 * (s.sx + s.ex), 0.5 * (s.sy + s.ey))],
+                            details={
+                                "kind": "crystal_keepout_violation",
+                                "crystal_label": label,
+                                "segment_id": s.seg_id,
+                                "is_aggressor": is_aggressor,
+                            },
+                        )
+                    )
+
+    # (c) Crystal and load capacitors on the same board side
+    if crystal_comps and pads:
+        for cc in crystal_comps:
+            if cc.side not in ("top", "bottom"):
+                continue
+            c_nets = {p.net for p in pads if p.comp == cc.ref and p.net and CRYSTAL_NET_RE.search(p.net)}
+            if not c_nets:
+                continue
+            for p in pads:
+                if not p.comp or p.comp == cc.ref or p.net not in c_nets:
+                    continue
+                if not re.match(r"^C\d+$", p.comp.strip(), re.IGNORECASE):
+                    continue
+                cap = comp_by_ref.get(p.comp)
+                if cap is None or cap.side not in ("top", "bottom"):
+                    continue
+                if cap.side != cc.side:
+                    findings.append(
+                        Finding(
+                            check="crystal_layout_check",
+                            severity="WARN",
+                            net=p.net,
+                            layer=f"{cc.side}|{cap.side}",
+                            message=(
+                                f"Crystal {cc.ref} ({cc.side}) and load cap {cap.ref} ({cap.side}) "
+                                f"are on opposite board sides"
+                            ),
+                            coords_mm=[_round_pt(cc.x, cc.y), _round_pt(cap.x, cap.y)],
+                            details={
+                                "kind": "crystal_load_cap_opposite_side",
+                                "crystal_ref": cc.ref,
+                                "cap_ref": cap.ref,
+                                "crystal_side": cc.side,
+                                "cap_side": cap.side,
+                            },
+                        )
+                    )
     return findings
 
 
 def check_sw_bst_vias(
     segments_by_net: dict[str, list[Segment]],
     vias_by_net: dict[str, list[Via]],
+    pours: list[Pour] | None = None,
+    pads: list[Pad] | None = None,
+    raw: dict[str, Any] | None = None,
+    config: CheckConfig | None = None,
 ) -> list[Finding]:
     findings: list[Finding] = []
-    all_nets = sorted(set(segments_by_net.keys()) | set(vias_by_net.keys()))
+    max_sw_area = config.max_sw_area_mm2 if config is not None else 25.0
+    sw_area_overrides: dict[str, float] = {}
+    if isinstance(raw, dict):
+        ps_list = raw.get("power_stages") or raw.get("powerStages") or []
+        if isinstance(ps_list, list):
+            for ps in ps_list:
+                if isinstance(ps, dict) and ps.get("max_sw_area_mm2") is not None:
+                    sw_net = str(ps.get("sw_net") or ps.get("net") or "").strip().upper()
+                    try:
+                        val = float(ps["max_sw_area_mm2"])
+                    except (TypeError, ValueError):
+                        continue
+                    if sw_net:
+                        sw_area_overrides[sw_net] = val
+                    else:
+                        max_sw_area = val
+
+    pours_by_net: dict[str, list[Pour]] = defaultdict(list)
+    for pr in pours or ():
+        pours_by_net[pr.net].append(pr)
+
+    pads_by_net: dict[str, list[Pad]] = defaultdict(list)
+    for p in pads or ():
+        pads_by_net[p.net].append(p)
+
+    all_nets = sorted(set(segments_by_net.keys()) | set(vias_by_net.keys()) | set(pours_by_net.keys()))
     for net in all_nets:
         if not SW_BST_NET_RE.match(net.strip()):
             continue
@@ -801,4 +1086,563 @@ def check_sw_bst_vias(
                     details={"kind": "sw_bst_multilayer", "layers": layers},
                 )
             )
+        # SW pour area check
+        net_pours = pours_by_net.get(net, [])
+        if net_pours:
+            total_area = sum(_pour_area_mm2(pr) for pr in net_pours)
+            limit = sw_area_overrides.get(net.upper().strip(), max_sw_area)
+            if total_area > limit + EPS:
+                findings.append(
+                    Finding(
+                        check="sw_bst_via_check",
+                        severity="WARN",
+                        net=net,
+                        layer=",".join(sorted({pr.layer for pr in net_pours})),
+                        message=(
+                            f"Switching node {net} pour area {total_area:.1f} mm² > "
+                            f"{limit:.1f} mm² limit (EMI antenna risk)"
+                        ),
+                        details={
+                            "kind": "sw_pour_area_excessive",
+                            "area_mm2": round(total_area, 2),
+                            "limit_mm2": limit,
+                        },
+                    )
+                )
+        # Non-Kelvin test-point pads attached to SW
+        for p in pads_by_net.get(net, []):
+            is_tp = p.is_test_pad or bool(p.comp and _TEST_PAD_REF_RE.match(p.comp.strip()))
+            if is_tp and "KELVIN" not in net.upper() and "SENSE" not in net.upper():
+                pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else p.pad_id
+                findings.append(
+                    Finding(
+                        check="sw_bst_via_check",
+                        severity="WARN",
+                        net=net,
+                        layer=p.layer,
+                        message=(
+                            f"Test point {pad_label} attached directly to noisy switching node {net}"
+                        ),
+                        coords_mm=[_round_pt(p.x, p.y)],
+                        details={"kind": "sw_test_point_attached", "pad_id": p.pad_id, "comp": p.comp},
+                    )
+                )
+    return findings
+
+
+def check_drill_to_copper_and_hole_to_hole(
+    vias: list[Via],
+    pads: list[Pad],
+    segments: list[Segment],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Check drill-to-foreign-track (>=0.20 mm via/NPTH, >=0.28 mm PTH) and hole-to-hole (>=0.20 mm)."""
+    findings: list[Finding] = []
+    # Collect all drilled holes: (x, y, drill_mm, net, kind, label)
+    holes: list[tuple[float, float, float, str, str, str]] = []
+    for v in vias:
+        if v.hole > 0:
+            holes.append((v.x, v.y, v.hole, v.net, "via", v.via_id))
+    for p in pads:
+        if p.is_through_hole and p.hole_diameter > 0:
+            kind = "pth" if p.plated else "npth"
+            label = f"{p.comp}.{p.num}" if (p.comp and p.num) else p.pad_id
+            holes.append((p.x, p.y, p.hole_diameter, p.net, kind, label))
+
+    if not holes:
+        return []
+
+    cell = 1.0
+    # 1. Hole-to-hole (wall-to-wall >= 0.20 mm for BOTH foreign and same-net)
+    min_h2h = 0.20
+    hgrid: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for idx, (hx, hy, hd, _, _, _) in enumerate(holes):
+        reach = hd * 0.5 + min_h2h + 0.1
+        x0 = int(math.floor((hx - reach) / cell))
+        x1 = int(math.floor((hx + reach) / cell))
+        y0 = int(math.floor((hy - reach) / cell))
+        y1 = int(math.floor((hy + reach) / cell))
+        for gx in range(x0, x1 + 1):
+            for gy in range(y0, y1 + 1):
+                hgrid[(gx, gy)].append(idx)
+
+    seen_hh: set[tuple[int, int]] = set()
+    for bucket in hgrid.values():
+        bn = len(bucket)
+        if bn < 2:
+            continue
+        for bi in range(bn):
+            i = bucket[bi]
+            x1, y1, d1, n1, k1, l1 = holes[i]
+            for bj in range(bi + 1, bn):
+                j = bucket[bj]
+                pk = (i, j) if i < j else (j, i)
+                if pk in seen_hh:
+                    continue
+                seen_hh.add(pk)
+                x2, y2, d2, n2, k2, l2 = holes[j]
+                gap = math.hypot(x1 - x2, y1 - y2) - (d1 + d2) * 0.5
+                if gap + EPS < min_h2h:
+                    same_net = bool(n1 and n2 and n1 == n2)
+                    findings.append(
+                        Finding(
+                            check="drill_to_copper_and_hole_to_hole",
+                            severity="ERROR",
+                            net=n1 if same_net else f"{n1 or 'UNASSIGNED'}/{n2 or 'UNASSIGNED'}",
+                            layer="ALL",
+                            message=(
+                                f"Hole-to-hole wall clearance {gap:.3f} mm < {min_h2h:.2f} mm: "
+                                f"{k1} {l1} ({n1}) vs {k2} {l2} ({n2})"
+                                + (" (same-net)" if same_net else "")
+                            ),
+                            coords_mm=[_round_pt(x1, y1), _round_pt(x2, y2)],
+                            details={
+                                "kind": "hole_to_hole",
+                                "hole_a": l1,
+                                "hole_b": l2,
+                                "same_net": same_net,
+                                "gap_mm": round(gap, 4),
+                                "threshold_mm": min_h2h,
+                            },
+                        )
+                    )
+
+    # 2. Drill-to-foreign-track
+    if segments:
+        sgrid: dict[tuple[int, int], list[int]] = defaultdict(list)
+        for sidx, s in enumerate(segments):
+            reach = s.width * 0.5 + 0.35
+            x0 = int(math.floor((min(s.sx, s.ex) - reach) / cell))
+            x1 = int(math.floor((max(s.sx, s.ex) + reach) / cell))
+            y0 = int(math.floor((min(s.sy, s.ey) - reach) / cell))
+            y1 = int(math.floor((max(s.sy, s.ey) + reach) / cell))
+            for gx in range(x0, x1 + 1):
+                for gy in range(y0, y1 + 1):
+                    sgrid[(gx, gy)].append(sidx)
+
+        seen_dt: set[tuple[int, int]] = set()
+        for hidx, (hx, hy, hd, hnet, hkind, hlabel) in enumerate(holes):
+            req = 0.28 if hkind == "pth" else 0.20
+            hr = hd * 0.5
+            reach = hr + req + 0.1
+            x0 = int(math.floor((hx - reach) / cell))
+            x1 = int(math.floor((hx + reach) / cell))
+            y0 = int(math.floor((hy - reach) / cell))
+            y1 = int(math.floor((hy + reach) / cell))
+            for gx in range(x0, x1 + 1):
+                for gy in range(y0, y1 + 1):
+                    for sidx in sgrid.get((gx, gy), ()):
+                        dt_key = (hidx, sidx)
+                        if dt_key in seen_dt:
+                            continue
+                        seen_dt.add(dt_key)
+                        s = segments[sidx]
+                        if hnet and s.net == hnet:
+                            continue
+                        d = _point_to_seg_dist(hx, hy, s.sx, s.sy, s.ex, s.ey)
+                        gap = d - hr - s.width * 0.5
+                        if gap + EPS < req:
+                            findings.append(
+                                Finding(
+                                    check="drill_to_copper_and_hole_to_hole",
+                                    severity="ERROR",
+                                    net=f"{hnet or 'UNASSIGNED'}/{s.net}",
+                                    layer=s.layer,
+                                    message=(
+                                        f"Drill-to-copper clearance {gap:.3f} mm < {req:.2f} mm on layer {s.layer}: "
+                                        f"{hkind} {hlabel} ({hnet}) vs trace {s.seg_id} ({s.net})"
+                                    ),
+                                    coords_mm=[_round_pt(hx, hy)],
+                                    details={
+                                        "kind": "drill_to_copper",
+                                        "hole_kind": hkind,
+                                        "hole_id": hlabel,
+                                        "segment_id": s.seg_id,
+                                        "gap_mm": round(gap, 4),
+                                        "threshold_mm": req,
+                                    },
+                                )
+                            )
+    return findings
+
+
+def _is_blind_or_microvia(v: Via) -> bool:
+    sp = (v.layer_span or "").lower()
+    if any(tok in sp for tok in ("micro", "blind", "buried", "laser", "uv")):
+        return True
+    if "->" in sp and "through" not in sp:
+        parts = [p.strip() for p in sp.split("->") if p.strip()]
+        if len(parts) == 2 and parts[0] != parts[1]:
+            return True
+    return False
+
+
+def _stackup_dielectric_mm(raw: dict[str, Any]) -> float | None:
+    if not isinstance(raw, dict):
+        return None
+    st = raw.get("stackup")
+    if isinstance(st, dict):
+        for k in ("dielectric_mm", "prepreg_mm", "microvia_dielectric_mm"):
+            if st.get(k) is not None:
+                try:
+                    v = float(st[k])
+                    if v > 0:
+                        return v
+                except (TypeError, ValueError):
+                    pass
+    if isinstance(st, list):
+        for item in st:
+            if isinstance(item, dict):
+                t = str(item.get("type") or item.get("kind") or "").lower()
+                if "prepreg" in t or "dielectric" in t:
+                    for k in ("thickness_mm", "thickness", "h_mm"):
+                        if item.get(k) is not None:
+                            try:
+                                v = float(item[k])
+                                if v > 0:
+                                    return v
+                            except (TypeError, ValueError):
+                                pass
+    return None
+
+
+def check_bga_vip_without_pofv_and_microvia(
+    vias: list[Via],
+    pads: list[Pad],
+    segments: list[Segment],
+    components: list[Component],
+    raw: dict[str, Any],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Check BGA via-in-pad POFV, dog-bone trace length, microvia drill <= 0.10 mm, and aspect ratio <= 0.75."""
+    findings: list[Finding] = []
+    bga_refs = _detect_bga_comps(components, pads)
+    bga_pads = [p for p in pads if p.comp in bga_refs]
+
+    # 1. BGA VIP without POFV & dog-bone trace length
+    if bga_pads and vias:
+        vias_by_net: dict[str, list[Via]] = defaultdict(list)
+        for v in vias:
+            vias_by_net[v.net].append(v)
+        segs_by_net: dict[str, list[Segment]] = defaultdict(list)
+        for s in segments:
+            segs_by_net[s.net].append(s)
+
+        for p in bga_pads:
+            if not p.net:
+                continue
+            pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else p.pad_id
+            for v in vias_by_net.get(p.net, []):
+                dist = math.hypot(v.x - p.x, v.y - p.y)
+                if dist > 1.5:
+                    continue
+                drill_gap = _circle_to_pad_edge_dist(v.x, v.y, v.hole * 0.5, p)
+                if drill_gap < 0.0:
+                    if v.via_fill != "pofv":
+                        findings.append(
+                            Finding(
+                                check="bga_vip_without_pofv_and_microvia",
+                                severity="ERROR",
+                                net=p.net,
+                                layer=p.layer,
+                                message=(
+                                    f"BGA pad {pad_label} has via-in-pad {v.via_id} without POFV "
+                                    f"(via_fill='{v.via_fill or 'none'}')"
+                                ),
+                                coords_mm=[_round_pt(v.x, v.y)],
+                                details={
+                                    "kind": "bga_vip_without_pofv",
+                                    "pad_id": p.pad_id,
+                                    "via_id": v.via_id,
+                                    "via_fill": v.via_fill,
+                                },
+                            )
+                        )
+                else:
+                    # Dog-bone check: find same-net segment connecting pad and via
+                    copper_gap = _circle_to_pad_edge_dist(v.x, v.y, v.diameter * 0.5, p)
+                    if 0.0 <= copper_gap < 0.127 - EPS:
+                        # Check if connected by a trace segment
+                        connected = False
+                        dogbone_len = copper_gap
+                        for s in segs_by_net.get(p.net, []):
+                            if s.layer != p.layer:
+                                continue
+                            d_p = min(math.hypot(s.sx - p.x, s.sy - p.y), math.hypot(s.ex - p.x, s.ey - p.y))
+                            d_v = min(math.hypot(s.sx - v.x, s.sy - v.y), math.hypot(s.ex - v.x, s.ey - v.y))
+                            if d_p <= max(p.width, p.height) * 0.5 + 0.15 and d_v <= v.diameter * 0.5 + 0.15:
+                                connected = True
+                                dogbone_len = min(dogbone_len, s.length) if s.length > 0 else copper_gap
+                                break
+                        if connected:
+                            sev = "ERROR" if dogbone_len + EPS < 0.076 else "WARN"
+                            limit = 0.076 if sev == "ERROR" else 0.127
+                            findings.append(
+                                Finding(
+                                    check="bga_vip_without_pofv_and_microvia",
+                                    severity=sev,
+                                    net=p.net,
+                                    layer=p.layer,
+                                    message=(
+                                        f"BGA dog-bone trace {pad_label}->{v.via_id} length {dogbone_len:.3f} mm "
+                                        f"< {limit:.3f} mm"
+                                    ),
+                                    coords_mm=[_round_pt(p.x, p.y), _round_pt(v.x, v.y)],
+                                    details={
+                                        "kind": "bga_dogbone_too_short",
+                                        "pad_id": p.pad_id,
+                                        "via_id": v.via_id,
+                                        "dogbone_len_mm": round(dogbone_len, 4),
+                                        "limit_mm": limit,
+                                    },
+                                )
+                            )
+
+    # 2. Blind / microvia drill & aspect ratio
+    dielectric_mm = _stackup_dielectric_mm(raw)
+    for v in vias:
+        if not _is_blind_or_microvia(v):
+            continue
+        if v.hole > 0.10 + EPS:
+            findings.append(
+                Finding(
+                    check="bga_vip_without_pofv_and_microvia",
+                    severity="WARN",
+                    net=v.net,
+                    layer=v.layer_span,
+                    message=(
+                        f"Microvia/blind via {v.via_id} drill {v.hole:.3f} mm > 0.10 mm typical laser microvia limit"
+                    ),
+                    coords_mm=[_round_pt(v.x, v.y)],
+                    details={
+                        "kind": "microvia_drill_limit",
+                        "via_id": v.via_id,
+                        "drill_mm": round(v.hole, 4),
+                        "limit_mm": 0.10,
+                    },
+                )
+            )
+        if dielectric_mm is not None and v.hole > 0:
+            ar = dielectric_mm / v.hole
+            if ar > 0.75 + EPS:
+                findings.append(
+                    Finding(
+                        check="bga_vip_without_pofv_and_microvia",
+                        severity="WARN",
+                        net=v.net,
+                        layer=v.layer_span,
+                        message=(
+                            f"Microvia {v.via_id} aspect ratio {ar:.2f} > 0.75 "
+                            f"(dielectric {dielectric_mm:.3f} mm / drill {v.hole:.3f} mm)"
+                        ),
+                        coords_mm=[_round_pt(v.x, v.y)],
+                        details={
+                            "kind": "microvia_aspect_ratio",
+                            "via_id": v.via_id,
+                            "aspect_ratio": round(ar, 3),
+                            "dielectric_mm": dielectric_mm,
+                            "drill_mm": round(v.hole, 4),
+                            "max_aspect_ratio": 0.75,
+                        },
+                    )
+                )
+    return findings
+
+
+def _thermal_pad_vias(p: Pad, vias: list[Via]) -> list[Via]:
+    out: list[Via] = []
+    for v in vias:
+        if p.net and v.net and v.net != p.net:
+            continue
+        lx, ly = _pad_local_coords(v.x, v.y, p)
+        if abs(lx) <= p.width * 0.5 + 0.15 and abs(ly) <= p.height * 0.5 + 0.15:
+            out.append(v)
+    return out
+
+
+def check_thermal_via_array_density(
+    vias: list[Via],
+    pads: list[Pad],
+    components: list[Component],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Flag exposed QFN/DFN/PowerPAD thermal pads with 0 thermal vias."""
+    comp_by_ref = {c.ref: c for c in components}
+    findings: list[Finding] = []
+    for p in pads:
+        if not _is_exposed_thermal_pad(p, comp_by_ref, config.thermal_pad_min_dim_mm):
+            continue
+        tvs = _thermal_pad_vias(p, vias)
+        if len(tvs) == 0:
+            pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else p.pad_id
+            findings.append(
+                Finding(
+                    check="thermal_via_array_density",
+                    severity="WARN",
+                    net=p.net,
+                    layer=p.layer,
+                    message=(
+                        f"Exposed thermal pad {pad_label} ({p.width:.2f}x{p.height:.2f} mm) has 0 thermal vias"
+                    ),
+                    coords_mm=[_round_pt(p.x, p.y)],
+                    details={
+                        "kind": "no_thermal_vias",
+                        "pad_id": p.pad_id,
+                        "via_count": 0,
+                        "area_mm2": round(p.width * p.height, 2),
+                    },
+                )
+            )
+    return findings
+
+
+def check_qfn_thermal_via_pitch_and_tenting(
+    vias: list[Via],
+    pads: list[Pad],
+    pours: list[Pour],
+    components: list[Component],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Check thermal via pitch (0.65-1.5 mm), tenting vs POFV, and direct vs spoke pour connection."""
+    comp_by_ref = {c.ref: c for c in components}
+    findings: list[Finding] = []
+    for p in pads:
+        if not _is_exposed_thermal_pad(p, comp_by_ref, config.thermal_pad_min_dim_mm):
+            continue
+        pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else p.pad_id
+        tvs = _thermal_pad_vias(p, vias)
+
+        # (b) Pitch check when >= 2 vias
+        if len(tvs) >= 2:
+            nn_dists: list[float] = []
+            for i in range(len(tvs)):
+                best = min(
+                    math.hypot(tvs[i].x - tvs[j].x, tvs[i].y - tvs[j].y)
+                    for j in range(len(tvs)) if j != i
+                )
+                nn_dists.append(best)
+            min_pitch = min(nn_dists)
+            max_pitch = max(nn_dists)
+            if min_pitch + EPS < 0.65 or max_pitch > 1.50 + EPS:
+                findings.append(
+                    Finding(
+                        check="qfn_thermal_via_pitch_and_tenting",
+                        severity="WARN",
+                        net=p.net,
+                        layer=p.layer,
+                        message=(
+                            f"Thermal pad {pad_label} via pitch out of 0.65-1.50 mm range "
+                            f"(min={min_pitch:.2f} mm, max={max_pitch:.2f} mm, n={len(tvs)})"
+                        ),
+                        coords_mm=[_round_pt(p.x, p.y)],
+                        details={
+                            "kind": "thermal_via_pitch",
+                            "pad_id": p.pad_id,
+                            "min_pitch_mm": round(min_pitch, 4),
+                            "max_pitch_mm": round(max_pitch, 4),
+                            "via_count": len(tvs),
+                        },
+                    )
+                )
+
+        # (c) Tented without POFV (solder voiding risk)
+        for v in tvs:
+            if v.tented is True and v.via_fill != "pofv":
+                findings.append(
+                    Finding(
+                        check="qfn_thermal_via_pitch_and_tenting",
+                        severity="WARN",
+                        net=p.net,
+                        layer=v.layer_span,
+                        message=(
+                            f"Thermal via {v.via_id} in pad {pad_label} is tented without POFV "
+                            f"(solder voiding / trapped-gas risk)"
+                        ),
+                        coords_mm=[_round_pt(v.x, v.y)],
+                        details={
+                            "kind": "thermal_via_tented_no_pofv",
+                            "pad_id": p.pad_id,
+                            "via_id": v.via_id,
+                            "via_fill": v.via_fill,
+                        },
+                    )
+                )
+
+        # (d) Inner/bottom plane spoke/thermal_relief connection under thermal pad
+        for pr in pours:
+            if pr.net != p.net or pr.layer == p.layer:
+                continue
+            if pr.connect_mode not in ("spoke", "thermal_relief", "relief"):
+                continue
+            if _pt_in_same_net_pour(p.x, p.y, pr.layer, [pr], max(p.width, p.height) * 0.5):
+                findings.append(
+                    Finding(
+                        check="qfn_thermal_via_pitch_and_tenting",
+                        severity="WARN",
+                        net=p.net,
+                        layer=pr.layer,
+                        message=(
+                            f"Thermal pad {pad_label} connects to plane {pr.pour_id} on {pr.layer} "
+                            f"with '{pr.connect_mode}' (use solid 360-deg direct connect)"
+                        ),
+                        coords_mm=[_round_pt(p.x, p.y)],
+                        details={
+                            "kind": "thermal_plane_spoke_connect",
+                            "pad_id": p.pad_id,
+                            "pour_id": pr.pour_id,
+                            "connect_mode": pr.connect_mode,
+                        },
+                    )
+                )
+    return findings
+
+
+def check_power_via_ampacity_count(
+    vias_by_net: dict[str, list[Via]],
+    segments_by_net: dict[str, list[Segment]],
+    raw: dict[str, Any],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Check parallel via count for rails declared in `rail_currents_a` (0.20 A/via baseline)."""
+    rail_currents = raw.get("rail_currents_a") or raw.get("railCurrentsA")
+    if not isinstance(rail_currents, dict) or not rail_currents:
+        return []
+    findings: list[Finding] = []
+    for net, raw_amps in sorted(rail_currents.items()):
+        try:
+            amps = float(raw_amps)
+        except (TypeError, ValueError):
+            continue
+        if amps <= 0:
+            continue
+        net_segs = segments_by_net.get(net, [])
+        net_vias = vias_by_net.get(net, [])
+        layers = {s.layer for s in net_segs}
+        # Enforce when rail spans multiple layers or already uses vias
+        if len(layers) < 2 and len(net_vias) == 0:
+            continue
+        req = math.ceil(amps / 0.20)
+        actual = len(net_vias)
+        if actual >= req:
+            continue
+        sev = "ERROR" if actual < req * 0.5 else "WARN"
+        findings.append(
+            Finding(
+                check="power_via_ampacity_count",
+                severity=sev,
+                net=net,
+                layer="ALL",
+                message=(
+                    f"Power rail {net} ({amps:.2f} A) has {actual} via(s), "
+                    f"needs >= {req} parallel vias (0.20 A/via baseline)"
+                ),
+                coords_mm=[_round_pt(v.x, v.y) for v in net_vias[:4]],
+                details={
+                    "net": net,
+                    "current_a": amps,
+                    "actual_vias": actual,
+                    "required_vias": req,
+                },
+            )
+        )
     return findings
