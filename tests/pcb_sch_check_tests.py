@@ -293,6 +293,165 @@ class PcbSchCheckTests(unittest.TestCase):
             flagged = {(f["net"], f["details"]["kind"]) for f in report["findings"]}
             self.assertEqual(flagged, {("SINK_CC1", "missing_cc_rd")})
 
+    # ------------------------------------------------------------------
+    # Regression tests for new fixes
+    # ------------------------------------------------------------------
+    def test_decoupling_multi_power_pins_same_rail(self):
+        design = {
+            "sch_components": [
+                {"ref": "U1", "value": "MCU_QFN48"},
+                {"ref": "C1", "value": "100nF"},
+            ],
+            "sch_pins": [
+                {"comp": "U1", "num": "1", "name": "VDD", "net": "+3V3"},
+                {"comp": "U1", "num": "24", "name": "VDD", "net": "+3V3"},
+            ],
+            "netlist": {
+                "+3V3": ["U1.1", "U1.24", "C1.1"],
+                "GND": ["C1.2"],
+            },
+            "pcb_pads": [
+                {"comp": "U1", "num": "1", "net": "+3V3", "x": 0.0, "y": 0.0},
+                {"comp": "C1", "num": "1", "net": "+3V3", "x": 1.0, "y": 0.0},   # OK for pin 1
+                {"comp": "U1", "num": "24", "net": "+3V3", "x": 10.0, "y": 0.0}, # 9.0 mm from C1 -> ERROR!
+            ],
+        }
+        r = sc.run_audit(design, sc.CheckConfig(enabled_checks=("decoupling_proximity",)))
+        self.assertEqual(len(r["findings"]), 1)
+        f = r["findings"][0]
+        self.assertEqual(f["severity"], "ERROR")
+        self.assertEqual(f["details"]["pin"], "24")
+        self.assertEqual(f["details"]["kind"], "pcb_decap_distant")
+
+    def test_usb_esd_trace_through_series_res_cmc_ac_cap(self):
+        design = {
+            "sch_components": [
+                {"ref": "J1", "value": "USB-C"},
+                {"ref": "R10", "value": "22R"},
+                {"ref": "FL1", "value": "CMC_USB", "kind": "cmc"},
+                {"ref": "C20", "value": "100nF"},
+                {"ref": "D1", "value": "USBLC6-2SC6"},
+                {"ref": "U1", "value": "USB_PHY"},
+            ],
+            "sch_pins": [],
+            "netlist": {
+                "USB_TX1P": ["J1.A2", "R10.1"],
+                "USB_TX1P_R": ["R10.2", "FL1.1"],
+                "USB_TX1P_C": ["FL1.2", "C20.1", "D1.1"],
+                "USB_TX1P_IC": ["C20.2", "U1.3"],
+                "GND": ["D1.2"],
+            },
+            "pcb_components": [
+                {"ref": "J1", "x": 0.0, "y": 0.0},
+                {"ref": "U1", "x": 4.0, "y": 0.0},
+                {"ref": "D1", "x": 7.0, "y": 0.0},  # behind IC & > 5.0 mm from J1
+            ],
+        }
+        r = sc.run_audit(design, sc.CheckConfig(enabled_checks=("usb_cc_and_esd_order",)))
+        kinds = {(f["net"], f["details"]["kind"]) for f in r["findings"]}
+        self.assertIn(("USB_TX1P", "esd_order_violation"), kinds)
+        self.assertIn(("USB_TX1P", "esd_far_from_connector"), kinds)
+        order_f = next(f for f in r["findings"] if f["details"]["kind"] == "esd_order_violation")
+        self.assertIn("R10", order_f["details"]["traced_via"])
+        self.assertIn("FL1", order_f["details"]["traced_via"])
+        self.assertIn("C20", order_f["details"]["traced_via"])
+
+    def test_dcdc_local_loop_cin_proximity_and_missing(self):
+        design_dist = {
+            "sch_components": [
+                {"ref": "U1", "value": "BUCK_IC"},
+                {"ref": "C_BST", "value": "100nF"},
+                {"ref": "R_FB1", "value": "100k"},
+                {"ref": "C_IN", "value": "10uF"},
+            ],
+            "sch_pins": [
+                {"comp": "U1", "num": "1", "name": "SW", "net": "SW_1"},
+                {"comp": "U1", "num": "2", "name": "BST", "net": "BST_1"},
+                {"comp": "U1", "num": "3", "name": "FB", "net": "FB_1"},
+                {"comp": "U1", "num": "4", "name": "VIN", "net": "VIN_12V"},
+            ],
+            "netlist": {
+                "SW_1": ["U1.1", "C_BST.1"],
+                "BST_1": ["U1.2", "C_BST.2"],
+                "FB_1": ["U1.3", "R_FB1.1"],
+                "VIN_12V": ["U1.4", "C_IN.1"],
+                "GND": ["C_IN.2"],
+            },
+            "pcb_pads": [
+                {"comp": "U1", "num": "2", "net": "BST_1", "x": 0.0, "y": 0.0},
+                {"comp": "C_BST", "num": "2", "net": "BST_1", "x": 1.0, "y": 0.0},
+                {"comp": "U1", "num": "3", "net": "FB_1", "x": 0.0, "y": 2.0},
+                {"comp": "R_FB1", "num": "1", "net": "FB_1", "x": 1.0, "y": 2.0},
+                {"comp": "U1", "num": "4", "net": "VIN_12V", "x": 0.0, "y": 4.0},
+                {"comp": "C_IN", "num": "1", "net": "VIN_12V", "x": 4.5, "y": 4.0},  # > 3.0 mm -> WARN
+            ],
+        }
+        r = sc.run_audit(design_dist, sc.CheckConfig(enabled_checks=("dcdc_local_loop",)))
+        self.assertEqual(len(r["findings"]), 1)
+        self.assertEqual(r["findings"][0]["details"]["kind"], "cin_cap_distant")
+
+        design_missing = {
+            "sch_components": [{"ref": "U1", "value": "BUCK_IC"}],
+            "sch_pins": [
+                {"comp": "U1", "num": "1", "name": "SW", "net": "SW_1"},
+                {"comp": "U1", "num": "4", "name": "PVIN", "net": "VIN_5V"},
+            ],
+            "netlist": {"SW_1": ["U1.1"], "VIN_5V": ["U1.4"]},
+        }
+        r2 = sc.run_audit(design_missing, sc.CheckConfig(enabled_checks=("dcdc_local_loop",)))
+        self.assertEqual(len(r2["findings"]), 1)
+        self.assertEqual(r2["findings"][0]["details"]["kind"], "missing_cin_cap")
+        self.assertEqual(r2["findings"][0]["severity"], "ERROR")
+
+    def test_parse_european_capacitor_notation(self):
+        self.assertAlmostEqual(sc.parse_capacitance_pf("4p7"), 4.7)
+        self.assertAlmostEqual(sc.parse_capacitance_pf("2n2"), 2200.0)
+        self.assertAlmostEqual(sc.parse_capacitance_pf("1u0"), 1_000_000.0)
+        self.assertAlmostEqual(sc.parse_capacitance_pf("100n"), 100_000.0)
+        self.assertAlmostEqual(sc.parse_capacitance_pf("4u7"), 4_700_000.0)
+        self.assertAlmostEqual(sc.parse_capacitance_pf("10pF"), 10.0)
+        self.assertAlmostEqual(sc.parse_capacitance_pf("4.7pF"), 4.7)
+        self.assertAlmostEqual(sc.parse_capacitance_pf("0.1uF"), 100_000.0)
+        self.assertAlmostEqual(sc.parse_capacitance_pf("2.2 µF"), 2_200_000.0)
+        self.assertIsNone(sc.parse_capacitance_pf("10mm"))
+        self.assertIsNone(sc.parse_capacitance_pf("47"))
+
+    def test_pcb_unit_detection_and_mil_conversion(self):
+        design = {
+            "units": "mil",
+            "sch_components": [
+                {"ref": "U1", "value": "MCU"},
+                {"ref": "C1", "value": "100nF"},
+            ],
+            "sch_pins": [
+                {"comp": "U1", "num": "1", "name": "VDD", "net": "+3V3"},
+            ],
+            "netlist": {
+                "+3V3": ["U1.1", "C1.1"],
+                "GND": ["C1.2"],
+            },
+            "pcb_pads": [
+                {"comp": "U1", "num": "1", "net": "+3V3", "x": 0.0, "y": 0.0},
+                # 50 mil = 1.27 mm -> PASS (<= 2.0 mm)! Would fail if misread as 50 mm.
+                {"comp": "C1", "num": "1", "net": "+3V3", "x": 50.0, "y": 0.0},
+            ],
+        }
+        r = sc.run_audit(design, sc.CheckConfig(enabled_checks=("decoupling_proximity",)))
+        self.assertEqual(r["pcb_units"], "mil")
+        self.assertEqual(r["summary"]["totals"]["ERROR"], 0)
+        self.assertEqual(r["summary"]["totals"]["WARN"], 0)
+
+        # Implicit mil detection via coordinate magnitude (>= 500)
+        design_auto = dict(design)
+        design_auto.pop("units")
+        design_auto["pcb_pads"] = [
+            {"comp": "U1", "num": "1", "net": "+3V3", "x": 1000.0, "y": 0.0},
+            {"comp": "C1", "num": "1", "net": "+3V3", "x": 1050.0, "y": 0.0},
+        ]
+        r_auto = sc.run_audit(design_auto, sc.CheckConfig(enabled_checks=("decoupling_proximity",)))
+        self.assertEqual(r_auto["pcb_units"], "mil")
+        self.assertEqual(r_auto["summary"]["totals"]["ERROR"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

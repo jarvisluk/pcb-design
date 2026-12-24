@@ -242,7 +242,7 @@ class TestAntennaCheck(unittest.TestCase):
         self.assertIn("rf_feed_inner_layer", reasons)
         self.assertIn("rf_width_discontinuity", reasons)
         self.assertIn("rf_gnd_via_shielding", reasons)
-        self.assertEqual(report["summary"]["ERROR"], 2)
+        self.assertEqual(report["summary"]["ERROR"], 3)
 
     def test_mil_units_conversion(self) -> None:
         board = {
@@ -311,6 +311,91 @@ class TestAntennaCheck(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc_bad.returncode, 1)
+
+    def test_two_layer_l2_maps_to_bottom(self) -> None:
+        self.assertEqual(pac.normalize_layer("l2", layer_count=2), "Bottom")
+        self.assertEqual(pac.normalize_layer("L2", layer_count=2), "Bottom")
+        self.assertTrue(pac.is_outer_layer("l2", layer_count=2))
+        self.assertEqual(pac.normalize_layer("l2", layer_count=4), "In1.Cu")
+        self.assertFalse(pac.is_outer_layer("l2", layer_count=4))
+        self.assertEqual(pac.normalize_layer("l4", layer_count=4), "Bottom")
+
+        board = _base_board()
+        board["layer_count"] = 2
+        board["tracks"] = [
+            {"layer": "l2", "net": "RF_ANT", "width": 0.30, "start": [25, 25], "end": [25, 36]},
+        ]
+        report = pac.run_checks(board, only=["rf_feed_via_and_trace_check"])
+        inner_findings = [
+            f for f in report["findings"]
+            if f["details"].get("reason") == "rf_feed_inner_layer"
+        ]
+        self.assertEqual(len(inner_findings), 0)
+
+    def test_auto_unit_detection_mil_heuristics(self) -> None:
+        board_tracks = {
+            "board_outline": [[0, 0], [2000, 0], [2000, 1500], [0, 1500]],
+            "antenna_zones": [
+                {"id": "Z_AUTO", "x": 800, "y": 1300, "w": 400, "h": 200, "direction_vector": [0, 1]},
+            ],
+            "tracks": [
+                {"layer": "Top", "net": "SIG", "width": 10.0, "start": [100, 100], "end": [500, 100]},
+            ],
+        }
+        r_tracks = pac.run_checks(board_tracks, units="auto")
+        self.assertEqual(r_tracks["summary"]["units"], "mil")
+
+        board_coords = {
+            "board_outline": [[0, 0], [2000, 0], [2000, 1500], [0, 1500]],
+            "antenna_zones": [
+                {"id": "Z_COORD", "x": 800, "y": 1300, "w": 400, "h": 200, "direction_vector": [0, 1]},
+            ],
+        }
+        r_coords = pac.run_checks(board_coords, units="auto")
+        self.assertEqual(r_coords["summary"]["units"], "mil")
+
+    def test_inner_layer_rf_feed_is_error(self) -> None:
+        board = _base_board()
+        board["tracks"] = [
+            {"layer": "In1.Cu", "net": "RF_ANT", "width": 0.30, "start": [25, 25], "end": [25, 36]},
+        ]
+        report = pac.run_checks(board, only=["rf_feed_via_and_trace_check"], strict=False)
+        inner = [
+            f for f in report["findings"]
+            if f["details"].get("reason") == "rf_feed_inner_layer"
+        ]
+        self.assertEqual(len(inner), 1)
+        self.assertEqual(inner[0]["severity"], "ERROR")
+
+    def test_stitch_segments_unclosed_emits_warning(self) -> None:
+        board = _base_board()
+        # Open / gapped board outline segments (missing closing edge)
+        board["board_outline"] = [
+            {"x1": 0, "y1": 0, "x2": 50, "y2": 0},
+            {"x1": 50, "y1": 0, "x2": 50, "y2": 40},
+            {"x1": 50, "y1": 40, "x2": 0, "y2": 40},
+        ]
+        # Disconnected / unclosed antenna zone segments
+        board["antenna_zones"] = [
+            {
+                "id": "Z_OPEN",
+                "segments": [
+                    {"x1": 20, "y1": 34, "x2": 30, "y2": 34},
+                    {"x1": 30, "y1": 34, "x2": 30, "y2": 40},
+                    {"x1": 30, "y1": 40, "x2": 20, "y2": 40},
+                ],
+                "layers": "ALL",
+            }
+        ]
+        report = pac.run_checks(board)
+        stitch_warns = [
+            f for f in report["findings"]
+            if f["details"].get("reason") == "polygon_stitch_aabb_fallback"
+        ]
+        self.assertEqual(len(stitch_warns), 2)
+        self.assertTrue(all(f["severity"] == "WARN" for f in stitch_warns))
+        targets = {f["details"]["target"] for f in stitch_warns}
+        self.assertEqual(targets, {"board_outline", "Z_OPEN"})
 
     def test_no_eda_specific_terms(self) -> None:
         src = SCRIPT_PATH.read_text(encoding="utf-8").lower()
