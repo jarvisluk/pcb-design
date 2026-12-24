@@ -377,6 +377,122 @@ class TestGeomRedBlue(unittest.TestCase):
         self.assertEqual(r_nc["findings"][0]["severity"], "WARN")
         self.assertEqual(r_nc["findings"][0]["details"]["protocol_tier_source"], "net_class")
 
+    # ------------------------------------------------------------------
+    # S1: Floating parasitic micro-segment island (dangling_trace_stub)
+    # ------------------------------------------------------------------
+    def test_s1_parasitic_micro_segment_error_and_t_junction_pass(self):
+        board = {
+            "units": "mm",
+            "pads": [
+                _pad("p1", "NFC_ANT_SEL", "Top", 0.0, 0.0, w=0.5, h=0.5),
+                _pad("p2", "NFC_ANT_SEL", "Top", 10.0, 0.0, w=0.5, h=0.5),
+                _pad("p3", "SIG_OK", "Top", 0.0, 5.0, w=0.5, h=0.5),
+                _pad("p4", "SIG_OK", "Top", 10.0, 5.0, w=0.5, h=0.5),
+                _pad("p5", "SIG_OK", "Top", 5.0, 8.0, w=0.5, h=0.5),
+            ],
+            "tracks": [
+                # Main track (w=5 mil = 0.127 mm)
+                _seg("main", "NFC_ANT_SEL", "Top", 0.0, 0.0, 10.0, 0.0, w=0.127),
+                # Real-world S1 case: 3.15 mil (0.08 mm) micro-segment floating 1.5 mil (0.038 mm)
+                # parallel to main track so BOTH endpoints land in main's track_body
+                _seg("micro", "NFC_ANT_SEL", "Top", 4.0, 0.038, 4.08, 0.038, w=0.127),
+                # Valid perpendicular T-junction anchored to pad p5 -> MUST PASS
+                _seg("ok_main", "SIG_OK", "Top", 0.0, 5.0, 10.0, 5.0, w=0.127),
+                _seg("ok_tap", "SIG_OK", "Top", 5.0, 8.0, 5.0, 5.0, w=0.127),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("dangling_trace_stub",)))
+        self.assertEqual(len(r["findings"]), 1, msg=r["findings"])
+        f = r["findings"][0]
+        self.assertEqual(f["severity"], "ERROR")
+        self.assertEqual(f["net"], "NFC_ANT_SEL")
+        self.assertEqual(f["details"]["kind"], "parasitic_micro_segment")
+        self.assertEqual(f["details"]["segment_ids"], ["micro"])
+
+    # ------------------------------------------------------------------
+    # S2: Dead-end stub inside same-net copper pour
+    # ------------------------------------------------------------------
+    def test_s2_dangling_in_pour_stub_error(self):
+        board = {
+            "units": "mm",
+            "pours": [
+                {
+                    "id": "pour_gnd_top",
+                    "net": "GND",
+                    "layer": "Top",
+                    "polygon": [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]],
+                },
+            ],
+            "vias": [
+                _via("v_gnd", "GND", 9.70, 8.55, d=0.45, hole=0.20),
+                _via("v_gnd_tiny", "GND", 3.0, 3.0, d=0.45, hole=0.20),
+            ],
+            "tracks": [
+                # Real-world S2 case: GND trace from via (381.9, 336.6) mil -> (435.4, 299.2) mil
+                # stopping dead inside Top GND copper pour with no pad/via/track
+                _seg("gnd_stub", "GND", "Top", 9.70, 8.55, 11.06, 7.60, w=0.15),
+                # Tiny < 0.20 mm thermal-spoke stub -> MUST PASS
+                _seg("gnd_spoke", "GND", "Top", 3.0, 3.0, 3.15, 3.0, w=0.15),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("dangling_trace_stub",)))
+        self.assertEqual(len(r["findings"]), 1, msg=r["findings"])
+        f = r["findings"][0]
+        self.assertEqual(f["severity"], "ERROR")
+        self.assertEqual(f["net"], "GND")
+        self.assertEqual(f["details"]["kind"], "dangling_in_pour_stub")
+        self.assertEqual(f["details"]["segment_ids"], ["gnd_stub"])
+
+    # ------------------------------------------------------------------
+    # S3: Standalone non-45° slanted segment (bad_angle)
+    # ------------------------------------------------------------------
+    def test_s3_standalone_non_45_segment_severity_tiers(self):
+        import math
+
+        # VCC5V 46.7 mil (1.186 mm) at -117.6 deg -> dev45 = 17.4 deg > 8.0 deg -> ERROR
+        l1 = 46.7 * 0.0254
+        a1 = math.radians(-117.6)
+        sx1, sy1 = 10.0, 10.0
+        ex1, ey1 = sx1 + l1 * math.cos(a1), sy1 + l1 * math.sin(a1)
+
+        # Moderate off-45 segment: 0.8 mm at 5.0 deg (len < 1.0 mm, 3.0 < dev <= 8.0) -> WARN
+        a2 = math.radians(5.0)
+        sx2, sy2 = 20.0, 10.0
+        ex2, ey2 = sx2 + 0.8 * math.cos(a2), sy2 + 0.8 * math.sin(a2)
+
+        # Long slanted segment (C29/C30 GND): 95.23 mil (2.42 mm) at 7.1 deg off 45 (len >= 1.0 mm, dev >= 5.0) -> ERROR
+        l3 = 95.23 * 0.0254
+        a3 = math.radians(-90.0 + 7.1)
+        sx3, sy3 = 30.0, 10.0
+        ex3, ey3 = sx3 + l3 * math.cos(a3), sy3 + l3 * math.sin(a3)
+
+        board = {
+            "units": "mm",
+            "pads": [
+                _pad("p_vcc", "VCC5V", "Top", sx1, sy1, w=0.6, h=0.6),
+                _pad("p_gnd_c30", "GND", "Top", ex3, ey3, w=0.6, h=0.6),
+            ],
+            "vias": [
+                _via("v_vcc", "VCC5V", ex1, ey1, d=0.45, hole=0.20),
+                _via("v_gnd_c29", "GND", sx3, sy3, d=0.45, hole=0.20),
+            ],
+            "tracks": [
+                _seg("s_vcc_bad", "VCC5V", "Top", sx1, sy1, ex1, ey1, w=0.20),
+                _seg("s_mod", "LED_CTRL", "Top", sx2, sy2, ex2, ey2, w=0.15),
+                _seg("s_gnd_long", "GND", "Top", sx3, sy3, ex3, ey3, w=0.15),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("bad_angle",)))
+        by_net = {
+            f["net"]: f for f in r["findings"] if f["details"].get("kind") == "non_45_segment"
+        }
+        self.assertIn("VCC5V", by_net, msg=r["findings"])
+        self.assertEqual(by_net["VCC5V"]["severity"], "ERROR")
+        self.assertIn("GND", by_net, msg=r["findings"])
+        self.assertEqual(by_net["GND"]["severity"], "ERROR")
+        self.assertIn("LED_CTRL", by_net, msg=r["findings"])
+        self.assertEqual(by_net["LED_CTRL"]["severity"], "WARN")
+
 
 if __name__ == "__main__":
     unittest.main()

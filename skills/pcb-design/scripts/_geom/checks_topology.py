@@ -1141,7 +1141,20 @@ def check_bad_angles(
                 eff_tol = min(tol, config.long_seg_angle_tol_deg) if s.length >= config.long_seg_angle_check_mm else tol
                 if dev45 > eff_tol:
                     raw_ang = math.degrees(math.atan2(s.ey - s.sy, s.ex - s.sx))
-                    sev_seg = "ERROR" if (is_critical or config.strict_angles) else "WARN"
+                    if (
+                        is_critical
+                        or config.strict_angles
+                        or (
+                            not RF_ANTENNA_STUB_EXEMPT_RE.search(net)
+                            and (
+                                (s.length >= 0.50 and dev45 > 8.0)
+                                or (s.length >= 1.00 and dev45 >= 5.0)
+                            )
+                        )
+                    ):
+                        sev_seg = "ERROR"
+                    else:
+                        sev_seg = "WARN"
                     mx, my = 0.5 * (s.sx + s.ex), 0.5 * (s.sy + s.ey)
                     findings.append(
                         Finding(
@@ -1934,6 +1947,125 @@ def check_dangling_trace_stub(
             ]
 
             visited_eids: set[int] = set()
+
+            # S1: Detect short floating parasitic micro-segment islands piggybacking on a parallel
+            # same-net track_body (both ends anchored only to track_body / track_body_marginal,
+            # zero pad/via anchors, total_len <= 1.0 mm).
+            seen_comp_eids: set[int] = set()
+            for start_nid in range(len(nodes)):
+                if not adj[start_nid]:
+                    continue
+                if all(eid in seen_comp_eids for _, eid, _, _ in adj[start_nid]):
+                    continue
+                comp_nodes: set[int] = set()
+                comp_eids: list[int] = []
+                comp_segs: list[Segment] = []
+                comp_orig_ids: list[str] = []
+                seen_comp_orig: set[str] = set()
+                stack = [start_nid]
+                comp_nodes.add(start_nid)
+                while stack:
+                    cn = stack.pop()
+                    for nxt, eid, seg, orig_id in adj[cn]:
+                        if eid not in seen_comp_eids:
+                            seen_comp_eids.add(eid)
+                            comp_eids.append(eid)
+                            comp_segs.append(seg)
+                            if orig_id not in seen_comp_orig:
+                                seen_comp_orig.add(orig_id)
+                                comp_orig_ids.append(orig_id)
+                        if nxt not in comp_nodes:
+                            comp_nodes.add(nxt)
+                            stack.append(nxt)
+
+                if not comp_eids or len(comp_orig_ids) > 2:
+                    continue
+                total_len = sum(s.length for s in comp_segs)
+                if total_len > 1.0 + EPS:
+                    continue
+                if any(anchors[n] in ("pad", "via") for n in comp_nodes):
+                    continue
+                if not all(anchors[n] in ("track_body", "track_body_marginal") for n in comp_nodes):
+                    continue
+
+                # Determine which parent segments each node touches on the same layer.
+                comp_orig_set = set(comp_orig_ids)
+                node_parents: list[list[tuple[Segment, float]]] = []
+                for n in comp_nodes:
+                    nx, ny = nodes[n]
+                    nw = node_max_w[n]
+                    parents: list[tuple[Segment, float]] = []
+                    for other in layer_segs:
+                        if other.layer != layer or other.seg_id in comp_orig_set or other.length <= 1e-4:
+                            continue
+                        d = math.sqrt(_pt_to_seg_dist_sq(nx, ny, other)[0])
+                        other_w = other.width if other.width > 0 else 0.0
+                        half_sum = 0.5 * (nw + other_w)
+                        if d <= half_sum + EPS:
+                            parents.append((other, d))
+                    node_parents.append(parents)
+
+                if not node_parents or any(not ps for ps in node_parents):
+                    continue
+
+                shared_parent_ids = set(p.seg_id for p, _ in node_parents[0])
+                for ps in node_parents[1:]:
+                    shared_parent_ids &= {p.seg_id for p, _ in ps}
+
+                is_parasitic = bool(shared_parent_ids)
+                if not is_parasitic:
+                    # Check if the short chain piggybacks parallel to adjacent parent segments
+                    # (within <= 2 * max(w) and within ~30 deg of parent direction).
+                    cos_par = math.cos(math.radians(30.0))
+                    all_parallel_close = True
+                    for cs in comp_segs:
+                        cux = (cs.ex - cs.sx) / cs.length
+                        cuy = (cs.ey - cs.sy) / cs.length
+                        matched_parent = False
+                        for ps in node_parents:
+                            for p_seg, p_dist in ps:
+                                p_ux = (p_seg.ex - p_seg.sx) / p_seg.length
+                                p_uy = (p_seg.ey - p_seg.sy) / p_seg.length
+                                max_w = max(cs.width, p_seg.width, 0.05)
+                                if abs(cux * p_ux + cuy * p_uy) >= cos_par and p_dist <= 2.0 * max_w + EPS:
+                                    matched_parent = True
+                                    break
+                            if matched_parent:
+                                break
+                        if not matched_parent:
+                            all_parallel_close = False
+                            break
+                    is_parasitic = all_parallel_close
+
+                if is_parasitic:
+                    visited_eids.update(comp_eids)
+                    first_n = next(iter(comp_nodes))
+                    fx, fy = nodes[first_n]
+                    findings.append(
+                        Finding(
+                            check="dangling_trace_stub",
+                            severity="ERROR",
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"Floating parasitic micro-segment island on net {net} layer {layer}: "
+                                f"total_length={total_len:.3f} mm at ({fx:.2f}, {fy:.2f}) mm "
+                                f"piggybacking on parallel same-net track body ({len(comp_orig_ids)} seg(s))"
+                            ),
+                            coords_mm=[_round_pt(fx, fy)],
+                            details={
+                                "kind": "parasitic_micro_segment",
+                                "total_length_mm": round(total_len, 4),
+                                "stub_length_mm": round(total_len, 4),
+                                "tip_mm": _round_pt(fx, fy),
+                                "parent_segment_ids": sorted(shared_parent_ids)
+                                if shared_parent_ids
+                                else sorted({p.seg_id for ps in node_parents for p, _ in ps}),
+                                "segment_ids": comp_orig_ids,
+                            },
+                        )
+                    )
+
             for tip_nid in range(len(nodes)):
                 if len(adj[tip_nid]) != 1:
                     continue
@@ -1963,7 +2095,8 @@ def check_dangling_trace_stub(
                     )
                     continue
                 tip_in_pour_halo = False
-                if tip_anchor == "pour":
+                tip_is_pour = tip_anchor == "pour"
+                if tip_is_pour:
                     tx_c, ty_c = nodes[tip_nid]
                     # A pour polygon ignores pad clearance/thermal-relief voids.
                     # If a dead-end tip has NO pad/via/junction anchor and lies inside
@@ -1975,7 +2108,7 @@ def check_dangling_trace_stub(
                         if _circle_to_pad_edge_dist(tx_c, ty_c, 0.0, p) <= 0.6:
                             tip_in_pour_halo = True
                             break
-                if tip_anchor is not None and not tip_in_pour_halo:
+                if tip_anchor is not None and not tip_is_pour:
                     continue
                 _, first_eid, _, _ = adj[tip_nid][0]
                 if first_eid in visited_eids:
@@ -2038,9 +2171,24 @@ def check_dangling_trace_stub(
                 # (a one-ended stub exiting a pad into its clearance void).
                 if tip_in_pour_halo and stopped_at != "anchor_pad":
                     continue
+                # S2: Dead-end stub inside same-net pour off a via/junction/track (not a pad-to-pour
+                # escape or pour-only fixture). Exclude tiny < 0.20 mm thermal-spoke stubs.
+                tip_dead_end_in_pour = False
+                if tip_is_pour and not tip_in_pour_halo:
+                    if stub_len >= 0.20 and stopped_at in (
+                        "anchor_via",
+                        "junction",
+                        "anchor_track_body",
+                        "anchor_track_body_marginal",
+                    ):
+                        tip_dead_end_in_pour = True
+                    else:
+                        continue
 
                 if tip_in_pour_halo:
                     kind = "dangling_stub_in_pour_void"
+                elif tip_dead_end_in_pour:
+                    kind = "dangling_in_pour_stub"
                 elif stopped_at == "junction":
                     kind = "dangling_branch_stub"
                 elif stopped_at.startswith("anchor_"):
@@ -2050,6 +2198,7 @@ def check_dangling_trace_stub(
 
                 possible_unexported_pour = (
                     not tip_in_pour_halo
+                    and not tip_dead_end_in_pour
                     and is_pwr_or_gnd
                     and not is_crit
                     and stopped_at != "floating"
@@ -2057,9 +2206,13 @@ def check_dangling_trace_stub(
                     and (layer in geometryless_pour_layers or net in geometryless_pour_nets)
                     and not any(pr.layer == layer for pr in net_pours)
                 )
-                if tip_in_pour_halo:
+                if tip_in_pour_halo or tip_dead_end_in_pour:
                     sev = "ERROR"
-                    threshold = config.dangling_stub_hs_error_mm if is_crit else config.dangling_stub_normal_error_mm
+                    threshold = (
+                        0.20
+                        if tip_dead_end_in_pour
+                        else (config.dangling_stub_hs_error_mm if is_crit else config.dangling_stub_normal_error_mm)
+                    )
                 elif is_crit:
                     sev = "ERROR" if stub_len > config.dangling_stub_hs_error_mm else "WARN"
                     threshold = config.dangling_stub_hs_error_mm
