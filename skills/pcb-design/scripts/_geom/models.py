@@ -44,6 +44,18 @@ ALL_CHECKS = (
     "connector_mating_access",
     "th_opposite_side_clearance",
     "tall_component_rework_clearance",
+    "trace_to_trace_pad_clearance",
+    "solder_mask_bridge_web",
+    "qfn_stencil_window_pane",
+    "drill_to_copper_and_hole_to_hole",
+    "bga_vip_without_pofv_and_microvia",
+    "qfn_thermal_via_pitch_and_tenting",
+    "thermal_via_array_density",
+    "power_via_ampacity_count",
+    "power_trace_ampacity_ipc2152",
+    "trace_to_board_edge_and_slot_clearance",
+    "pad_entry_thermal_symmetry",
+    "agnd_pgnd_single_point_tie",
 )
 
 
@@ -55,6 +67,9 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "power_plane_via_transition",
         "same_net_overlap",
         "same_net_trace_in_pour",
+        "power_via_ampacity_count",
+        "power_trace_ampacity_ipc2152",
+        "agnd_pgnd_single_point_tie",
     ),
     "overlap": ("same_net_overlap", "same_net_trace_in_pour"),
     "diff_pair": (
@@ -73,6 +88,11 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "power_plane_via_transition",
         "via_pad_clearance",
         "via_dfm_limits",
+        "drill_to_copper_and_hole_to_hole",
+        "bga_vip_without_pofv_and_microvia",
+        "qfn_thermal_via_pitch_and_tenting",
+        "thermal_via_array_density",
+        "power_via_ampacity_count",
     ),
     "dfm": (
         "via_dfm_limits",
@@ -81,6 +101,15 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "same_net_overlap",
         "mounting_hole_screw_head_clearance",
         "dangling_trace_stub",
+        "trace_to_trace_pad_clearance",
+        "solder_mask_bridge_web",
+        "qfn_stencil_window_pane",
+        "drill_to_copper_and_hole_to_hole",
+        "bga_vip_without_pofv_and_microvia",
+        "qfn_thermal_via_pitch_and_tenting",
+        "thermal_via_array_density",
+        "trace_to_board_edge_and_slot_clearance",
+        "pad_entry_thermal_symmetry",
     ),
     "mechanical": (
         "mounting_hole_screw_head_clearance",
@@ -90,6 +119,7 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "connector_mating_access",
         "th_opposite_side_clearance",
         "tall_component_rework_clearance",
+        "trace_to_board_edge_and_slot_clearance",
     ),
     "placement": (
         "component_body_collision",
@@ -109,6 +139,8 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "same_net_overlap",
         "dangling_trace_stub",
         "same_net_trace_in_pour",
+        "pad_entry_thermal_symmetry",
+        "agnd_pgnd_single_point_tie",
     ),
     "crystal": ("crystal_layout_check",),
 }
@@ -288,6 +320,8 @@ class Via:
     hole: float
     layer_span: str = "through"
     tented: bool | None = None
+    via_fill: str = ""
+    plugged: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -308,6 +342,11 @@ class Pad:
     is_test_pad: bool = False
     comp_id: str = ""
     castellated: bool = False
+    solder_mask_expansion: float | None = None
+    paste_apertures: tuple[tuple[float, float, float, float], ...] | None = None
+    hole_diameter: float = 0.0
+    plated: bool = True
+    thermal: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -318,6 +357,7 @@ class Pour:
     name: str = ""
     bbox: tuple[float, float, float, float] | None = None
     polygon: tuple[tuple[float, float], ...] | None = None
+    connect_mode: str = ""
 
 
 @dataclass(frozen=True)
@@ -374,6 +414,7 @@ class BoardGeometry:
     outline_polygon: tuple[tuple[float, float], ...] | None = None
     outline_bbox: tuple[float, float, float, float] | None = None
     cutouts: tuple[tuple[tuple[float, float], ...], ...] = ()
+    cutout_plated: tuple[bool, ...] = ()
 
 
 @dataclass
@@ -458,6 +499,9 @@ class CheckConfig:
     annular_ring_tol_mm: float = 0.002
     max_thermal_via_drill_mm: float = 0.30
     crystal_max_len_mm: float = 8.0
+    max_sw_area_mm2: float = 25.0
+    copper_weight_oz: float = 1.0
+    solder_mask_color: str = ""
     screw_head_pad_clearance_mm: float = 0.50
     screw_head_trace_clearance_mm: float = 0.30
     screw_include_washer: bool = False

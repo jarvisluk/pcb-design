@@ -12,10 +12,12 @@ from .geometry import (
     _circle_to_pad_edge_dist,
     _circle_to_rect_edge_dist,
     _pad_aabb_half_extents,
+    _point_to_polygon_edge_dist,
     _point_to_seg_dist,
     _round_pt,
+    _segment_intersects_polygon_edge,
 )
-from .models import CheckConfig, EPS, Finding, MountingHole, Pad, Pour, Segment, Via
+from .models import BoardGeometry, CheckConfig, EPS, Finding, MountingHole, Pad, Pour, Segment, Via
 from .parsing import _extract_pad_dims, _first_present, _norm_layer, _to_float
 
 
@@ -603,3 +605,219 @@ def check_mounting_hole_screw_head_clearance(
             )
 
     return findings, len(mounting_holes)
+
+
+def _seg_to_poly_edge_dist(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    poly: tuple[tuple[float, float], ...],
+) -> float:
+    if _segment_intersects_polygon_edge(ax, ay, bx, by, poly, EPS):
+        return 0.0
+    best = min(
+        _point_to_polygon_edge_dist(ax, ay, poly),
+        _point_to_polygon_edge_dist(bx, by, poly),
+    )
+    for px, py in poly:
+        d = _point_to_seg_dist(px, py, ax, ay, bx, by)
+        if d < best:
+            best = d
+    return best
+
+
+def check_trace_to_board_edge_and_slot_clearance(
+    segments: list[Segment],
+    vias: list[Via],
+    pads: list[Pad],
+    pours: list[Pour],
+    board_geom: BoardGeometry,
+    config: CheckConfig,
+) -> list[Finding]:
+    """Check copper tracks, vias, and pours against board outline (>=0.25 mm) and NPTH cutouts (>=0.20 mm)."""
+    findings: list[Finding] = []
+    outline = board_geom.outline_polygon
+    cutouts = board_geom.cutouts
+    cutout_plated = board_geom.cutout_plated
+
+    if (outline is None or len(outline) < 3) and not cutouts:
+        return []
+
+    exempt_pads = [p for p in pads if p.castellated]
+
+    def _near_castellated(x: float, y: float, margin: float = 0.5) -> bool:
+        for ep in exempt_pads:
+            if math.hypot(x - ep.x, y - ep.y) <= max(ep.width, ep.height) * 0.5 + margin:
+                return True
+        return False
+
+    # 1. Board outline clearance (>= 0.25 mm)
+    if outline is not None and len(outline) >= 3:
+        min_edge = 0.25
+        for s in segments:
+            if _near_castellated(s.sx, s.sy) or _near_castellated(s.ex, s.ey):
+                continue
+            gap = _seg_to_poly_edge_dist(s.sx, s.sy, s.ex, s.ey, outline) - s.width * 0.5
+            if gap + EPS < min_edge:
+                findings.append(
+                    Finding(
+                        check="trace_to_board_edge_and_slot_clearance",
+                        severity="ERROR",
+                        net=s.net,
+                        layer=s.layer,
+                        message=(
+                            f"Trace {s.seg_id} (net {s.net}) clearance to board edge {gap:.3f} mm "
+                            f"< {min_edge:.2f} mm"
+                        ),
+                        coords_mm=[_round_pt(0.5 * (s.sx + s.ex), 0.5 * (s.sy + s.ey))],
+                        details={
+                            "kind": "trace_to_board_edge",
+                            "segment_id": s.seg_id,
+                            "gap_mm": round(gap, 4),
+                            "threshold_mm": min_edge,
+                        },
+                    )
+                )
+        for v in vias:
+            if _near_castellated(v.x, v.y):
+                continue
+            gap = _point_to_polygon_edge_dist(v.x, v.y, outline) - v.diameter * 0.5
+            if gap + EPS < min_edge:
+                findings.append(
+                    Finding(
+                        check="trace_to_board_edge_and_slot_clearance",
+                        severity="ERROR",
+                        net=v.net,
+                        layer=v.layer_span,
+                        message=(
+                            f"Via {v.via_id} (net {v.net}) clearance to board edge {gap:.3f} mm "
+                            f"< {min_edge:.2f} mm"
+                        ),
+                        coords_mm=[_round_pt(v.x, v.y)],
+                        details={
+                            "kind": "via_to_board_edge",
+                            "via_id": v.via_id,
+                            "gap_mm": round(gap, 4),
+                            "threshold_mm": min_edge,
+                        },
+                    )
+                )
+        for pr in pours:
+            poly = pr.polygon
+            if poly is None and pr.bbox is not None:
+                x0, y0, x1, y1 = pr.bbox
+                poly = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
+            if poly is None or len(poly) < 3:
+                continue
+            min_gap = min(_point_to_polygon_edge_dist(px, py, outline) for px, py in poly)
+            if min_gap + EPS < min_edge:
+                findings.append(
+                    Finding(
+                        check="trace_to_board_edge_and_slot_clearance",
+                        severity="ERROR",
+                        net=pr.net,
+                        layer=pr.layer,
+                        message=(
+                            f"Pour {pr.pour_id} (net {pr.net}) clearance to board edge {min_gap:.3f} mm "
+                            f"< {min_edge:.2f} mm"
+                        ),
+                        coords_mm=[_round_pt(poly[0][0], poly[0][1])],
+                        details={
+                            "kind": "pour_to_board_edge",
+                            "pour_id": pr.pour_id,
+                            "gap_mm": round(min_gap, 4),
+                            "threshold_mm": min_edge,
+                        },
+                    )
+                )
+
+    # 2. Internal NPTH cutout/slot clearance (>= 0.20 mm)
+    min_slot = 0.20
+    for cidx, cut in enumerate(cutouts):
+        if len(cut) < 3:
+            continue
+        if cidx < len(cutout_plated) and cutout_plated[cidx]:
+            continue
+        for s in segments:
+            gap = _seg_to_poly_edge_dist(s.sx, s.sy, s.ex, s.ey, cut) - s.width * 0.5
+            if gap + EPS < min_slot:
+                findings.append(
+                    Finding(
+                        check="trace_to_board_edge_and_slot_clearance",
+                        severity="ERROR",
+                        net=s.net,
+                        layer=s.layer,
+                        message=(
+                            f"Trace {s.seg_id} (net {s.net}) clearance to NPTH cutout #{cidx} {gap:.3f} mm "
+                            f"< {min_slot:.2f} mm"
+                        ),
+                        coords_mm=[_round_pt(0.5 * (s.sx + s.ex), 0.5 * (s.sy + s.ey))],
+                        details={
+                            "kind": "trace_to_cutout",
+                            "cutout_index": cidx,
+                            "segment_id": s.seg_id,
+                            "gap_mm": round(gap, 4),
+                            "threshold_mm": min_slot,
+                        },
+                    )
+                )
+        for v in vias:
+            gap = _point_to_polygon_edge_dist(v.x, v.y, cut) - v.diameter * 0.5
+            if gap + EPS < min_slot:
+                findings.append(
+                    Finding(
+                        check="trace_to_board_edge_and_slot_clearance",
+                        severity="ERROR",
+                        net=v.net,
+                        layer=v.layer_span,
+                        message=(
+                            f"Via {v.via_id} (net {v.net}) clearance to NPTH cutout #{cidx} {gap:.3f} mm "
+                            f"< {min_slot:.2f} mm"
+                        ),
+                        coords_mm=[_round_pt(v.x, v.y)],
+                        details={
+                            "kind": "via_to_cutout",
+                            "cutout_index": cidx,
+                            "via_id": v.via_id,
+                            "gap_mm": round(gap, 4),
+                            "threshold_mm": min_slot,
+                        },
+                    )
+                )
+        for pr in pours:
+            poly = pr.polygon
+            if poly is None and pr.bbox is not None:
+                x0, y0, x1, y1 = pr.bbox
+                poly = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
+            if poly is None or len(poly) < 3:
+                continue
+            min_gap = float("inf")
+            for i in range(len(poly)):
+                ax, ay = poly[i]
+                bx, by = poly[(i + 1) % len(poly)]
+                d = _seg_to_poly_edge_dist(ax, ay, bx, by, cut)
+                if d < min_gap:
+                    min_gap = d
+            if min_gap + EPS < min_slot:
+                findings.append(
+                    Finding(
+                        check="trace_to_board_edge_and_slot_clearance",
+                        severity="ERROR",
+                        net=pr.net,
+                        layer=pr.layer,
+                        message=(
+                            f"Pour {pr.pour_id} (net {pr.net}) clearance to NPTH cutout #{cidx} {min_gap:.3f} mm "
+                            f"< {min_slot:.2f} mm"
+                        ),
+                        coords_mm=[_round_pt(cut[0][0], cut[0][1])],
+                        details={
+                            "kind": "pour_to_cutout",
+                            "cutout_index": cidx,
+                            "pour_id": pr.pour_id,
+                            "gap_mm": round(min_gap, 4),
+                            "threshold_mm": min_slot,
+                        },
+                    )
+                )
+    return findings

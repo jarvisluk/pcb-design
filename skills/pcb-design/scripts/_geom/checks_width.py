@@ -8,6 +8,7 @@ from collections import defaultdict
 
 from .geometry import (
     _group_connected_segments,
+    _pt_in_same_net_pour,
     _pt_near_pad,
     _pt_near_via,
     _pt_to_seg_dist_sq,
@@ -15,7 +16,7 @@ from .geometry import (
     _run_terminal_endpoints,
     _via_near_any_pad,
 )
-from .models import CheckConfig, Finding, Pad, Segment, Via
+from .models import CheckConfig, EPS, Finding, Pad, Pour, Segment, Via
 from .nets import _manifest_net_classes, is_gnd_net, is_high_speed_or_rf, is_power_net
 
 
@@ -498,4 +499,83 @@ def check_trace_width_uniformity(
             f.net,
         )
     )
+    return findings
+
+
+def check_power_trace_ampacity_ipc2152(
+    segments_by_net: dict[str, list[Segment]],
+    pads_by_net: dict[str, list[Pad]],
+    pours: list[Pour],
+    raw: dict[str, object],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Verify routed power trace width meets 0.38 * current_a / copper_oz mm baseline when `rail_currents_a` is present."""
+    if not isinstance(raw, dict):
+        return []
+    rail_currents = raw.get("rail_currents_a") or raw.get("railCurrentsA")
+    if not isinstance(rail_currents, dict) or not rail_currents:
+        return []
+    copper_oz = config.copper_weight_oz if config.copper_weight_oz > 0 else 1.0
+    for k in ("copper_weight_oz", "copperWeightOz", "copper_oz", "copperOz"):
+        if raw.get(k) is not None:
+            try:
+                v = float(raw[k])
+                if v > 0:
+                    copper_oz = v
+                    break
+            except (TypeError, ValueError):
+                pass
+
+    pours_by_net: dict[str, list[Pour]] = defaultdict(list)
+    for pr in pours:
+        pours_by_net[pr.net].append(pr)
+
+    findings: list[Finding] = []
+    for net, raw_amps in sorted(rail_currents.items()):
+        upper_net = net.upper()
+        if any(tok in upper_net for tok in ("SENSE", "KELVIN", "VSNS", "_FB", "FB_")):
+            continue
+        try:
+            amps = float(raw_amps)
+        except (TypeError, ValueError):
+            continue
+        if amps <= 0:
+            continue
+        min_w = 0.38 * amps / max(copper_oz, 0.25)
+        net_segs = segments_by_net.get(net, [])
+        net_pads = pads_by_net.get(net, [])
+        net_pours = pours_by_net.get(net, [])
+        for s in net_segs:
+            if s.width <= 0 or s.width + EPS >= min_w:
+                continue
+            # Exempt <= 0.8 mm pad fanouts
+            if s.length <= 0.8 + EPS and (
+                _pt_near_pad(s.sx, s.sy, s.layer, net_pads, config.snap_tol_mm * 4.0)
+                or _pt_near_pad(s.ex, s.ey, s.layer, net_pads, config.snap_tol_mm * 4.0)
+            ):
+                continue
+            # Exempt segments backed by a same-net pour on the same layer
+            mx, my = 0.5 * (s.sx + s.ex), 0.5 * (s.sy + s.ey)
+            if net_pours and _pt_in_same_net_pour(mx, my, s.layer, net_pours, 0.05):
+                continue
+            findings.append(
+                Finding(
+                    check="power_trace_ampacity_ipc2152",
+                    severity="ERROR",
+                    net=net,
+                    layer=s.layer,
+                    message=(
+                        f"Power trace {s.seg_id} on {net} ({amps:.2f} A, {copper_oz:g} oz) "
+                        f"width {s.width:.3f} mm < IPC-2152 baseline {min_w:.3f} mm"
+                    ),
+                    coords_mm=[_round_pt(s.sx, s.sy), _round_pt(s.ex, s.ey)],
+                    details={
+                        "segment_id": s.seg_id,
+                        "current_a": amps,
+                        "copper_weight_oz": copper_oz,
+                        "width_mm": round(s.width, 4),
+                        "min_width_mm": round(min_w, 4),
+                    },
+                )
+            )
     return findings
