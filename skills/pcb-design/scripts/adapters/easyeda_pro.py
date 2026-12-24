@@ -9,7 +9,8 @@ scripts (`pcb_geom_check.py`, `pcb_si_check.py`, `pcb_silkscreen_check.py`,
 
 CLI examples:
   python3 scripts/adapters/easyeda_pro.py normalize-pcb raw_pcb.json -o board_export.json
-  python3 scripts/adapters/easyeda_pro.py normalize-sch raw_sch.json --pcb-json board_export.json -o sch_export.json
+  python3 scripts/adapters/easyeda_pro.py normalize-pcb raw_pcb.json --rules-manifest rules_manifest.json -o board_export.json
+  python3 scripts/adapters/easyeda_pro.py normalize-sch raw_sch.json --pcb-json board_export.json --rules-manifest rules_manifest.json -o sch_export.json
 """
 
 from __future__ import annotations
@@ -152,6 +153,12 @@ def _parse_easyeda_pad(raw_pad: dict[str, Any], units: str) -> dict[str, Any]:
         sm_raw = raw_pad.get("solder_mask_expansion")
     if sm_raw is not None:
         out["solderMaskExpansion"] = _scale_val(_to_float(sm_raw, 0.0), units)
+    paste_apertures = _extract_paste_apertures(raw_pad, units)
+    if paste_apertures:
+        out["paste_apertures"] = paste_apertures
+    smd_mode = _normalize_solder_mask_defined(raw_pad)
+    if smd_mode is not None:
+        out["solder_mask_defined"] = smd_mode
     return out
 
 
@@ -355,8 +362,511 @@ def _scale_bbox4(raw_bbox: Any, units: str) -> list[float] | None:
     return None
 
 
-def normalize_pcb_payload(raw: dict[str, Any], units: str = "mm") -> dict[str, Any]:
+def _is_empty_meta(val: Any) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, (str, list, dict, tuple, set)):
+        return len(val) == 0
+    return False
+
+
+def _extract_mm_field(
+    raw_obj: dict[str, Any],
+    mm_keys: tuple[str, ...],
+    mil_keys: tuple[str, ...],
+    *,
+    allow_zero: bool = True,
+) -> float | None:
+    """Extract a millimeter float from explicit *_mm keys or mil-denominated keys."""
+    for key in mm_keys:
+        val = raw_obj.get(key)
+        if val is not None and val != "":
+            parsed = _to_float(val, -1.0)
+            if parsed > 0.0 or (allow_zero and parsed == 0.0):
+                return round(parsed, 4)
+    for key in mil_keys:
+        val = raw_obj.get(key)
+        if val is not None and val != "":
+            parsed = _to_float(val, -1.0)
+            if parsed > 0.0 or (allow_zero and parsed == 0.0):
+                return round(parsed * MIL_TO_MM, 4)
+    return None
+
+
+def _scale_polygon(raw_pts: Any, units: str) -> list[list[float]]:
+    if not isinstance(raw_pts, (list, tuple)):
+        return []
+    return [
+        [_scale_val(_to_float(pt[0]), units), _scale_val(_to_float(pt[1]), units)]
+        for pt in raw_pts
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2
+    ]
+
+
+def _extract_pour_voids(raw_pour: dict[str, Any], units: str) -> list[list[list[float]]]:
+    voids_raw = raw_pour.get("voids")
+    if voids_raw is None:
+        voids_raw = raw_pour.get("cutouts")
+    if not isinstance(voids_raw, list):
+        return []
+    out: list[list[list[float]]] = []
+    for v in voids_raw:
+        if isinstance(v, dict):
+            pts = _scale_polygon(v.get("polygon") or v.get("points"), units)
+        else:
+            pts = _scale_polygon(v, units)
+        if len(pts) >= 3:
+            out.append(pts)
+    return out
+
+
+_CONNECT_MODE_MAP: dict[str, str] = {
+    "solid": "solid",
+    "direct": "solid",
+    "full": "solid",
+    "flood": "solid",
+    "spoke": "spoke",
+    "cross": "spoke",
+    "relief": "thermal_relief",
+    "thermal": "thermal_relief",
+    "thermal_relief": "thermal_relief",
+    "thermalrelief": "thermal_relief",
+    "none": "none",
+    "island": "none",
+    "disconnected": "none",
+}
+
+
+def _normalize_connect_mode(raw_pour: dict[str, Any]) -> str | None:
+    for key in ("connectMode", "connect_mode", "padConnection", "pad_connection"):
+        val = raw_pour.get(key)
+        if val is not None and str(val).strip() != "":
+            s = str(val).strip().lower().replace("-", "_").replace(" ", "_")
+            return _CONNECT_MODE_MAP.get(s, s)
+    for key in ("thermalRelief", "thermal_relief"):
+        if key in raw_pour and raw_pour[key] is not None:
+            val = raw_pour[key]
+            if isinstance(val, bool):
+                return "thermal_relief" if val else "solid"
+            s = str(val).strip().lower().replace("-", "_").replace(" ", "_")
+            if s in _CONNECT_MODE_MAP:
+                return _CONNECT_MODE_MAP[s]
+            parsed = _parse_bool_flag(val)
+            if parsed is not None:
+                return "thermal_relief" if parsed else "solid"
+    return None
+
+
+_VIA_FILL_MAP: dict[str, str] = {
+    "pofv": "pofv",
+    "vippo": "pofv",
+    "filled_capped": "pofv",
+    "filled_and_capped": "pofv",
+    "type_vii": "pofv",
+    "vii": "pofv",
+    "7": "pofv",
+    "non_conductive_epoxy": "non_conductive_epoxy",
+    "non_conductive": "non_conductive_epoxy",
+    "nonconductive": "non_conductive_epoxy",
+    "epoxy": "non_conductive_epoxy",
+    "resin": "non_conductive_epoxy",
+    "type_v": "non_conductive_epoxy",
+    "v": "non_conductive_epoxy",
+    "5": "non_conductive_epoxy",
+    "conductive_epoxy": "conductive_epoxy",
+    "conductive": "conductive_epoxy",
+    "copper_filled": "conductive_epoxy",
+    "type_vi": "conductive_epoxy",
+    "vi": "conductive_epoxy",
+    "6": "conductive_epoxy",
+    "plugged": "plugged",
+    "via_plug": "plugged",
+    "type_iii": "plugged",
+    "type_iv": "plugged",
+    "iii": "plugged",
+    "iv": "plugged",
+    "3": "plugged",
+    "4": "plugged",
+    "none": "none",
+    "open": "none",
+    "unfilled": "none",
+    "tented": "none",
+    "type_i": "none",
+    "type_ii": "none",
+}
+
+
+def _normalize_via_fill(raw_via: dict[str, Any]) -> str | None:
+    for key in ("via_fill", "viaFill", "fillType", "fill_type", "ipc4761Type", "ipc4761_type"):
+        val = raw_via.get(key)
+        if val is not None and str(val).strip() != "":
+            s = str(val).strip().lower().replace("-", "_").replace(" ", "_")
+            return _VIA_FILL_MAP.get(s, s)
+    return None
+
+
+def _normalize_solder_mask_defined(raw_pad: dict[str, Any]) -> str | None:
+    for key in ("solder_mask_defined", "solderMaskDefined", "maskDefined", "mask_defined", "smd"):
+        if key not in raw_pad or raw_pad[key] is None:
+            continue
+        val = raw_pad[key]
+        if isinstance(val, bool):
+            return "smd" if val else "nsmd"
+        if isinstance(val, str):
+            s = val.strip().lower()
+            if s in ("smd", "mask_defined", "mask-defined", "true", "1", "yes"):
+                return "smd"
+            if s in ("nsmd", "copper_defined", "copper-defined", "false", "0", "no"):
+                return "nsmd"
+    return None
+
+
+def _extract_paste_apertures(raw_pad: dict[str, Any], units: str) -> list[Any]:
+    raw_apertures = raw_pad.get("paste_apertures")
+    if raw_apertures is None:
+        raw_apertures = raw_pad.get("pasteApertures")
+    if not isinstance(raw_apertures, list):
+        return []
+    out: list[Any] = []
+    for ap in raw_apertures:
+        if isinstance(ap, dict):
+            pts = _scale_polygon(ap.get("polygon") or ap.get("points"), units)
+            if len(pts) >= 3:
+                item: dict[str, Any] = {"polygon": pts}
+                if ap.get("bbox") is not None:
+                    bb = _scale_bbox4(ap.get("bbox"), units)
+                    if bb is not None:
+                        item["bbox"] = bb
+                out.append(item)
+                continue
+            bb = _scale_bbox4(ap.get("bbox"), units)
+            if bb is not None:
+                out.append({"bbox": bb})
+                continue
+            if ap.get("x") is not None and ap.get("y") is not None:
+                item = {
+                    "x": _scale_val(_to_float(ap.get("x")), units),
+                    "y": _scale_val(_to_float(ap.get("y")), units),
+                }
+                if ap.get("w") is not None or ap.get("width") is not None:
+                    item["w"] = _scale_val(_to_float(ap.get("w", ap.get("width"))), units)
+                if ap.get("h") is not None or ap.get("height") is not None:
+                    item["h"] = _scale_val(_to_float(ap.get("h", ap.get("height"))), units)
+                if ap.get("rotation") is not None:
+                    item["rotation"] = round(_to_float(ap.get("rotation"), 0.0) % 360.0, 2)
+                out.append(item)
+        elif isinstance(ap, (list, tuple)):
+            pts = _scale_polygon(ap, units)
+            if len(pts) >= 3:
+                out.append(pts)
+    return out
+
+
+def _normalize_stackup(raw_stackup: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_stackup, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for layer in raw_stackup:
+        if not isinstance(layer, dict):
+            continue
+        entry: dict[str, Any] = {}
+        name = layer.get("name")
+        if name is not None and str(name).strip() != "":
+            entry["name"] = str(name).strip()
+        ltype = layer.get("type") or layer.get("layerType") or layer.get("layer_type")
+        if ltype is not None and str(ltype).strip() != "":
+            entry["type"] = str(ltype).strip()
+        net = layer.get("net")
+        if net is not None and str(net).strip() != "":
+            entry["net"] = str(net).strip()
+        thickness = layer.get("thickness_mm")
+        if thickness is None:
+            thickness = layer.get("thicknessMm")
+        if thickness is not None and thickness != "":
+            entry["thickness_mm"] = round(_to_float(thickness), 4)
+        cu_oz = layer.get("copper_oz")
+        if cu_oz is None:
+            cu_oz = layer.get("copperOz")
+        if cu_oz is not None and cu_oz != "":
+            entry["copper_oz"] = round(_to_float(cu_oz), 4)
+        diel = layer.get("dielectric_below_mm")
+        if diel is None:
+            diel = layer.get("dielectricBelowMm")
+        if diel is None:
+            diel = layer.get("dielectric_thickness_mm")
+        if diel is not None and diel != "":
+            entry["dielectric_below_mm"] = round(_to_float(diel), 4)
+        er = layer.get("er")
+        if er is None:
+            er = layer.get("dk", layer.get("epsilon_r"))
+        if er is not None and er != "":
+            entry["er"] = round(_to_float(er), 4)
+        glass = layer.get("glass_style") or layer.get("glassStyle") or layer.get("weave")
+        if glass is not None and str(glass).strip() != "":
+            entry["glass_style"] = str(glass).strip()
+        if entry:
+            out.append(entry)
+    return out
+
+
+_PIN_TYPE_MAP: dict[str, str] = {
+    "input": "input",
+    "in": "input",
+    "output": "output",
+    "out": "output",
+    "power_in": "power_in",
+    "powerin": "power_in",
+    "pwr_in": "power_in",
+    "power_out": "power_out",
+    "powerout": "power_out",
+    "pwr_out": "power_out",
+    "passive": "passive",
+    "unspecified": "passive",
+    "nc": "nc",
+    "no_connect": "nc",
+    "noconnect": "nc",
+    "bidirectional": "bidirectional",
+    "bidir": "bidirectional",
+    "io": "bidirectional",
+    "open_drain": "open_drain",
+    "opendrain": "open_drain",
+    "open_collector": "open_drain",
+    "opencollector": "open_drain",
+    "od": "open_drain",
+}
+
+
+def _normalize_pin_type(raw_pin: dict[str, Any]) -> str | None:
+    for key in ("pin_type", "pinType", "electricalType", "electrical_type", "type"):
+        val = raw_pin.get(key)
+        if val is not None and str(val).strip() != "":
+            s = str(val).strip().lower().replace("-", "_").replace(" ", "_")
+            return _PIN_TYPE_MAP.get(s, s)
+    return None
+
+
+def _extract_from_obj_or_attrs(raw_comp: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if key in raw_comp and raw_comp[key] is not None and raw_comp[key] != "":
+            return raw_comp[key]
+    attrs = raw_comp.get("attributes")
+    if isinstance(attrs, dict):
+        for key in keys:
+            if key in attrs and attrs[key] is not None and attrs[key] != "":
+                return attrs[key]
+    return None
+
+
+def _extract_comp_electrical_meta(raw_comp: dict[str, Any]) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    vr = _extract_from_obj_or_attrs(
+        raw_comp, ("voltage_rating", "voltageRating", "ratedVoltage", "maxVoltage", "v_rating")
+    )
+    if vr is not None:
+        v_val = _to_float(vr, -1.0)
+        if v_val >= 0.0:
+            meta["voltage_rating"] = round(v_val, 4)
+
+    sh = _extract_from_obj_or_attrs(raw_comp, ("shielded", "isShielded", "is_shielded", "shield"))
+    if sh is not None:
+        parsed = _parse_bool_flag(sh)
+        if parsed is not None:
+            meta["shielded"] = parsed
+
+    pd = _extract_from_obj_or_attrs(
+        raw_comp,
+        ("power_diss_w", "powerDissW", "power_w", "powerW", "powerDissipation", "power_dissipation_w", "p_diss_w"),
+    )
+    if pd is not None:
+        pd_val = _to_float(pd, -1.0)
+        if pd_val >= 0.0:
+            meta["power_diss_w"] = round(pd_val, 4)
+
+    pitch = _extract_mm_field(
+        raw_comp,
+        ("pitch_mm", "pitchMm", "pinPitchMm", "pin_pitch_mm"),
+        ("pitch",),
+        allow_zero=False,
+    )
+    if pitch is None and isinstance(raw_comp.get("attributes"), dict):
+        pitch = _extract_mm_field(
+            raw_comp["attributes"],
+            ("pitch_mm", "pitchMm", "pinPitchMm", "pin_pitch_mm"),
+            ("pitch",),
+            allow_zero=False,
+        )
+    if pitch is not None:
+        meta["pitch_mm"] = pitch
+
+    th = _extract_from_obj_or_attrs(
+        raw_comp, ("thermal", "hasThermalPad", "has_thermal_pad", "thermalPad", "exposed_pad", "is_thermal")
+    )
+    if th is not None:
+        parsed = _parse_bool_flag(th)
+        if parsed is not None:
+            meta["thermal"] = parsed
+    return meta
+
+
+_DIFF_PAIR_EXTRA_STR_KEYS: tuple[str, ...] = ("interface", "bus_group")
+_DIFF_PAIR_EXTRA_FLOAT_KEYS: tuple[str, ...] = ("data_rate_gbps", "target_z_ohm")
+_DIFF_PAIR_EXTRA_ALIASES: dict[str, tuple[str, ...]] = {
+    "interface": ("interface", "protocol"),
+    "data_rate_gbps": ("data_rate_gbps", "dataRateGbps", "speed_gbps"),
+    "bus_group": ("bus_group", "busGroup", "group"),
+    "target_z_ohm": ("target_z_ohm", "targetZOhm", "impedance_ohm", "target_impedance_ohm"),
+}
+
+
+def _extract_diff_pair_extras(dp: dict[str, Any]) -> dict[str, Any]:
+    extras: dict[str, Any] = {}
+    for key in _DIFF_PAIR_EXTRA_STR_KEYS:
+        for alias in _DIFF_PAIR_EXTRA_ALIASES[key]:
+            val = dp.get(alias)
+            if val is not None and str(val).strip() != "":
+                extras[key] = str(val).strip()
+                break
+    for key in _DIFF_PAIR_EXTRA_FLOAT_KEYS:
+        for alias in _DIFF_PAIR_EXTRA_ALIASES[key]:
+            val = dp.get(alias)
+            if val is not None and val != "":
+                fval = _to_float(val, -1.0)
+                if fval > 0.0:
+                    extras[key] = round(fval, 4)
+                    break
+    return extras
+
+
+def _merge_diff_pairs_manifest(
+    diff_pairs: list[dict[str, Any]],
+    manifest: dict[str, Any],
+) -> tuple[list[dict[str, Any]], bool]:
+    m_dps = manifest.get("diffPairs")
+    if m_dps is None:
+        m_dps = manifest.get("diff_pairs")
+    if not isinstance(m_dps, list) or not m_dps:
+        return diff_pairs, False
+
+    by_name: dict[str, dict[str, Any]] = {}
+    by_nets: dict[tuple[str, str], dict[str, Any]] = {}
+    for mdp in m_dps:
+        if not isinstance(mdp, dict):
+            continue
+        name = str(mdp.get("name") or "").strip()
+        pos = str(mdp.get("pos") or mdp.get("positiveNet") or "").strip()
+        neg = str(mdp.get("neg") or mdp.get("negativeNet") or "").strip()
+        if name:
+            by_name[name] = mdp
+        if pos and neg:
+            by_nets[(pos, neg)] = mdp
+
+    merged_any = False
+    existing_keys: set[tuple[str, str]] = set()
+    for dp in diff_pairs:
+        existing_keys.add((dp["pos"], dp["neg"]))
+        mdp = by_name.get(dp.get("name", "")) or by_nets.get((dp["pos"], dp["neg"]))
+        if not mdp:
+            continue
+        extras = _extract_diff_pair_extras(mdp)
+        for k, v in extras.items():
+            if _is_empty_meta(dp.get(k)):
+                dp[k] = v
+                merged_any = True
+        if _is_empty_meta(dp.get("width")) and mdp.get("width") is not None:
+            dp["width"] = round(_to_float(mdp["width"], 0.0), 4)
+            merged_any = True
+        if _is_empty_meta(dp.get("spacing")) and mdp.get("spacing") is not None:
+            dp["spacing"] = round(_to_float(mdp["spacing"], 0.0), 4)
+            merged_any = True
+
+    for mdp in m_dps:
+        if not isinstance(mdp, dict):
+            continue
+        pos = str(mdp.get("pos") or mdp.get("positiveNet") or "").strip()
+        neg = str(mdp.get("neg") or mdp.get("negativeNet") or "").strip()
+        if not (pos and neg) or (pos, neg) in existing_keys:
+            continue
+        entry: dict[str, Any] = {"name": str(mdp.get("name") or ""), "pos": pos, "neg": neg}
+        if mdp.get("width") is not None:
+            entry["width"] = round(_to_float(mdp["width"], 0.0), 4)
+        if mdp.get("spacing") is not None:
+            entry["spacing"] = round(_to_float(mdp["spacing"], 0.0), 4)
+        entry.update(_extract_diff_pair_extras(mdp))
+        diff_pairs.append(entry)
+        existing_keys.add((pos, neg))
+        merged_any = True
+
+    return diff_pairs, merged_any
+
+
+_MANIFEST_PASSTHROUGH_KEYS: tuple[str, ...] = (
+    "rail_currents_a",
+    "glass_style",
+    "panel_rotation_deg",
+    "antenna_zones",
+    "rf_connectors",
+    "isolation_barriers",
+    "hv_rules",
+    "esd_components",
+    "connectors",
+    "power_stages",
+    "memory_type",
+    "vref_by_ref",
+    "strap_rules",
+    "i2c_internal_pullup_nets",
+)
+
+_FAB_PARAM_KEYS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("board_thickness_mm", ("board_thickness_mm", "boardThicknessMm")),
+    ("surface_finish", ("surface_finish", "surfaceFinish")),
+    ("copper_weight_oz", ("copper_weight_oz", "copperWeightOz")),
+    ("solder_mask_color", ("solder_mask_color", "solderMaskColor")),
+)
+
+
+def _merge_passthrough_field(
+    raw: dict[str, Any],
+    manifest: dict[str, Any],
+    key: str,
+    aliases: tuple[str, ...] = (),
+) -> tuple[Any, str]:
+    search_keys = (key, *aliases)
+    for k in search_keys:
+        val = raw.get(k)
+        if not _is_empty_meta(val):
+            return val, "raw"
+    for k in search_keys:
+        val = manifest.get(k)
+        if not _is_empty_meta(val):
+            return val, "manifest"
+    return None, "absent"
+
+
+def _build_metadata_coverage(
+    field_sources: dict[str, str],
+    summary_counts: dict[str, int],
+) -> dict[str, Any]:
+    present = sorted(k for k, src in field_sources.items() if src != "absent")
+    absent = sorted(k for k, src in field_sources.items() if src == "absent")
+    by_field = {
+        k: {"present": src != "absent", "source": src}
+        for k, src in sorted(field_sources.items())
+    }
+    return {
+        "present": present,
+        "absent": absent,
+        "by_field": by_field,
+        "summary": summary_counts,
+    }
+
+
+def normalize_pcb_payload(
+    raw: dict[str, Any],
+    units: str = "mm",
+    rules_manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     raw = _unwrap_envelope(raw)
+    manifest = _unwrap_envelope(rules_manifest) if isinstance(rules_manifest, dict) else {}
     tracks: list[dict[str, Any]] = []
     silk_lines: list[dict[str, Any]] = []
     assembly_lines: list[dict[str, Any]] = []
@@ -513,6 +1023,37 @@ def normalize_pcb_payload(raw: dict[str, Any], units: str = "mm") -> dict[str, A
         end_l = v.get("endLayer", v.get("end_layer", v.get("toLayer")))
         if end_l is not None and str(end_l).strip() != "":
             via_out["endLayer"] = canonical_layer(end_l)
+        antipad_mm = _extract_mm_field(
+            v,
+            ("antipad_mm", "antiPadMm", "antipadMm"),
+            ("antipad", "antiPad", "antiPadDiameter"),
+            allow_zero=False,
+        )
+        if antipad_mm is not None:
+            via_out["antipad_mm"] = antipad_mm
+        for nfp_key in ("has_nfp", "hasNfp", "nonFunctionalPads", "non_functional_pads"):
+            if nfp_key in v and v[nfp_key] is not None:
+                parsed_nfp = _parse_bool_flag(v[nfp_key])
+                if parsed_nfp is not None:
+                    via_out["has_nfp"] = parsed_nfp
+                    break
+        via_fill = _normalize_via_fill(v)
+        if via_fill is not None:
+            via_out["via_fill"] = via_fill
+        for plug_key in ("plugged", "isPlugged", "is_plugged"):
+            if plug_key in v and v[plug_key] is not None:
+                parsed_plug = _parse_bool_flag(v[plug_key])
+                if parsed_plug is not None:
+                    via_out["plugged"] = parsed_plug
+                    break
+        backdrill_mm = _extract_mm_field(
+            v,
+            ("backdrill_depth_mm", "backdrillDepthMm"),
+            ("backdrillDepth", "backdrill_depth"),
+            allow_zero=False,
+        )
+        if backdrill_mm is not None:
+            via_out["backdrill_depth_mm"] = backdrill_mm
         vias.append(via_out)
 
     pads: list[dict[str, Any]] = []
@@ -531,13 +1072,28 @@ def normalize_pcb_payload(raw: dict[str, Any], units: str = "mm") -> dict[str, A
 
     pours: list[dict[str, Any]] = []
     for pr in raw.get("pours") or []:
-        pts = [
-            [_scale_val(_to_float(pt[0]), units), _scale_val(_to_float(pt[1]), units)]
-            for pt in (pr.get("polygon") or [])
-            if isinstance(pt, (list, tuple)) and len(pt) >= 2
-        ]
+        pts = _scale_polygon(pr.get("polygon") or [], units)
         bbox = [min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)] if pts else None
-        pours.append({"id": str(pr.get("id") or ""), "net": str(pr.get("net") or "").strip(), "layer": canonical_layer(pr.get("layer")), "polygon": pts, "bbox": bbox})
+        pour_out: dict[str, Any] = {
+            "id": str(pr.get("id") or ""),
+            "net": str(pr.get("net") or "").strip(),
+            "layer": canonical_layer(pr.get("layer")),
+            "polygon": pts,
+            "bbox": bbox,
+        }
+        voids = _extract_pour_voids(pr, units)
+        if voids:
+            pour_out["voids"] = voids
+        connect_mode = _normalize_connect_mode(pr)
+        if connect_mode is not None:
+            pour_out["connect_mode"] = connect_mode
+        for fill_key in ("is_fill", "isFill", "fill"):
+            if fill_key in pr and pr[fill_key] is not None:
+                parsed_fill = _parse_bool_flag(pr[fill_key])
+                if parsed_fill is not None:
+                    pour_out["is_fill"] = parsed_fill
+                    break
+        pours.append(pour_out)
 
     components: list[dict[str, Any]] = []
     for c in raw.get("components") or []:
@@ -574,6 +1130,7 @@ def normalize_pcb_payload(raw: dict[str, Any], units: str = "mm") -> dict[str, A
         height_mm = _extract_height_mm(c, units)
         if height_mm is not None:
             item["height_mm"] = height_mm
+        item.update(_extract_comp_electrical_meta(c))
 
         pad_bbox_raw = comp_pad_bounds.get(ref) or (comp_pad_bounds.get(comp_id) if comp_id else None)
         pad_bbox = [round(v, 4) for v in pad_bbox_raw] if pad_bbox_raw else None
@@ -673,7 +1230,12 @@ def normalize_pcb_payload(raw: dict[str, Any], units: str = "mm") -> dict[str, A
             raw_s = dp.get("gap")
         if raw_s is not None:
             entry["spacing"] = _scale_val(_to_float(raw_s, 0.0), units)
+        entry.update(_extract_diff_pair_extras(dp))
         diff_pairs.append(entry)
+
+    diff_pairs_manifest_merged = False
+    if manifest:
+        diff_pairs, diff_pairs_manifest_merged = _merge_diff_pairs_manifest(diff_pairs, manifest)
 
     stitch_tol = 0.05 if units == "mm" else 2.0
     outline_loops = _stitch_outline_loops(outline_segs, tol=stitch_tol) if outline_segs else []
@@ -704,7 +1266,14 @@ def normalize_pcb_payload(raw: dict[str, Any], units: str = "mm") -> dict[str, A
                 if isinstance(pt, (list, tuple)) and len(pt) >= 2
             ]
             if len(pts) >= 3:
-                cutouts.append({"polygon": pts, "bbox": _bbox_from_points(pts)})
+                cutout_out: dict[str, Any] = {"polygon": pts, "bbox": _bbox_from_points(pts)}
+                for pl_key in ("plated", "isPlated", "is_plated", "pth"):
+                    if pl_key in co and co[pl_key] is not None:
+                        parsed_pl = _parse_bool_flag(co[pl_key])
+                        if parsed_pl is not None:
+                            cutout_out["plated"] = parsed_pl
+                            break
+                cutouts.append(cutout_out)
 
     result: dict[str, Any] = {
         "units": units,
@@ -723,26 +1292,137 @@ def normalize_pcb_payload(raw: dict[str, Any], units: str = "mm") -> dict[str, A
         "board_outline": board_outline,
         "cutouts": cutouts,
     }
+    field_sources: dict[str, str] = {}
+
+    raw_stackup = raw.get("stackup")
+    manifest_stackup = manifest.get("stackup")
+    stackup: list[dict[str, Any]] = []
+    if not _is_empty_meta(raw_stackup):
+        stackup = _normalize_stackup(raw_stackup)
+        if stackup:
+            field_sources["stackup"] = "raw"
+    elif not _is_empty_meta(manifest_stackup):
+        stackup = _normalize_stackup(manifest_stackup)
+        if stackup:
+            field_sources["stackup"] = "manifest"
+    if stackup:
+        result["stackup"] = stackup
+    else:
+        field_sources["stackup"] = "absent"
+
+    for fab_key, fab_aliases in _FAB_PARAM_KEYS:
+        val, src = _merge_passthrough_field(raw, manifest, fab_key, fab_aliases)
+        field_sources[fab_key] = src
+        if src != "absent":
+            if fab_key in ("board_thickness_mm", "copper_weight_oz"):
+                result[fab_key] = round(_to_float(val), 4)
+            else:
+                result[fab_key] = str(val).strip()
+
     layer_count = _resolve_layer_count(raw, tracks, pads, pours)
+    layer_count_src = "absent"
+    if layer_count is not None:
+        layer_count_src = "raw"
+    elif manifest:
+        for lc_key in ("layer_count", "num_layers", "copper_layers"):
+            lc_val = manifest.get(lc_key)
+            if isinstance(lc_val, (int, float)) and not isinstance(lc_val, bool) and int(lc_val) > 0:
+                layer_count = int(lc_val)
+                layer_count_src = "manifest"
+                break
+    if layer_count is None and stackup:
+        cu_layers = [
+            ly for ly in stackup
+            if str(ly.get("type") or "").lower() in ("copper", "signal", "plane", "power", "ground", "gnd", "pwr")
+            or str(ly.get("name") or "").lower() in ("top", "bottom", "f.cu", "b.cu")
+            or (str(ly.get("name") or "").lower().startswith("in") and str(ly.get("name") or "").lower().endswith(".cu"))
+        ]
+        if cu_layers:
+            layer_count = len(cu_layers)
+            layer_count_src = field_sources.get("stackup", "raw")
     if layer_count is not None:
         result["layer_count"] = layer_count
+    field_sources["layer_count"] = layer_count_src
+
+    for mkey in _MANIFEST_PASSTHROUGH_KEYS:
+        val, src = _merge_passthrough_field(raw, manifest, mkey)
+        field_sources[mkey] = src
+        if src != "absent":
+            result[mkey] = val
+
+    if diff_pairs:
+        has_raw_dp = bool(raw.get("diffPairs"))
+        field_sources["diffPairs"] = "merged" if (has_raw_dp and diff_pairs_manifest_merged) else ("manifest" if diff_pairs_manifest_merged else "raw")
+    else:
+        field_sources["diffPairs"] = "absent"
+
+    elec_keys = ("voltage_rating", "shielded", "power_diss_w", "pitch_mm", "thermal")
+    summary_counts = {
+        "pours_with_voids": sum(1 for pr in pours if pr.get("voids")),
+        "pours_with_connect_mode": sum(1 for pr in pours if "connect_mode" in pr),
+        "pours_with_is_fill": sum(1 for pr in pours if "is_fill" in pr),
+        "vias_with_antipad": sum(1 for v in vias if "antipad_mm" in v),
+        "vias_with_has_nfp": sum(1 for v in vias if "has_nfp" in v),
+        "vias_with_via_fill": sum(1 for v in vias if "via_fill" in v),
+        "vias_with_plugged": sum(1 for v in vias if "plugged" in v),
+        "vias_with_backdrill": sum(1 for v in vias if "backdrill_depth_mm" in v),
+        "pads_with_solder_mask_expansion": sum(1 for p in pads if "solderMaskExpansion" in p),
+        "pads_with_paste_apertures": sum(1 for p in pads if p.get("paste_apertures")),
+        "pads_with_mask_defined": sum(1 for p in pads if "solder_mask_defined" in p),
+        "cutouts_with_plated": sum(1 for co in cutouts if "plated" in co),
+        "components_with_electrical_meta": sum(1 for c in components if any(k in c for k in elec_keys)),
+        "diff_pairs_with_extras": sum(
+            1 for dp in diff_pairs
+            if any(k in dp for k in ("interface", "data_rate_gbps", "bus_group", "target_z_ohm"))
+        ),
+    }
+    result["metadata_coverage"] = _build_metadata_coverage(field_sources, summary_counts)
     return result
 
 
-def normalize_sch_payload(raw_sch: dict[str, Any], normalized_pcb: dict[str, Any] | None = None) -> dict[str, Any]:
+def normalize_sch_payload(
+    raw_sch: dict[str, Any],
+    normalized_pcb: dict[str, Any] | None = None,
+    rules_manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     raw_sch = _unwrap_envelope(raw_sch)
+    manifest = _unwrap_envelope(rules_manifest) if isinstance(rules_manifest, dict) else {}
+
+    sch_components: list[dict[str, Any]] = []
+    for raw_c in raw_sch.get("sch_components") or []:
+        if not isinstance(raw_c, dict):
+            continue
+        c_out = dict(raw_c)
+        c_out.update(_extract_comp_electrical_meta(raw_c))
+        sch_components.append(c_out)
+
+    sch_pins: list[dict[str, Any]] = []
     netlist: dict[str, list[str]] = {}
-    for pin in raw_sch.get("sch_pins") or []:
-        net = str(pin.get("net") or "").strip()
-        comp = str(pin.get("comp") or "").strip()
-        num = str(pin.get("num") or "").strip()
+    for raw_pin in raw_sch.get("sch_pins") or []:
+        if not isinstance(raw_pin, dict):
+            continue
+        pin_out = dict(raw_pin)
+        pin_type = _normalize_pin_type(raw_pin)
+        if pin_type is not None:
+            pin_out["pin_type"] = pin_type
+        for nc_key in ("no_connect", "noConnect", "isNoConnect", "nc"):
+            if nc_key in raw_pin and raw_pin[nc_key] is not None:
+                parsed_nc = _parse_bool_flag(raw_pin[nc_key])
+                if parsed_nc is not None:
+                    pin_out["no_connect"] = parsed_nc
+                    break
+        sch_pins.append(pin_out)
+
+        net = str(pin_out.get("net") or "").strip()
+        comp = str(pin_out.get("comp") or "").strip()
+        num = str(pin_out.get("num") or "").strip()
         if net and comp:
             netlist.setdefault(net, []).append(f"{comp}.{num}" if num else comp)
 
     result: dict[str, Any] = {
         "source": {"eda": "easyeda-pro"},
-        "sch_components": raw_sch.get("sch_components") or [],
-        "sch_pins": raw_sch.get("sch_pins") or [],
+        "sch_components": sch_components,
+        "sch_pins": sch_pins,
         "sch_wires": raw_sch.get("sch_wires") or [],
         "netlist": netlist,
     }
@@ -757,12 +1437,34 @@ def normalize_sch_payload(raw_sch: dict[str, Any], normalized_pcb: dict[str, Any
                 "y": c["y"],
                 "layer": c["layer"],
             }
-            for key in ("rotation", "bbox", "courtyard", "package"):
+            for key in (
+                "rotation", "bbox", "courtyard", "package",
+                "voltage_rating", "shielded", "power_diss_w", "pitch_mm", "thermal",
+            ):
                 if key in c and c[key] is not None and c[key] != "":
                     entry[key] = c[key]
             pcb_comps.append(entry)
         result["pcb_components"] = pcb_comps
-        result["pcb_pads"] = [{"comp": p["comp"], "num": p["num"], "net": p["net"], "x": p["x"], "y": p["y"], "layer": p["layer"]} for p in normalized_pcb.get("pads") or [] if p.get("comp")]
+        result["pcb_pads"] = [
+            {"comp": p["comp"], "num": p["num"], "net": p["net"], "x": p["x"], "y": p["y"], "layer": p["layer"]}
+            for p in normalized_pcb.get("pads") or []
+            if p.get("comp")
+        ]
+
+    field_sources: dict[str, str] = {}
+    for mkey in _MANIFEST_PASSTHROUGH_KEYS:
+        val, src = _merge_passthrough_field(raw_sch, manifest, mkey)
+        field_sources[mkey] = src
+        if src != "absent":
+            result[mkey] = val
+
+    elec_keys = ("voltage_rating", "shielded", "power_diss_w", "pitch_mm", "thermal")
+    summary_counts = {
+        "sch_pins_with_pin_type": sum(1 for p in sch_pins if "pin_type" in p),
+        "sch_pins_with_no_connect": sum(1 for p in sch_pins if "no_connect" in p),
+        "sch_components_with_electrical_meta": sum(1 for c in sch_components if any(k in c for k in elec_keys)),
+    }
+    result["metadata_coverage"] = _build_metadata_coverage(field_sources, summary_counts)
     return result
 
 
@@ -786,21 +1488,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_pcb.add_argument("input", help="Input raw PCB JSON file (or '-' for stdin)")
     p_pcb.add_argument("-o", "--output", default="-", help="Output JSON path (default: stdout)")
     p_pcb.add_argument("--units", choices=("mm", "mil"), default="mm", help="Output coordinate units (default: mm)")
+    p_pcb.add_argument("--rules-manifest", help="Optional rules manifest JSON sidecar to merge missing metadata fields")
     p_sch = sub.add_parser("normalize-sch", help="Normalize raw EasyEDA Pro Schematic JSON for pcb_sch_check.py")
     p_sch.add_argument("input", help="Input raw Schematic JSON file (or '-' for stdin)")
     p_sch.add_argument("--pcb-json", help="Optional normalized board_export.json to append PCB placement proximity")
+    p_sch.add_argument("--rules-manifest", help="Optional rules manifest JSON sidecar to merge missing metadata fields")
     p_sch.add_argument("-o", "--output", default="-", help="Output JSON path (default: stdout)")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    manifest = _read_json(args.rules_manifest) if getattr(args, "rules_manifest", None) else None
     if args.command == "normalize-pcb":
-        _write_json(normalize_pcb_payload(_read_json(args.input), units=args.units), args.output)
+        _write_json(normalize_pcb_payload(_read_json(args.input), units=args.units, rules_manifest=manifest), args.output)
         return 0
     if args.command == "normalize-sch":
         pcb = _read_json(args.pcb_json) if args.pcb_json else None
-        _write_json(normalize_sch_payload(_read_json(args.input), normalized_pcb=pcb), args.output)
+        _write_json(normalize_sch_payload(_read_json(args.input), normalized_pcb=pcb, rules_manifest=manifest), args.output)
         return 0
     return 0
 
