@@ -136,6 +136,17 @@ def run_audit(raw: Dict[str, Any], config: Optional[SIConfig] = None) -> Dict[st
     p2_cfg = _to_p2_config(cfg)
 
     findings: List[Finding] = []
+    for msg in board1.stackup_warnings:
+        findings.append(
+            Finding(
+                check="stackup_validation",
+                severity="WARN",
+                net="BOARD",
+                layer="ALL",
+                message=msg,
+                details={"subcheck": "stackup_warning"},
+            )
+        )
     if "reference_plane_split_crossing" in enabled:
         findings.extend(_convert_p1_finding(f) for f in check_reference_plane_split_crossing(board1, p1_cfg))
     if "ref_plane_transition_return" in enabled:
@@ -262,7 +273,7 @@ def format_text_report(
     grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for f in findings:
         grouped[f["check"]].append(f)
-    for chk in ALL_CHECKS:
+    for chk in list(ALL_CHECKS) + [c for c in sorted(grouped.keys()) if c not in ALL_CHECKS]:
         items = sorted(grouped.get(chk, []), key=sev_key)
         if not items:
             continue

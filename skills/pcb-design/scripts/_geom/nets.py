@@ -169,6 +169,10 @@ def _match_keepout_zone(
     return None
 
 
+_ACUTE_BAD_ANGLE_KINDS = frozenset({"acute_micro_hook", "acute_angle", "acute_junction"})
+_RF_FEEDLINE_RE = re.compile(r"(?:FEED(?:LINE)?|50OHM|50_OHM)", re.IGNORECASE)
+
+
 def _apply_manifest_exemptions(findings: list[Finding], config: CheckConfig) -> list[Finding]:
     manifest = config.rules_manifest
     if not isinstance(manifest, dict):
@@ -183,6 +187,11 @@ def _apply_manifest_exemptions(findings: list[Finding], config: CheckConfig) -> 
 
     out: list[Finding] = []
     for f in findings:
+        # Keep acute micro-hooks / acute angles strict even inside RF/keepout zones.
+        if f.check == "bad_angle" and str(f.details.get("kind") or "") in _ACUTE_BAD_ANGLE_KINDS:
+            out.append(f)
+            continue
+
         reason: str | None = None
         net_tokens = _extract_net_tokens(f.net)
 
@@ -192,8 +201,9 @@ def _apply_manifest_exemptions(findings: list[Finding], config: CheckConfig) -> 
                 reason = f"manifest:exemptions.by_check.{f.check}"
 
         if reason is None and rf_nets and f.check in DEFAULT_RF_EXEMPT_CHECKS:
-            if any(_matches_any_glob(tok, rf_nets) for tok in net_tokens):
-                reason = "manifest:exemptions.rf_nets"
+            if not (f.check == "trace_width_uniformity" and any(_RF_FEEDLINE_RE.search(tok) for tok in net_tokens)):
+                if any(_matches_any_glob(tok, rf_nets) for tok in net_tokens):
+                    reason = "manifest:exemptions.rf_nets"
 
         if reason is None and zones:
             zone_name = _match_keepout_zone(f, zones)
@@ -201,10 +211,12 @@ def _apply_manifest_exemptions(findings: list[Finding], config: CheckConfig) -> 
                 reason = f"manifest:keepout:{zone_name}"
 
         if reason is not None:
-            if config.report_info:
-                f.severity = "INFO"
-                f.details = {**f.details, "exempted_by": reason}
-                out.append(f)
+            # Never silently drop: always downgrade to INFO with explicit reason.
+            f.severity = "INFO"
+            f.details = {**f.details, "exempted_by": reason, "exempt_reason": reason}
+            if reason not in f.message:
+                f.message = f"{f.message} [downgraded to INFO: {reason}]"
+            out.append(f)
             continue
         out.append(f)
     return out

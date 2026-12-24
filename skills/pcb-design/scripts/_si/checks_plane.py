@@ -26,6 +26,7 @@ from .models import (
     Component,
     DiffPair,
     EPS,
+    NetSpeedTier,
     Point,
     Pour,
     StackupLayer,
@@ -35,6 +36,7 @@ from .models import (
     _P1Finding,
     _nets_match,
     canonical_layer_name,
+    classify_net_speed_tier,
     is_capacitor,
     is_ground_net,
     is_high_speed_net,
@@ -899,11 +901,18 @@ def check_antipad_slot_crossing(
     diff_nets = board.diff_net_set()
     findings: List[_P1Finding] = []
 
-    # Group HS tracks by their primary adjacent reference layer
+    # Group eligible tracks by their primary adjacent reference layer
     tracks_by_ref_layer: Dict[str, List[Track]] = {}
+    track_tiers: Dict[str, NetSpeedTier] = {}
     for track in sorted(board.tracks, key=lambda t: (t.net, t.layer, t.id)):
-        if not is_high_speed_net(track.net, diff_nets):
+        tier = classify_net_speed_tier(
+            track.net,
+            net_speed_tiers=board.net_speed_tiers,
+            diff_nets=diff_nets,
+        )
+        if tier == NetSpeedTier.STANDARD:
             continue
+        track_tiers[track.id] = tier
         adj = adjacent_reference_layers(track.layer, board)
         if not adj:
             continue
@@ -964,13 +973,27 @@ def check_antipad_slot_crossing(
                     for a, b in cluster_edges
                 )
                 if len(hit_vias) >= 2 and near_spine:
-                    severity = (
-                        "ERROR"
-                        if len(cluster) >= config.antipad_cluster_error_count
-                        else "WARN"
-                    )
+                    tier = track_tiers.get(track.id, NetSpeedTier.HIGH_SPEED)
+                    if tier == NetSpeedTier.STATIC_OR_COIL:
+                        severity = "INFO"
+                    else:
+                        severity = (
+                            "ERROR"
+                            if len(cluster) >= config.antipad_cluster_error_count
+                            else "WARN"
+                        )
                     cx = sum(v.x for v in hit_vias) / len(hit_vias)
                     cy = sum(v.y for v in hit_vias) / len(hit_vias)
+                    details: Dict[str, Any] = {
+                        "track_id": track.id,
+                        "ref_layer": ref_layer_name,
+                        "cluster_size": len(cluster),
+                        "cluster_via_ids": [v.id for v in cluster],
+                        "crossed_via_ids": sorted(v.id for v in hit_vias),
+                        "speed_tier": tier.value,
+                    }
+                    if tier == NetSpeedTier.STATIC_OR_COIL:
+                        details["downgraded_reason"] = "static_or_coil"
                     findings.append(
                         _P1Finding(
                             rule="antipad_slot_crossing",
@@ -983,13 +1006,7 @@ def check_antipad_slot_crossing(
                                 f"of {len(cluster)} vias on {ref_layer_name} "
                                 f"(intersects {len(hit_vias)} anti-pads)"
                             ),
-                            details={
-                                "track_id": track.id,
-                                "ref_layer": ref_layer_name,
-                                "cluster_size": len(cluster),
-                                "cluster_via_ids": [v.id for v in cluster],
-                                "crossed_via_ids": sorted(v.id for v in hit_vias),
-                            },
+                            details=details,
                         )
                     )
 

@@ -6,6 +6,7 @@ import json
 import math
 import re
 import statistics
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -149,10 +150,43 @@ def _detect_unit_scale(raw: Dict[str, Any]) -> Tuple[str, float]:
     return ("auto->mm", 1.0)
 
 
+_NON_COPPER_STACKUP_TYPES = frozenset(
+    {"dielectric", "core", "prepreg", "substrate", "soldermask", "silkscreen", "paste", "mask"}
+)
+
+
+def _extract_stackup_list(raw_stackup: Any) -> List[Dict[str, Any]]:
+    """Normalize stackup payload (list or dict wrapper) into a list of layer dicts."""
+    if raw_stackup is None:
+        return []
+    items: Any = None
+    if isinstance(raw_stackup, list):
+        items = raw_stackup
+    elif isinstance(raw_stackup, dict):
+        for key in ("layers", "stackup", "copper_layers"):
+            cand = raw_stackup.get(key)
+            if isinstance(cand, list):
+                items = cand
+                break
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict)]
+
+
+def _count_copper_layers(raw_list: Sequence[Dict[str, Any]]) -> int:
+    return sum(
+        1
+        for item in raw_list
+        if str(item.get("type", item.get("layer_type", "signal"))).strip().lower()
+        not in _NON_COPPER_STACKUP_TYPES
+    )
+
+
 def _estimate_copper_layer_count(raw: Dict[str, Any]) -> Optional[int]:
-    raw_stackup = raw.get("stackup")
-    if isinstance(raw_stackup, list) and raw_stackup:
-        return len(raw_stackup)
+    raw_list = _extract_stackup_list(raw.get("stackup"))
+    if raw_list:
+        copper_count = _count_copper_layers(raw_list)
+        return copper_count if copper_count > 0 else len(raw_list)
     seen: Set[str] = set()
     for key in ("tracks", "lines", "pads", "pours", "planes", "components", "footprints", "cutouts", "slots"):
         for item in raw.get(key) or []:
@@ -178,12 +212,34 @@ def _estimate_copper_layer_count(raw: Dict[str, Any]) -> Optional[int]:
     return None
 
 
-def _infer_stackup(raw: Dict[str, Any], pours: Sequence[Pour], tracks: Sequence[Track]) -> List[StackupLayer]:
+def _infer_stackup(
+    raw: Dict[str, Any],
+    pours: Sequence[Pour],
+    tracks: Sequence[Track],
+    stackup_warnings: Optional[List[str]] = None,
+) -> List[StackupLayer]:
     raw_stackup = raw.get("stackup")
-    if raw_stackup:
+    raw_list = _extract_stackup_list(raw_stackup)
+    if raw_stackup is not None and not raw_list:
+        msg = (
+            "Stackup was provided but yielded no valid layer dicts after filtering; "
+            "refusing to silently assume a valid 2-layer stackup."
+        )
+        warnings.warn(msg, UserWarning, stacklevel=2)
+        if stackup_warnings is not None:
+            stackup_warnings.append(msg)
+    if raw_list:
+        copper_count = _count_copper_layers(raw_list)
+        if copper_count > 0 and copper_count % 2 == 1:
+            msg = (
+                f"Stackup has an odd copper layer count ({copper_count}); "
+                "verify stackup layer definitions."
+            )
+            warnings.warn(msg, UserWarning, stacklevel=2)
+            if stackup_warnings is not None:
+                stackup_warnings.append(msg)
         layers: List[StackupLayer] = []
         # Pre-pass for z_mm and dielectric_below_mm
-        raw_list = list(raw_stackup)
         n = len(raw_list)
         z_cursor = 0.0
         below_list: List[Optional[float]] = []
@@ -257,6 +313,36 @@ def _infer_stackup(raw: Dict[str, Any], pours: Sequence[Pour], tracks: Sequence[
         StackupLayer(name="Top", layer_type="signal", index=0, z_mm=0.0, dielectric_below_mm=1.50, dielectric_above_mm=None),
         StackupLayer(name="Bottom", layer_type="plane", index=1, z_mm=1.50, dielectric_below_mm=None, dielectric_above_mm=1.50),
     ]
+
+
+def _extract_net_speed_tiers(raw: Dict[str, Any]) -> Dict[str, str]:
+    """Collect explicit manifest/netclass speed-tier overrides keyed by net name."""
+    tiers: Dict[str, str] = {}
+    for key in ("net_speed_tiers", "net_tiers"):
+        mapping = raw.get(key)
+        if isinstance(mapping, dict):
+            for net_name, val in mapping.items():
+                if net_name and isinstance(val, str) and val.strip():
+                    tiers[str(net_name).strip()] = val.strip()
+    for key in ("netclasses", "net_classes"):
+        nc_map = raw.get(key)
+        if not isinstance(nc_map, dict):
+            continue
+        for k, v in nc_map.items():
+            if isinstance(v, str) and v.strip():
+                # Mapping: net_name -> class_name (e.g. "USB_DP": "USB2_FS")
+                tiers[str(k).strip()] = v.strip()
+            elif isinstance(v, dict):
+                tier_val = v.get("speed_tier") or v.get("tier") or v.get("class")
+                if isinstance(v.get("nets"), list) and tier_val:
+                    # Mapping: class_name -> {"nets": [...], "speed_tier": ...}
+                    for net_name in v["nets"]:
+                        if net_name:
+                            tiers[str(net_name).strip()] = str(tier_val).strip()
+                elif isinstance(tier_val, str) and tier_val.strip():
+                    # Mapping: net_name -> {"speed_tier": ...}
+                    tiers[str(k).strip()] = tier_val.strip()
+    return tiers
 
 
 def parse_board(raw: Dict[str, Any]) -> BoardData:
@@ -391,6 +477,8 @@ def parse_board(raw: Dict[str, Any]) -> BoardData:
                 neg_net=str(neg),
                 width_mm=float(item["width_mm"]) if item.get("width_mm") is not None else None,
                 spacing_mm=float(item["spacing_mm"]) if item.get("spacing_mm") is not None else None,
+                interface=str(item.get("interface", "") or ""),
+                speed_tier=str(item.get("speed_tier", "") or item.get("netclass", "") or ""),
             )
         )
 
@@ -493,7 +581,9 @@ def parse_board(raw: Dict[str, Any]) -> BoardData:
             )
         )
 
-    stackup = _infer_stackup(raw, pours, tracks)
+    stackup_warnings: List[str] = []
+    stackup = _infer_stackup(raw, pours, tracks, stackup_warnings=stackup_warnings)
+    net_speed_tiers = _extract_net_speed_tiers(raw)
 
     return BoardData(
         units_input=units_input,
@@ -507,6 +597,8 @@ def parse_board(raw: Dict[str, Any]) -> BoardData:
         board_outline=board_outline,
         cutouts=cutouts,
         components=components,
+        net_speed_tiers=net_speed_tiers,
+        stackup_warnings=stackup_warnings,
     )
 
 
@@ -573,6 +665,7 @@ def _P2load_board_from_dict(data: Dict[str, Any]) -> _P2BoardData:
             ),
             name=str(dp.get("name", "")),
             interface=str(dp.get("interface", "")),
+            speed_tier=str(dp.get("speed_tier", "") or dp.get("netclass", "") or ""),
         )
         for dp in data.get("diff_pairs", ())
     ]
@@ -597,6 +690,7 @@ def _P2load_board_from_dict(data: Dict[str, Any]) -> _P2BoardData:
         clock_nets=set(str(n) for n in data.get("clock_nets", ())),
         hs_nets=set(str(n) for n in data.get("hs_nets", ())),
         rf_nets=set(str(n) for n in data.get("rf_nets", ())),
+        net_speed_tiers=_extract_net_speed_tiers(data),
     )
 
 
@@ -642,6 +736,8 @@ def _board1_to_p2(board1: BoardData) -> _P2BoardData:
             name=dp.name,
             pos_net=dp.pos_net,
             neg_net=dp.neg_net,
+            interface=dp.interface,
+            speed_tier=dp.speed_tier,
         )
         for dp in board1.diff_pairs
     ]
@@ -666,4 +762,5 @@ def _board1_to_p2(board1: BoardData) -> _P2BoardData:
         diff_pairs=diff_pairs,
         stackup=stackup,
         pours_nets=power_or_gnd_nets,
+        net_speed_tiers=dict(board1.net_speed_tiers),
     )

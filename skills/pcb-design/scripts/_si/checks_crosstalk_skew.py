@@ -10,6 +10,7 @@ from _pcb_common import point_to_segment_dist as _common_point_to_segment_dist
 
 from .models import (
     MM_PER_MIL,
+    NetSpeedTier,
     SEVERITY_RANK,
     SPEED_OF_LIGHT_MM_GHZ,
     STRICT_SKEW_RE,
@@ -25,6 +26,7 @@ from .models import (
     _is_clock_or_periodic_net,
     _is_hs_or_rf_or_clock_net,
     _is_power_or_gnd_net,
+    classify_net_speed_tier,
 )
 
 
@@ -766,10 +768,45 @@ def diff_pair_local_skew(
             continue
 
         late_compensation = total_end_skew <= threshold
-        severity = "ERROR" if max_local_skew > 2.0 * threshold else "WARN"
+        dp_netclass = dp.speed_tier or dp.interface
+        pos_tier = classify_net_speed_tier(
+            dp.pos_net,
+            net_speed_tiers=board.net_speed_tiers,
+            netclass=dp_netclass,
+            diff_nets={dp.pos_net, dp.neg_net},
+        )
+        neg_tier = classify_net_speed_tier(
+            dp.neg_net,
+            net_speed_tiers=board.net_speed_tiers,
+            netclass=dp_netclass,
+            diff_nets={dp.pos_net, dp.neg_net},
+        )
+        if pos_tier == NetSpeedTier.STATIC_OR_COIL and neg_tier == NetSpeedTier.STATIC_OR_COIL:
+            dp_tier = NetSpeedTier.STATIC_OR_COIL
+            severity = "INFO"
+        else:
+            dp_tier = (
+                NetSpeedTier.HIGH_SPEED
+                if NetSpeedTier.HIGH_SPEED in (pos_tier, neg_tier)
+                else NetSpeedTier.STANDARD
+            )
+            severity = "ERROR" if max_local_skew > 2.0 * threshold else "WARN"
         pair_label = dp.name or f"{dp.pos_net}/{dp.neg_net}"
 
         late_note = " (compensated too late near the far end)" if late_compensation else ""
+        metrics: Dict[str, Any] = {
+            "max_local_skew_mm": round(max_local_skew, 4),
+            "total_end_skew_mm": round(total_end_skew, 4),
+            "threshold_mm": round(threshold, 4),
+            "worst_coord_mm": [round(worst_coord[0], 4), round(worst_coord[1], 4)],
+            "worst_offset_along_pair_mm": round(worst_s_p, 4),
+            "late_compensation": late_compensation,
+            "total_len_p_mm": round(total_p, 4),
+            "total_len_n_mm": round(total_n, 4),
+            "speed_tier": dp_tier.value,
+        }
+        if dp_tier == NetSpeedTier.STATIC_OR_COIL:
+            metrics["downgraded_reason"] = "static_or_coil"
         findings.append(
             _P2Finding(
                 check="diff_pair_local_skew",
@@ -781,16 +818,7 @@ def diff_pair_local_skew(
                 ),
                 nets=(dp.pos_net, dp.neg_net),
                 coord_mm=worst_coord,
-                metrics={
-                    "max_local_skew_mm": round(max_local_skew, 4),
-                    "total_end_skew_mm": round(total_end_skew, 4),
-                    "threshold_mm": round(threshold, 4),
-                    "worst_coord_mm": [round(worst_coord[0], 4), round(worst_coord[1], 4)],
-                    "worst_offset_along_pair_mm": round(worst_s_p, 4),
-                    "late_compensation": late_compensation,
-                    "total_len_p_mm": round(total_p, 4),
-                    "total_len_n_mm": round(total_n, 4),
-                },
+                metrics=metrics,
                 recommendation=(
                     "Add serpentine length matching as close to the mismatch source as possible "
                     "so intra-pair skew does not accumulate along the route (TI SLLA414 §3.3)."

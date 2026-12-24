@@ -349,9 +349,13 @@ class PcbSilkscreenCheckTests(unittest.TestCase):
         report = sc.run_audit(board, sc.CheckConfig(enabled_checks=("silk_to_pad",)))
         self.assertFalse(report["summary"]["passed"])
         findings = report["findings"]
-        self.assertTrue(all(f["severity"] == "ERROR" for f in findings))
-
         by_key = {(f["details"].get("text_id") or f["details"].get("line_id")): f for f in findings}
+        self.assertEqual(by_key["t_own"]["severity"], "ERROR")
+        self.assertEqual(by_key["t_foreign"]["severity"], "ERROR")
+        self.assertEqual(by_key["t_board"]["severity"], "ERROR")
+        self.assertEqual(by_key["l_foreign"]["severity"], "ERROR")
+        self.assertEqual(by_key["l_own"]["severity"], "INFO")
+
         self.assertFalse(by_key["t_own"]["details"]["is_foreign_pad"])
         self.assertEqual(by_key["t_own"]["details"]["pad_ownership"], "own")
 

@@ -25,7 +25,39 @@ from .models import (
     Segment,
     Via,
 )
-from .nets import _match_diff_rule, _match_manifest_diff_rule
+from .nets import _manifest_net_classes, _match_diff_rule, _match_manifest_diff_rule, _matches_any_glob
+
+
+def _resolve_diff_protocol_tier(dp: DiffPair, config: CheckConfig) -> tuple[str, str, str]:
+    """Fail-closed protocol tier resolver for diff_pair_uncoupled.
+
+    Returns (tier_name, base_severity, source).
+    Unclassified USB/diff pairs default to USB2_HS (ERROR).
+    Only manifest/netclass-declared USB2_FS or STATIC_OR_COIL relaxes severity.
+    """
+    _, manifest_rule = _match_manifest_diff_rule([dp.name, dp.pos_net, dp.neg_net], config)
+    if manifest_rule is not None:
+        raw_tier = str(
+            manifest_rule.get("protocol_tier") or manifest_rule.get("class") or ""
+        ).strip().upper()
+        if raw_tier in ("USB2_FS", "USB_FS"):
+            return "USB2_FS", "WARN", "manifest"
+        if raw_tier in ("STATIC_OR_COIL", "STATIC", "COIL", "NFC_13M56", "RF_ANTENNA"):
+            return "STATIC_OR_COIL", "INFO", "manifest"
+        if raw_tier in ("USB2_HS", "USB2", "USB3", "USB3_PCIE_SATA_HDMI", "HDMI", "MIPI", "SUPERSPEED"):
+            return "USB2_HS", "ERROR", "manifest"
+
+    nc = _manifest_net_classes(config)
+    probe = [dp.name, dp.pos_net, dp.neg_net]
+    for cls_key, tier_name, sev in (
+        ("usb2_fs", "USB2_FS", "WARN"),
+        ("static_or_coil", "STATIC_OR_COIL", "INFO"),
+    ):
+        pats = nc.get(cls_key, [])
+        if pats and any(_matches_any_glob(tok, pats) for tok in probe if tok):
+            return tier_name, sev, "net_class"
+
+    return "USB2_HS", "ERROR", "default_fail_closed"
 
 
 _VIA_BARREL_MM = 0.8  # Approximate Z-axis barrel delay equivalent per through via
@@ -281,6 +313,7 @@ def check_diff_pairs(
                 ):
                     grouped_runs[key].append(run)
 
+        proto_tier, tier_sev, proto_src = _resolve_diff_protocol_tier(dp, config)
         for (layer, kind), grp in sorted(grouped_runs.items()):
             total_len = sum(r["length"] for r in grp)
             all_dists = [d for r in grp for d in r["dists"]]
@@ -291,7 +324,7 @@ def check_diff_pairs(
             all_seg_ids = {sid for r in grp for sid in r["seg_ids"]}
 
             eff_kind = kind
-            sev = "ERROR"
+            sev = tier_sev
             if (
                 kind == "uncoupled_spacing"
                 and pair_skew_ok
@@ -300,7 +333,7 @@ def check_diff_pairs(
                 and len(all_seg_ids) >= 2
             ):
                 eff_kind = "length_tuning_meander"
-                sev = "WARN"
+                sev = "INFO" if tier_sev == "INFO" else "WARN"
 
             run_note = f", {len(grp)} runs" if len(grp) > 1 else ""
             run_summaries = [
@@ -321,7 +354,8 @@ def check_diff_pairs(
                     message=(
                         f"Diff pair {dp.name} {eff_kind} on layer {layer} "
                         f"(partner on {','.join(other_ls)}): total length {total_len:.2f} mm{run_note}, "
-                        f"max dist {max_d:.2f} mm > limit {max_dist:.2f} mm"
+                        f"max dist {max_d:.2f} mm > limit {max_dist:.2f} mm "
+                        f"[tier={proto_tier}]"
                     ),
                     coords_mm=[_round_pt(*worst_run["start"]), _round_pt(*worst_run["end"])],
                     details={
@@ -338,6 +372,8 @@ def check_diff_pairs(
                         "mean_dist_mm": round(mean_d, 3),
                         "threshold_mm": round(max_dist, 3),
                         "nominal_pitch_mm": round(nom_pitch, 3),
+                        "protocol_tier": proto_tier,
+                        "protocol_tier_source": proto_src,
                     },
                 )
             )

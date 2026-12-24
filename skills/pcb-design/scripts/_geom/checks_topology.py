@@ -611,6 +611,7 @@ def check_bad_angles(
     pads_by_net: dict[str, list[Pad]] | None = None,
     vias_by_net: dict[str, list[Via]] | None = None,
     diff_pairs: list[DiffPair] | None = None,
+    all_pads: list[Pad] | None = None,
 ) -> list[Finding]:
     findings: list[Finding] = []
     snap = config.snap_tol_mm
@@ -623,6 +624,14 @@ def check_bad_angles(
 
     w_min_band = config.weave_angle_min_deg - tol
     w_max_band = config.weave_angle_max_deg + tol
+
+    pads_by_comp_layer: dict[tuple[str, str], list[Pad]] = defaultdict(list)
+    pad_pool = all_pads if all_pads is not None else [
+        p for plist in (pads_by_net or {}).values() for p in plist
+    ]
+    for p in pad_pool:
+        if p.comp:
+            pads_by_comp_layer[(p.comp, p.layer)].append(p)
 
     for net, raw_segs in sorted(segments_by_net.items()):
         is_critical = is_high_speed_or_rf(net, diff_net_set)
@@ -1015,7 +1024,32 @@ def check_bad_angles(
                                 seen_pad_exits.add(key)
                                 vertex_flagged_seg_ids.add(s.seg_id)
                                 pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else p.pad_id
-                                sev = "ERROR" if (is_critical or config.strict_angles) else "WARN"
+                                min_pitch: float | None = None
+                                if p.comp:
+                                    comp_peers = [
+                                        q for q in pads_by_comp_layer.get((p.comp, p.layer), [])
+                                        if q.pad_id != p.pad_id
+                                    ]
+                                    if comp_peers:
+                                        min_pitch = min(math.hypot(p.x - q.x, p.y - q.y) for q in comp_peers)
+                                is_fine_pitch = min_pitch is not None and min_pitch <= 0.65 + EPS
+                                if is_fine_pitch or config.strict_angles:
+                                    sev = "ERROR"
+                                elif is_critical:
+                                    sev = "WARN"
+                                else:
+                                    sev = "INFO"
+                                details_ob: dict[str, Any] = {
+                                    "angle_deg": round(axis_dev, 2),
+                                    "kind": "pad_oblique_exit",
+                                    "pad_id": p.pad_id,
+                                    "pad_label": pad_label,
+                                    "is_critical_net": is_critical,
+                                    "is_fine_pitch": is_fine_pitch,
+                                    "segment_ids": [s.seg_id],
+                                }
+                                if min_pitch is not None:
+                                    details_ob["pad_pitch_mm"] = round(min_pitch, 4)
                                 findings.append(
                                     Finding(
                                         check="bad_angle",
@@ -1025,16 +1059,10 @@ def check_bad_angles(
                                         message=(
                                             f"pad_oblique_exit ({axis_dev:.1f} deg off pad axis) on net {net} "
                                             f"layer {layer} exiting rectangular SMD pad {pad_label} at ({px:.2f}, {py:.2f}) mm"
+                                            + (f" (fine-pitch {min_pitch:.3f} mm <= 0.65 mm)" if is_fine_pitch and min_pitch is not None else "")
                                         ),
                                         coords_mm=[_round_pt(px, py)],
-                                        details={
-                                            "angle_deg": round(axis_dev, 2),
-                                            "kind": "pad_oblique_exit",
-                                            "pad_id": p.pad_id,
-                                            "pad_label": pad_label,
-                                            "is_critical_net": is_critical,
-                                            "segment_ids": [s.seg_id],
-                                        },
+                                        details=details_ob,
                                     )
                                 )
 
@@ -1768,8 +1796,11 @@ def _node_anchor_type(
     net_vias: list[Via],
     net_pours: list[Pour],
     snap: float,
+    other_segs: list[Segment] | None = None,
+    self_orig_ids: set[str] | None = None,
 ) -> str | None:
-    """Return anchor kind ('pad', 'via', 'pour') if (x, y) on `layer` terminates legally."""
+    """Return anchor kind ('pad', 'via', 'pour', 'track_body', 'track_body_marginal')
+    if (x, y) on `layer` terminates on or grazes a legal same-net anchor."""
     tol = max(snap, seg_w * 0.5, 0.05)
     for p in net_pads:
         if not p.is_through_hole and p.layer != layer:
@@ -1785,6 +1816,22 @@ def _node_anchor_type(
             return "via"
     if net_pours and _pt_in_same_net_pour(x, y, layer, net_pours, tol):
         return "pour"
+    if other_segs:
+        skip_ids = self_orig_ids or set()
+        marginal = False
+        for other in other_segs:
+            if other.layer != layer or other.seg_id in skip_ids or other.length <= 1e-4:
+                continue
+            d = math.sqrt(_pt_to_seg_dist_sq(x, y, other)[0])
+            other_w = other.width if other.width > 0 else 0.0
+            half_sum = 0.5 * (seg_w + other_w)
+            min_overlap = max(0.05, 0.25 * min(seg_w, other_w))
+            if d <= half_sum - min_overlap + EPS:
+                return "track_body"
+            if d <= half_sum + EPS:
+                marginal = True
+        if marginal:
+            return "track_body_marginal"
     return None
 
 
@@ -1869,7 +1916,7 @@ def check_dangling_trace_stub(
                 adj[u].append((v, eid, seg, orig_id))
                 adj[v].append((u, eid, seg, orig_id))
 
-            # Precompute anchor status per node
+            # Precompute anchor status per node (including same-layer, same-net track_body)
             anchors: list[str | None] = [
                 _node_anchor_type(
                     nodes[nid][0],
@@ -1880,6 +1927,8 @@ def check_dangling_trace_stub(
                     net_vias,
                     net_pours,
                     snap,
+                    other_segs=layer_segs,
+                    self_orig_ids={orig_id for _, _, _, orig_id in adj[nid]},
                 )
                 for nid in range(len(nodes))
             ]
@@ -1889,6 +1938,30 @@ def check_dangling_trace_stub(
                 if len(adj[tip_nid]) != 1:
                     continue
                 tip_anchor = anchors[tip_nid]
+                if tip_anchor == "track_body_marginal":
+                    tx_m, ty_m = nodes[tip_nid]
+                    _, first_eid_m, first_seg_m, first_orig_m = adj[tip_nid][0]
+                    visited_eids.add(first_eid_m)
+                    findings.append(
+                        Finding(
+                            check="dangling_trace_stub",
+                            severity="WARN",
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"Trace endpoint on net {net} layer {layer} at ({tx_m:.2f}, {ty_m:.2f}) mm "
+                                f"grazes same-net track body (marginal copper overlap / centerline offset)"
+                            ),
+                            coords_mm=[_round_pt(tx_m, ty_m)],
+                            details={
+                                "kind": "marginal_track_body_overlap",
+                                "tip_mm": _round_pt(tx_m, ty_m),
+                                "segment_width_mm": round(first_seg_m.width, 4),
+                                "segment_ids": [first_orig_m],
+                            },
+                        )
+                    )
+                    continue
                 tip_in_pour_halo = False
                 if tip_anchor == "pour":
                     tx_c, ty_c = nodes[tip_nid]

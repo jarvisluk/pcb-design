@@ -114,6 +114,18 @@ NAMED_DIFF_CLASSES: dict[str, dict[str, float | int | None]] = {
 }
 
 
+FAB_PRESETS: dict[str, dict[str, float]] = {
+    "default": {
+        "warn_annular_ring_mm": 0.10,
+        "error_annular_ring_mm": 0.10,
+    },
+    "jlcpcb-4l-std": {
+        "warn_annular_ring_mm": 0.10,
+        "error_annular_ring_mm": 0.075,
+    },
+}
+
+
 DEFAULT_RF_EXEMPT_CHECKS: tuple[str, ...] = (
     "narrow_serpentine",
     "bad_angle",
@@ -121,6 +133,7 @@ DEFAULT_RF_EXEMPT_CHECKS: tuple[str, ...] = (
     "staircase_routing",
     "gnd_stitching_via_distance",
     "dangling_trace_stub",
+    "trace_width_uniformity",
 )
 
 
@@ -132,6 +145,7 @@ DEFAULT_KEEPOUT_EXEMPT_CHECKS: tuple[str, ...] = (
     "gnd_stitching_via_distance",
     "closed_loop",
     "dangling_trace_stub",
+    "trace_width_uniformity",
 )
 
 
@@ -267,6 +281,8 @@ class Pad:
     num: str = ""
     rotation: float = 0.0
     shape: str = ""
+    has_paste: bool | None = None
+    is_test_pad: bool = False
 
 
 @dataclass(frozen=True)
@@ -379,7 +395,10 @@ class CheckConfig:
     via_pad_clearance_mm: float = 0.15
     min_via_drill_mm: float = 0.15
     min_via_pad_mm: float = 0.25
+    fab_preset: str = "default"
     min_annular_ring_mm: float = 0.10
+    warn_annular_ring_mm: float = 0.10
+    error_annular_ring_mm: float | None = None
     annular_ring_tol_mm: float = 0.002
     max_thermal_via_drill_mm: float = 0.30
     crystal_max_len_mm: float = 8.0

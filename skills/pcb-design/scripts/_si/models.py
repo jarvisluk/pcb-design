@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import asdict, dataclass, field
+from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 
@@ -157,6 +158,14 @@ class Pad:
         return (self.x, self.y)
 
 
+class NetSpeedTier(str, Enum):
+    """3-tier speed classification with fail-closed defaults."""
+
+    HIGH_SPEED = "HIGH_SPEED"
+    STANDARD = "STANDARD"
+    STATIC_OR_COIL = "STATIC_OR_COIL"
+
+
 @dataclass(frozen=True)
 class DiffPair:
     name: str
@@ -164,6 +173,8 @@ class DiffPair:
     neg_net: str
     width_mm: Optional[float] = None
     spacing_mm: Optional[float] = None
+    interface: str = ""
+    speed_tier: str = ""
 
 
 @dataclass(frozen=True)
@@ -258,6 +269,8 @@ class BoardData:
     board_outline: Optional[Polygon]
     cutouts: List[Cutout]
     components: List[Component]
+    net_speed_tiers: Dict[str, str] = field(default_factory=dict)
+    stackup_warnings: List[str] = field(default_factory=list)
 
     def diff_net_set(self) -> Set[str]:
         nets: Set[str] = set()
@@ -332,16 +345,97 @@ MM_PER_MIL = 0.0254
 
 
 CLOCK_PERIODIC_RE = re.compile(
-    r"(?:CLK|SCK|SCLK|MCLK|XTAL|OSC|SW|PWM)",
+    r"(?:^|[^A-Za-z0-9])"
+    r"(?:(?:REF)?CLK[0-9]*|SCK[0-9]*|SCLK[0-9]*|MCLK[0-9]*|XTAL[0-9]*|OSC[0-9]*|SW[0-9]*|PWM[0-9]*)"
+    r"(?:$|[^A-Za-z0-9])",
     re.IGNORECASE,
 )
 
 
 HIGH_SPEED_NET_RE = re.compile(
-    r"(?:DDR|DQS|USB|PCIE|HDMI|SATA|MIPI|ETH|SDIO|QSPI|RGMII|SGMII|SERDES|RF|ANT|"
-    r"TX[PN_\d]|RX[PN_\d]|CLK|SCK|SCLK|MCLK|XTAL|OSC|PWM|SW)",
+    r"(?:^|[^A-Za-z0-9])"
+    r"(?:DDR[0-9]*|LPDDR[0-9]*|DQS[0-9]*|DQ[0-9]*|USB[0-9]*|PCIE[0-9]*|HDMI[0-9]*|"
+    r"SATA[0-9]*|MIPI[0-9]*|ETH[0-9]*|SDIO[0-9]*|QSPI[0-9]*|RGMII[0-9]*|SGMII[0-9]*|"
+    r"SERDES[0-9]*|RF[0-9]*|ANT[0-9]*|TX[0-9]*|RX[0-9]*|TX[PN]|RX[PN]|"
+    r"(?:REF)?CLK[0-9]*|SCK[0-9]*|SCLK[0-9]*|MCLK[0-9]*|XTAL[0-9]*|OSC[0-9]*|"
+    r"PWM[0-9]*|SW[0-9]*)"
+    r"(?:$|[^A-Za-z0-9])",
     re.IGNORECASE,
 )
+
+
+_COIL_NET_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])"
+    r"(?:COIL[0-9]*|SOLENOID[0-9]*|NFC_COIL[0-9]*|NFC_ANT[0-9]*|INDUCTOR[0-9]*|MOTOR_COIL[0-9]*)"
+    r"(?:$|[^A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+
+_TIER_OVERRIDE_MAP: Dict[str, NetSpeedTier] = {
+    "high_speed": NetSpeedTier.HIGH_SPEED,
+    "hs": NetSpeedTier.HIGH_SPEED,
+    "high-speed": NetSpeedTier.HIGH_SPEED,
+    "uhs": NetSpeedTier.HIGH_SPEED,
+    "usb3": NetSpeedTier.HIGH_SPEED,
+    "usb2_hs": NetSpeedTier.HIGH_SPEED,
+    "standard": NetSpeedTier.STANDARD,
+    "std": NetSpeedTier.STANDARD,
+    "low_speed": NetSpeedTier.STANDARD,
+    "ls": NetSpeedTier.STANDARD,
+    "usb2_fs": NetSpeedTier.STANDARD,
+    "usb_fs": NetSpeedTier.STANDARD,
+    "usb2_ls": NetSpeedTier.STANDARD,
+    "static_or_coil": NetSpeedTier.STATIC_OR_COIL,
+    "static_dc": NetSpeedTier.STATIC_OR_COIL,
+    "static": NetSpeedTier.STATIC_OR_COIL,
+    "dc": NetSpeedTier.STATIC_OR_COIL,
+    "coil": NetSpeedTier.STATIC_OR_COIL,
+}
+
+
+def _parse_speed_tier_override(value: Optional[str]) -> Optional[NetSpeedTier]:
+    if not value:
+        return None
+    norm = value.strip().lower().replace(" ", "_")
+    return _TIER_OVERRIDE_MAP.get(norm)
+
+
+def classify_net_speed_tier(
+    net: Optional[str],
+    net_speed_tiers: Optional[Dict[str, str]] = None,
+    netclass: Optional[str] = None,
+    diff_nets: Optional[Set[str]] = None,
+) -> NetSpeedTier:
+    """Classify net into 3-tier NetSpeedTier with explicit overrides and fail-closed defaults.
+
+    - Unclassified USB (e.g. USB_DP / USB_D_P) stays HIGH_SPEED unless explicitly
+      marked USB2_FS / STANDARD in manifest or netclass.
+    - LED* stays STANDARD (never STATIC_OR_COIL, since LEDs can be PWM/WS2812)
+      unless explicitly marked static DC in manifest.
+    - Only explicit STATIC_OR_COIL (manifest/netclass or pure coil net) yields
+      STATIC_OR_COIL.
+    """
+    if not net:
+        return NetSpeedTier.STANDARD
+    n = net.strip()
+    if net_speed_tiers:
+        for key in (n, n.upper(), n.lower()):
+            if key in net_speed_tiers:
+                override = _parse_speed_tier_override(net_speed_tiers[key])
+                if override is not None:
+                    return override
+    if netclass:
+        override = _parse_speed_tier_override(netclass)
+        if override is not None:
+            return override
+    if _COIL_NET_RE.search(n):
+        return NetSpeedTier.STATIC_OR_COIL
+    if diff_nets and n in diff_nets:
+        return NetSpeedTier.HIGH_SPEED
+    if not is_ground_net(n) and HIGH_SPEED_NET_RE.search(n):
+        return NetSpeedTier.HIGH_SPEED
+    return NetSpeedTier.STANDARD
 
 
 STRICT_SKEW_RE = re.compile(
@@ -408,6 +502,7 @@ class _P2DiffPair:
     neg_net: str
     name: str = ""
     interface: str = ""
+    speed_tier: str = ""
 
 
 @dataclass(frozen=True)
@@ -431,6 +526,7 @@ class _P2BoardData:
     clock_nets: Set[str] = field(default_factory=set)
     hs_nets: Set[str] = field(default_factory=set)
     rf_nets: Set[str] = field(default_factory=set)
+    net_speed_tiers: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

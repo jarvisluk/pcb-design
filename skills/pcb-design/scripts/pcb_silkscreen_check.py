@@ -282,10 +282,13 @@ class CheckConfig:
     units: str = "auto"
     silk_gap_mm: float = 0.0
     pad_clearance_mm: float = 0.15
+    pad_error_clearance_mm: float = 0.10
     hole_clearance_mm: float = 0.15
     edge_clearance_mm: float = 0.20
     min_text_height_mm: float = 0.80
+    hard_min_text_height_mm: float = 0.60
     min_stroke_width_mm: float = 0.15
+    hard_min_stroke_width_mm: float = 0.10
     default_mask_expansion_mm: float = 0.05
     char_aspect: float = 0.65
     hole_severity: str = "ERROR"
@@ -1410,6 +1413,23 @@ def _classify_pad_ownership(silk_owner: str, pad_comp: str) -> tuple[bool, str]:
     return True, "foreign"
 
 
+def _silk_to_pad_severity(
+    is_foreign: bool,
+    ownership: str,
+    silk_type: str,
+    dist: float,
+    err_clr: float,
+) -> str:
+    overlapping = dist <= EPS
+    if is_foreign or ownership == "unknown":
+        if overlapping or dist < err_clr - EPS:
+            return "ERROR"
+        return "WARN"
+    if silk_type == "line":
+        return "INFO"
+    return "ERROR" if overlapping else "WARN"
+
+
 def check_silk_to_pad(
     texts: list[SilkText],
     silk_lines: list[SilkLine],
@@ -1418,6 +1438,7 @@ def check_silk_to_pad(
 ) -> list[Finding]:
     findings: list[Finding] = []
     clr = max(config.pad_clearance_mm, 0.0)
+    err_clr = min(max(config.pad_error_clearance_mm, 0.0), clr)
     pad_aabbs = [p.aabb() for p in pads]
 
     for t in texts:
@@ -1432,11 +1453,12 @@ def check_silk_to_pad(
             if dist <= EPS or dist < clr - EPS:
                 pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else (p.pad_id or "pad")
                 is_foreign, ownership = _classify_pad_ownership(t_owner, p.comp)
+                severity = _silk_to_pad_severity(is_foreign, ownership, "text", dist, err_clr)
                 prefix = "Foreign-pad encroachment: " if is_foreign else ""
                 findings.append(
                     Finding(
                         check="silk_to_pad",
-                        severity="ERROR",
+                        severity=severity,
                         layer=t.layer,
                         element=f"{t.text} -> {pad_label}",
                         message=(
@@ -1459,6 +1481,7 @@ def check_silk_to_pad(
                             "pad_ownership": ownership,
                             "gap_mm": round(dist, 4),
                             "threshold_mm": clr,
+                            "error_clearance_mm": err_clr,
                             "overlapping": dist <= EPS,
                         },
                     )
@@ -1476,11 +1499,12 @@ def check_silk_to_pad(
             if dist <= EPS or dist < clr - EPS:
                 pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else (p.pad_id or "pad")
                 is_foreign, ownership = _classify_pad_ownership(ln_owner, p.comp)
+                severity = _silk_to_pad_severity(is_foreign, ownership, "line", dist, err_clr)
                 prefix = "Foreign-pad encroachment: " if is_foreign else ""
                 findings.append(
                     Finding(
                         check="silk_to_pad",
-                        severity="ERROR",
+                        severity=severity,
                         layer=ln.layer,
                         element=f"{ln.line_id} -> {pad_label}",
                         message=(
@@ -1505,6 +1529,7 @@ def check_silk_to_pad(
                             "pad_ownership": ownership,
                             "gap_mm": round(dist, 4),
                             "threshold_mm": clr,
+                            "error_clearance_mm": err_clr,
                             "overlapping": dist <= EPS,
                         },
                     )
@@ -1784,19 +1809,24 @@ def check_silk_dfm(
 ) -> list[Finding]:
     findings: list[Finding] = []
     min_h = config.min_text_height_mm
+    hard_min_h = min(config.hard_min_text_height_mm, min_h)
     min_sw = config.min_stroke_width_mm
+    hard_min_sw = min(config.hard_min_stroke_width_mm, min_sw)
 
     for t in texts:
         if t.height > 0 and t.height + EPS < min_h:
+            is_err = t.height + EPS < hard_min_h
+            severity = "ERROR" if is_err else "WARN"
+            limit_label = f"hard minimum {hard_min_h:.2f} mm" if is_err else f"minimum {min_h:.2f} mm"
             findings.append(
                 Finding(
                     check="silk_dfm",
-                    severity="ERROR",
+                    severity=severity,
                     layer=t.layer,
                     element=t.text,
                     message=(
                         f"Silkscreen text '{t.text}' ({t.text_id}) on {t.layer} height "
-                        f"{t.height:.3f} mm < minimum {min_h:.2f} mm"
+                        f"{t.height:.3f} mm < {limit_label}"
                     ),
                     coords_mm=[_round_pt(t.obb.cx, t.obb.cy)],
                     details={
@@ -1805,19 +1835,23 @@ def check_silk_dfm(
                         "text_id": t.text_id,
                         "value_mm": round(t.height, 4),
                         "min_mm": min_h,
+                        "hard_min_mm": hard_min_h,
                     },
                 )
             )
         if t.stroke_width > 0 and t.stroke_width + EPS < min_sw:
+            is_err = t.stroke_width + EPS < hard_min_sw
+            severity = "ERROR" if is_err else "WARN"
+            limit_label = f"hard minimum {hard_min_sw:.2f} mm" if is_err else f"minimum {min_sw:.2f} mm"
             findings.append(
                 Finding(
                     check="silk_dfm",
-                    severity="ERROR",
+                    severity=severity,
                     layer=t.layer,
                     element=t.text,
                     message=(
                         f"Silkscreen text '{t.text}' ({t.text_id}) on {t.layer} stroke width "
-                        f"{t.stroke_width:.3f} mm < minimum {min_sw:.2f} mm"
+                        f"{t.stroke_width:.3f} mm < {limit_label}"
                     ),
                     coords_mm=[_round_pt(t.obb.cx, t.obb.cy)],
                     details={
@@ -1826,21 +1860,25 @@ def check_silk_dfm(
                         "text_id": t.text_id,
                         "value_mm": round(t.stroke_width, 4),
                         "min_mm": min_sw,
+                        "hard_min_mm": hard_min_sw,
                     },
                 )
             )
 
     for ln in silk_lines:
         if ln.width > 0 and ln.width + EPS < min_sw:
+            is_err = ln.width + EPS < hard_min_sw
+            severity = "ERROR" if is_err else "WARN"
+            limit_label = f"hard minimum {hard_min_sw:.2f} mm" if is_err else f"minimum {min_sw:.2f} mm"
             findings.append(
                 Finding(
                     check="silk_dfm",
-                    severity="ERROR",
+                    severity=severity,
                     layer=ln.layer,
                     element=ln.line_id,
                     message=(
                         f"Silkscreen line {ln.line_id} on {ln.layer} width "
-                        f"{ln.width:.3f} mm < minimum {min_sw:.2f} mm"
+                        f"{ln.width:.3f} mm < {limit_label}"
                     ),
                     coords_mm=[_round_pt(0.5 * (ln.sx + ln.ex), 0.5 * (ln.sy + ln.ey))],
                     details={
@@ -1848,6 +1886,7 @@ def check_silk_dfm(
                         "line_id": ln.line_id,
                         "value_mm": round(ln.width, 4),
                         "min_mm": min_sw,
+                        "hard_min_mm": hard_min_sw,
                     },
                 )
             )
@@ -2431,10 +2470,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--only", default="", help="Comma-separated exact check names to run (overrides --checks)")
     p.add_argument("--silk-gap-mm", type=float, default=0.0, help="Min gap between silkscreen texts (default 0.0 mm)")
     p.add_argument("--pad-clearance-mm", type=float, default=0.15, help="Min silkscreen-to-pad clearance (default 0.15 mm)")
+    p.add_argument("--pad-error-clearance-mm", type=float, default=0.10, help="Registration-tolerance clearance below which foreign/unknown pad encroachment is ERROR (default 0.10 mm)")
     p.add_argument("--hole-clearance-mm", type=float, default=0.15, help="Min silkscreen-to-hole/via clearance (default 0.15 mm)")
     p.add_argument("--edge-clearance-mm", type=float, default=0.20, help="Min silkscreen-to-board-edge clearance (default 0.20 mm)")
-    p.add_argument("--min-text-height-mm", type=float, default=0.80, help="Min silkscreen text height (default 0.80 mm)")
-    p.add_argument("--min-stroke-width-mm", type=float, default=0.15, help="Min silkscreen stroke/line width (default 0.15 mm)")
+    p.add_argument("--min-text-height-mm", type=float, default=0.80, help="Recommended min silkscreen text height before WARN (default 0.80 mm)")
+    p.add_argument("--hard-min-text-height-mm", type=float, default=0.60, help="Hard min silkscreen text height before ERROR (default 0.60 mm)")
+    p.add_argument("--min-stroke-width-mm", type=float, default=0.15, help="Recommended min silkscreen stroke/line width before WARN (default 0.15 mm)")
+    p.add_argument("--hard-min-stroke-width-mm", type=float, default=0.10, help="Hard min silkscreen stroke/line width before ERROR (default 0.10 mm)")
     p.add_argument("--default-mask-expansion-mm", "--mask-expansion-mm", dest="default_mask_expansion_mm", type=float, default=0.05, help="Default solder mask expansion added to pads when unspecified (default 0.05 mm)")
     p.add_argument("--char-aspect", type=float, default=0.65, help="Estimated character width/height ratio when bbox is absent")
     p.add_argument("--hole-severity", choices=("ERROR", "WARN"), default="ERROR", help="Severity for mounting hole / NPTH overlaps")
@@ -2562,10 +2604,13 @@ def main(argv: list[str] | None = None) -> int:
         units=args.units,
         silk_gap_mm=args.silk_gap_mm,
         pad_clearance_mm=args.pad_clearance_mm,
+        pad_error_clearance_mm=args.pad_error_clearance_mm,
         hole_clearance_mm=args.hole_clearance_mm,
         edge_clearance_mm=args.edge_clearance_mm,
         min_text_height_mm=args.min_text_height_mm,
+        hard_min_text_height_mm=args.hard_min_text_height_mm,
         min_stroke_width_mm=args.min_stroke_width_mm,
+        hard_min_stroke_width_mm=args.hard_min_stroke_width_mm,
         default_mask_expansion_mm=args.default_mask_expansion_mm,
         char_aspect=args.char_aspect,
         hole_severity=args.hole_severity,

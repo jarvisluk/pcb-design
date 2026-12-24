@@ -38,7 +38,7 @@ from .models import (
     is_high_speed_net,
     is_power_net,
 )
-from .parsing import _as_polygon
+from .parsing import _as_polygon, _extract_stackup_list
 
 
 _TVS_REF_RE = re.compile(r"^(?:TVS|ESD|D_ESD|U_ESD|PESD|TPD)", re.IGNORECASE)
@@ -837,14 +837,12 @@ def _layer_has_spread_glass(raw: Dict[str, Any], layers_used: Set[str]) -> Optio
         if board_style is not None:
             break
 
-    raw_stackup = raw.get("stackup")
+    raw_stackup = _extract_stackup_list(raw.get("stackup"))
     layer_styles: Dict[str, str] = {}
-    if isinstance(raw_stackup, list) and raw_stackup:
+    if raw_stackup:
         total_layers = len(raw_stackup)
         explicit_styles: List[Tuple[int, str]] = []
         for idx, entry in enumerate(raw_stackup):
-            if not isinstance(entry, dict):
-                continue
             style_val = ""
             for k in ("glass_style", "glassStyle", "weave_style", "weave", "prepreg_glass", "core_glass"):
                 if entry.get(k):

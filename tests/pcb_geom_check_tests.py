@@ -2012,7 +2012,7 @@ class PcbGeomCheckTests(unittest.TestCase):
                 _pad("r2", "SIG_NORM", "Top", 20.0, 10.0, w=1.0, h=0.6),
             ],
             "tracks": [
-                # 45-degree diagonal exit off rectangular SMD pad r1 on HS net -> ERROR
+                # 45-degree diagonal exit off standalone non-fine-pitch rectangular SMD pad on HS net -> WARN (M5)
                 _seg("ob_hs", "SPI_CLK", "Top", 10.0, 10.0, 12.0, 12.0, 0.15),
                 # Clean orthogonal exit off r2 -> no pad_oblique_exit
                 _seg("orth_ok", "SIG_NORM", "Top", 20.0, 10.0, 22.0, 10.0, 0.15),
@@ -2022,7 +2022,7 @@ class PcbGeomCheckTests(unittest.TestCase):
         ob = [f for f in r["findings"] if f["details"].get("kind") == "pad_oblique_exit"]
         self.assertEqual(len(ob), 1)
         self.assertEqual(ob[0]["net"], "SPI_CLK")
-        self.assertEqual(ob[0]["severity"], "ERROR")
+        self.assertEqual(ob[0]["severity"], "WARN")
 
     def test_fanout_angle_jog_does_not_exempt_90_or_hs_rf(self):
         board = {

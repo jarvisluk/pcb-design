@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import math
+import re
 from collections import defaultdict
 
 from .geometry import (
@@ -37,6 +38,20 @@ from .nets import (
     is_high_speed_or_rf,
     is_power_net,
 )
+
+
+_TEST_PAD_REF_RE = re.compile(r"^(?:TP|TEST|TESTPOINT)\d*$", re.IGNORECASE)
+
+
+def _is_test_pad_no_paste(p: Pad) -> bool:
+    """Strict AND check: pad must be a test pad AND have no solder paste.
+
+    Never relies on net name alone so soldered SMD pads named SWCLK/TP* with
+    paste stay ERROR on drill_in_pad.
+    """
+    is_tp = p.is_test_pad or bool(p.comp and _TEST_PAD_REF_RE.match(p.comp.strip()))
+    no_paste = (p.has_paste is False) or (p.has_paste is None and p.is_test_pad)
+    return is_tp and no_paste
 
 
 def _via_on_thermal_pad(via: Via, pads: list[Pad], min_dim_mm: float) -> bool:
@@ -565,8 +580,12 @@ def check_via_pad_clearance(
             drill_gap = _circle_to_pad_edge_dist(v.x, v.y, hr, p)
             pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else p.pad_id
             if drill_gap < 0.0:
-                sev = "ERROR"
-                kind = "drill_in_pad" if same_net else "drill_intrusion_foreign_pad"
+                if same_net and _is_test_pad_no_paste(p):
+                    sev = "WARN"
+                    kind = "drill_in_pad"
+                else:
+                    sev = "ERROR"
+                    kind = "drill_in_pad" if same_net else "drill_intrusion_foreign_pad"
             elif copper_gap <= 0.0 and not same_net:
                 sev = "ERROR"
                 kind = "via_short_foreign_pad"
@@ -593,6 +612,7 @@ def check_via_pad_clearance(
                         "copper_gap_mm": round(copper_gap, 4),
                         "drill_gap_mm": round(drill_gap, 4),
                         "threshold_mm": clr,
+                        "test_pad_no_paste": bool(same_net and drill_gap < 0.0 and _is_test_pad_no_paste(p)),
                     },
                 )
             )
@@ -634,21 +654,53 @@ def check_via_dfm_limits(
                     details={"metric": "outer_diameter", "via_id": v.via_id, "value_mm": round(v.diameter, 4), "min_mm": config.min_via_pad_mm},
                 )
             )
+        err_ar = config.error_annular_ring_mm if config.error_annular_ring_mm is not None else config.min_annular_ring_mm
+        warn_ar = config.warn_annular_ring_mm
         annular = 0.5 * (v.diameter - v.hole)
-        if v.diameter > 0 and v.hole > 0 and annular + config.annular_ring_tol_mm < config.min_annular_ring_mm:
-            findings.append(
-                Finding(
-                    check="via_dfm_limits",
-                    severity="ERROR",
-                    net=v.net,
-                    layer=v.layer_span,
-                    message=(
-                        f"Via {v.via_id} annular ring {annular:.3f} mm < min {config.min_annular_ring_mm:.2f} mm"
-                    ),
-                    coords_mm=[_round_pt(v.x, v.y)],
-                    details={"metric": "annular_ring", "via_id": v.via_id, "value_mm": round(annular, 4), "min_mm": config.min_annular_ring_mm},
+        if v.diameter > 0 and v.hole > 0:
+            if annular + config.annular_ring_tol_mm < err_ar:
+                findings.append(
+                    Finding(
+                        check="via_dfm_limits",
+                        severity="ERROR",
+                        net=v.net,
+                        layer=v.layer_span,
+                        message=(
+                            f"Via {v.via_id} annular ring {annular:.3f} mm < min {err_ar:.3f} mm"
+                            f" (fab_preset={config.fab_preset})"
+                        ),
+                        coords_mm=[_round_pt(v.x, v.y)],
+                        details={
+                            "metric": "annular_ring",
+                            "via_id": v.via_id,
+                            "value_mm": round(annular, 4),
+                            "min_mm": err_ar,
+                            "fab_preset": config.fab_preset,
+                        },
+                    )
                 )
-            )
+            elif annular + config.annular_ring_tol_mm < warn_ar:
+                findings.append(
+                    Finding(
+                        check="via_dfm_limits",
+                        severity="WARN",
+                        net=v.net,
+                        layer=v.layer_span,
+                        message=(
+                            f"Via {v.via_id} annular ring {annular:.3f} mm < recommended {warn_ar:.3f} mm"
+                            f" (fab_preset={config.fab_preset}, error limit {err_ar:.3f} mm)"
+                        ),
+                        coords_mm=[_round_pt(v.x, v.y)],
+                        details={
+                            "metric": "annular_ring",
+                            "via_id": v.via_id,
+                            "value_mm": round(annular, 4),
+                            "warn_min_mm": warn_ar,
+                            "error_min_mm": err_ar,
+                            "fab_preset": config.fab_preset,
+                        },
+                    )
+                )
         if (
             v.hole > config.max_thermal_via_drill_mm + EPS
             and _via_on_thermal_pad(v, pads_by_net.get(v.net, []), config.thermal_pad_min_dim_mm)

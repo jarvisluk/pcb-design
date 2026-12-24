@@ -206,6 +206,14 @@ def parse_board(
         if raw_shape is None and isinstance(p.get("pad"), list) and p["pad"]:
             raw_shape = p["pad"][0]
         shape = str(raw_shape or "").strip().lower()
+        raw_has_paste = _first_present(p, ("has_paste", "hasPaste", "paste"))
+        has_paste: bool | None = None
+        if isinstance(raw_has_paste, bool):
+            has_paste = raw_has_paste
+        elif p.get("no_paste") is True or p.get("noPaste") is True:
+            has_paste = False
+        raw_is_tp = _first_present(p, ("is_test_pad", "isTestPad", "test_pad", "testPad"))
+        is_test_pad = bool(raw_is_tp) if isinstance(raw_is_tp, bool) else False
         pads.append(
             Pad(
                 pad_id=str(p.get("id") or f"pad_{idx}"),
@@ -220,6 +228,8 @@ def parse_board(
                 num=str(p.get("num") or p.get("number") or ""),
                 rotation=rot,
                 shape=shape,
+                has_paste=has_paste,
+                is_test_pad=is_test_pad,
             )
         )
 

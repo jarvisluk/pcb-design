@@ -41,7 +41,7 @@ from .checks_via_special import (
     check_via_pad_clearance,
 )
 from .checks_width import check_trace_width_uniformity
-from .models import ALL_CHECKS, CHECK_GROUPS, CheckConfig, Finding, MIL_TO_MM, Pad, Segment, Via
+from .models import ALL_CHECKS, CHECK_GROUPS, CheckConfig, FAB_PRESETS, Finding, MIL_TO_MM, Pad, Segment, Via
 from .nets import _apply_manifest_exemptions, _apply_manifest_to_config, load_rules_manifest
 from .parsing import _parse_via_count_limits_json, parse_board, parse_pours
 
@@ -101,6 +101,7 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
                 pads_by_net=pads_by_net,
                 vias_by_net=vias_by_net,
                 diff_pairs=diff_pairs,
+                all_pads=pads,
             )
         )
     if "diff_pair_uncoupled" in enabled:
@@ -304,7 +305,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--via-pad-clearance-mm", type=float, default=0.15, help="Min ordinary via copper-to-pad clearance in mm (default 0.15 mm)")
     p.add_argument("--min-via-drill-mm", type=float, default=0.15, help="Min via finished drill in mm (default 0.15 mm)")
     p.add_argument("--min-via-pad-mm", type=float, default=0.25, help="Min via outer pad diameter in mm (default 0.25 mm)")
-    p.add_argument("--min-annular-ring-mm", type=float, default=0.10, help="Min via annular ring in mm (default 0.10 mm)")
+    p.add_argument(
+        "--fab-preset",
+        choices=tuple(FAB_PRESETS.keys()),
+        default="default",
+        help="Declarative fab DFM preset (default: error annular ring < 0.10 mm; jlcpcb-4l-std: warn < 0.10 mm, error < 0.075 mm)",
+    )
+    p.add_argument("--min-annular-ring-mm", type=float, default=None, help="Override min via annular ring ERROR limit in mm (overrides --fab-preset error limit)")
     p.add_argument("--annular-ring-tol-mm", type=float, default=0.002, help="Rounding tolerance for annular ring check in mm (default 0.002 mm to avoid false ERRORs on imperial-to-metric rounding)")
     p.add_argument("--max-thermal-via-drill-mm", type=float, default=0.30, help="Max thermal-pad via drill before WARN (default 0.30 mm)")
     p.add_argument("--crystal-max-len-mm", type=float, default=8.0, help="Max passive crystal net length before WARN (default 8.0 mm)")
@@ -485,6 +492,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.rules_manifest:
         manifest_data = load_rules_manifest(args.rules_manifest)
 
+    preset = FAB_PRESETS[args.fab_preset]
+    warn_ar = preset["warn_annular_ring_mm"]
+    err_ar = args.min_annular_ring_mm if args.min_annular_ring_mm is not None else preset["error_annular_ring_mm"]
+
     cfg = CheckConfig(
         units=args.units,
         angle_tol_deg=args.angle_tol_deg,
@@ -547,7 +558,10 @@ def main(argv: list[str] | None = None) -> int:
         via_pad_clearance_mm=args.via_pad_clearance_mm,
         min_via_drill_mm=args.min_via_drill_mm,
         min_via_pad_mm=args.min_via_pad_mm,
-        min_annular_ring_mm=args.min_annular_ring_mm,
+        fab_preset=args.fab_preset,
+        min_annular_ring_mm=err_ar,
+        warn_annular_ring_mm=warn_ar,
+        error_annular_ring_mm=err_ar,
         annular_ring_tol_mm=args.annular_ring_tol_mm,
         max_thermal_via_drill_mm=args.max_thermal_via_drill_mm,
         crystal_max_len_mm=args.crystal_max_len_mm,
