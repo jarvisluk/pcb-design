@@ -137,7 +137,7 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
     if "staircase_routing" in enabled:
         findings.extend(check_staircase_routing(segments_by_net, vias_by_net, pads_by_net, diff_net_set, cfg))
     if "diff_pair_skew" in enabled:
-        findings.extend(check_diff_pair_skew(segments_by_net, diff_pairs, cfg))
+        findings.extend(check_diff_pair_skew(segments_by_net, diff_pairs, cfg, vias_by_net=vias_by_net))
     if "diff_pair_length_limit" in enabled:
         findings.extend(check_diff_pair_length_limit(segments_by_net, diff_pairs, cfg))
     if "via_pad_clearance" in enabled:

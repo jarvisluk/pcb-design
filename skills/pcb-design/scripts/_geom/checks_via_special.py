@@ -7,7 +7,8 @@ import math
 from collections import defaultdict
 
 from .geometry import (
-    _circle_to_rect_edge_dist,
+    _circle_to_pad_edge_dist,
+    _pad_aabb_half_extents,
     _pt_in_same_net_pour,
     _round_pt,
     _via_connected_pads,
@@ -58,12 +59,13 @@ def check_close_redundant_vias(
     findings: list[Finding] = []
     thresh = config.via_dup_dist_mm
 
+    net_classes = _manifest_net_classes(config)
     for net, vias in sorted(vias_by_net.items()):
         if len(vias) < 2:
             continue
 
-        is_gnd = is_gnd_net(net)
-        is_pwr = is_power_net(net, config.power_net_patterns)
+        is_gnd = is_gnd_net(net, net_classes.get("gnd"))
+        is_pwr = is_power_net(net, config.power_net_patterns, net_classes.get("signal"))
         is_allowed_multi = any(
             fnmatch.fnmatchcase(net.upper(), pat.upper())
             for pat in config.allow_multi_via_patterns
@@ -290,8 +292,9 @@ def check_signal_via_count_limit(
     config: CheckConfig,
 ) -> list[Finding]:
     findings: list[Finding] = []
+    net_classes = _manifest_net_classes(config)
     for net, vias in sorted(vias_by_net.items()):
-        if not vias or is_gnd_net(net) or is_power_net(net, config.power_net_patterns):
+        if not vias or is_gnd_net(net, net_classes.get("gnd")) or is_power_net(net, config.power_net_patterns, net_classes.get("signal")):
             continue
         limit, rule_name = _match_via_count_limit(net, config)
         if limit is None:
@@ -325,7 +328,8 @@ def check_gnd_stitching_via_distance(
     config: CheckConfig,
 ) -> list[Finding]:
     findings: list[Finding] = []
-    gnd_vias = [v for v in vias if is_gnd_net(v.net)]
+    net_classes = _manifest_net_classes(config)
+    gnd_vias = [v for v in vias if is_gnd_net(v.net, net_classes.get("gnd"))]
     if not gnd_vias:
         if config.report_info and vias:
             findings.append(
@@ -343,7 +347,7 @@ def check_gnd_stitching_via_distance(
     warn_mm = config.gnd_stitch_hs_warn_mm
 
     for v in sorted(vias, key=lambda item: (item.net, item.via_id)):
-        if is_gnd_net(v.net) or is_power_net(v.net, config.power_net_patterns):
+        if is_gnd_net(v.net, net_classes.get("gnd")) or is_power_net(v.net, config.power_net_patterns, net_classes.get("signal")):
             continue
         if any(
             fnmatch.fnmatchcase(v.net.upper(), pat.upper())
@@ -403,8 +407,9 @@ def check_single_layer_via_stub(
     findings: list[Finding] = []
     snap = config.snap_tol_mm
 
+    net_classes = _manifest_net_classes(config)
     for net, net_vias in sorted(vias_by_net.items()):
-        if not net_vias or is_gnd_net(net) or is_power_net(net, config.power_net_patterns):
+        if not net_vias or is_gnd_net(net, net_classes.get("gnd")) or is_power_net(net, config.power_net_patterns, net_classes.get("signal")):
             continue
         net_segs = segments_by_net.get(net, [])
         net_pads = pads_by_net.get(net, [])
@@ -528,34 +533,43 @@ def check_via_pad_clearance(
     findings: list[Finding] = []
     clr = config.via_pad_clearance_mm
 
+    net_classes = _manifest_net_classes(config)
     for v in vias:
-        if is_gnd_net(v.net) or is_power_net(v.net, config.power_net_patterns):
-            continue
+        v_is_pwr_or_gnd = is_gnd_net(v.net, net_classes.get("gnd")) or is_power_net(
+            v.net, config.power_net_patterns, net_classes.get("signal")
+        )
         vr = v.diameter * 0.5
         hr = v.hole * 0.5
         for p in pads:
-            # Quick bbox reject
+            same_net = bool(v.net and p.net and v.net == p.net)
+            # For GND/power vias, only skip same-net pad clearances (never foreign-net pads!).
+            if v_is_pwr_or_gnd and same_net:
+                continue
+            # Quick bbox reject accounting for pad rotation
+            hx, hy = _pad_aabb_half_extents(p)
             if (
-                abs(v.x - p.x) > p.width * 0.5 + vr + clr
-                or abs(v.y - p.y) > p.height * 0.5 + vr + clr
+                abs(v.x - p.x) > hx + vr + clr
+                or abs(v.y - p.y) > hy + vr + clr
             ):
                 continue
             # Exempt intentional thermal-pad via arrays on same net
             if (
-                v.net == p.net
+                same_net
                 and max(p.width, p.height) >= config.thermal_pad_min_dim_mm
                 and (p.width * p.height) >= (config.thermal_pad_min_dim_mm ** 2)
             ):
                 continue
-            copper_gap = _circle_to_rect_edge_dist(v.x, v.y, vr, p.x, p.y, p.width, p.height)
+            copper_gap = _circle_to_pad_edge_dist(v.x, v.y, vr, p)
             if copper_gap >= clr - EPS:
                 continue
-            drill_gap = _circle_to_rect_edge_dist(v.x, v.y, hr, p.x, p.y, p.width, p.height)
-            same_net = v.net == p.net
+            drill_gap = _circle_to_pad_edge_dist(v.x, v.y, hr, p)
             pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else p.pad_id
             if drill_gap < 0.0:
                 sev = "ERROR"
                 kind = "drill_in_pad" if same_net else "drill_intrusion_foreign_pad"
+            elif copper_gap <= 0.0 and not same_net:
+                sev = "ERROR"
+                kind = "via_short_foreign_pad"
             else:
                 sev = "WARN"
                 kind = "same_net_via_in_pad" if same_net else "via_to_pad_clearance"
@@ -662,9 +676,10 @@ def check_crystal_layout(
     config: CheckConfig,
 ) -> list[Finding]:
     findings: list[Finding] = []
+    net_classes = _manifest_net_classes(config)
     all_nets = sorted(set(segments_by_net.keys()) | set(vias_by_net.keys()))
     for net in all_nets:
-        if is_gnd_net(net) or is_power_net(net, config.power_net_patterns):
+        if is_gnd_net(net, net_classes.get("gnd")) or is_power_net(net, config.power_net_patterns, net_classes.get("signal")):
             continue
         if not CRYSTAL_NET_RE.search(net):
             continue
@@ -714,7 +729,7 @@ def check_sw_bst_vias(
             findings.append(
                 Finding(
                     check="sw_bst_via_check",
-                    severity="WARN",
+                    severity="ERROR",
                     net=net,
                     layer="ALL",
                     message=f"Switching node/bootstrap net {net} has {len(net_vias)} via(s) (keep single-layer, 0 vias)",

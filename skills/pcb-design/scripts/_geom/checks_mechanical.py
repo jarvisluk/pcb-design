@@ -7,7 +7,7 @@ import re
 from collections import defaultdict
 from typing import Any
 
-from .geometry import _circle_to_rect_edge_dist, _point_to_seg_dist, _round_pt
+from .geometry import _circle_to_pad_edge_dist, _circle_to_rect_edge_dist, _pad_aabb_half_extents, _point_to_seg_dist, _round_pt
 from .models import CheckConfig, EPS, Finding, MountingHole, Pad, Segment
 from .parsing import _extract_pad_dims, _first_present, _norm_layer, _to_float
 
@@ -80,9 +80,9 @@ def _infer_screw_head_mm(
 
 def _outer_layer_side(layer_str: str) -> str:
     s = layer_str.strip().lower()
-    if s in ("1", "top", "toplayer", "top_layer", "f.cu", "gtl", "l1", "layer1"):
+    if s in ("1", "top", "toplayer", "top_layer", "f.cu", "f_cu", "gtl", "l1", "layer1"):
         return "top"
-    if s in ("2", "bottom", "bottomlayer", "bottom_layer", "b.cu", "gbl"):
+    if s in ("2", "bottom", "bottomlayer", "bottom_layer", "b.cu", "b_cu", "gbl", "l2", "layer2"):
         return "bottom"
     if s in ("12", "multi", "multilayer", "all", "through", "*.cu", "both"):
         return "both"
@@ -272,6 +272,11 @@ def _parse_all_pads_for_mechanical(raw: dict[str, Any], scale: float) -> list[Pa
         x = _to_float(_first_present(p, ("x", "centerX", "cx"))) * scale
         y = _to_float(_first_present(p, ("y", "centerY", "cy"))) * scale
         pw, ph, is_th = _extract_pad_dims(p, scale)
+        rot = _to_float(_first_present(p, ("rotation", "angle", "rot")), 0.0)
+        raw_shape = _first_present(p, ("shape", "padShape", "pad_shape"))
+        if raw_shape is None and isinstance(p.get("pad"), list) and p["pad"]:
+            raw_shape = p["pad"][0]
+        shape = str(raw_shape or "").strip().lower()
         out.append(
             Pad(
                 pad_id=str(p.get("id") or f"pad_{idx}"),
@@ -284,6 +289,8 @@ def _parse_all_pads_for_mechanical(raw: dict[str, Any], scale: float) -> list[Pa
                 is_through_hole=is_th,
                 comp=str(p.get("comp") or p.get("component") or ""),
                 num=str(p.get("num") or p.get("number") or ""),
+                rotation=rot,
+                shape=shape,
             )
         )
     return out
@@ -346,12 +353,13 @@ def check_mounting_hole_screw_head_clearance(
             if p_side != "both" and p_side not in active_sides:
                 continue
             # Quick bbox reject
+            hx, hy = _pad_aabb_half_extents(p)
             if (
-                abs(mh.x - p.x) > p.width * 0.5 + head_r + pad_clr + 0.05
-                or abs(mh.y - p.y) > p.height * 0.5 + head_r + pad_clr + 0.05
+                abs(mh.x - p.x) > hx + head_r + pad_clr + 0.05
+                or abs(mh.y - p.y) > hy + head_r + pad_clr + 0.05
             ):
                 continue
-            edge_gap = _circle_to_rect_edge_dist(mh.x, mh.y, head_r, p.x, p.y, p.width, p.height)
+            edge_gap = _circle_to_pad_edge_dist(mh.x, mh.y, head_r, p)
             if edge_gap >= pad_clr - EPS:
                 continue
             pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else p.pad_id

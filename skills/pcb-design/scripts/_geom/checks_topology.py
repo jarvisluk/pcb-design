@@ -8,7 +8,9 @@ from collections import defaultdict
 from typing import Any
 
 from .geometry import (
+    _circle_to_pad_edge_dist,
     _group_connected_segments,
+    _pad_local_coords,
     _pt_in_same_net_pour,
     _pt_near_any_via,
     _pt_near_pad,
@@ -652,14 +654,15 @@ def check_bad_angles(
                                 )
                             )
                         continue
-                    # Exempt non-acute off-grid pad/via entry jogs inside angle_fanout_mm
+                    # Exempt non-acute, non-90-deg off-grid pad/via entry jogs on non-critical nets inside angle_fanout_mm
                     near_fanout_via = any(
                         math.hypot(nx - v.x, ny - v.y) <= max(v.diameter * 0.5, config.angle_fanout_mm)
                         for v in net_vias
                     )
                     if (
                         not config.strict_angles
-                        and angle >= 90.0 - tol
+                        and not is_critical
+                        and angle > 90.0 + tol
                         and config.angle_fanout_mm > 0
                         and (
                             _pt_near_pad(nx, ny, layer, net_pads, config.angle_fanout_mm)
@@ -782,6 +785,90 @@ def check_bad_angles(
                                     },
                                 )
                             )
+                        elif (
+                            diff > 90.0 + tol
+                            and diff < 180.0 - tol
+                            and abs(diff - 135.0) > tol
+                            and (is_critical or config.strict_angles or not is_dc_or_gnd)
+                        ):
+                            findings.append(
+                                Finding(
+                                    check="bad_angle",
+                                    severity="ERROR" if (is_critical or config.strict_angles) else "WARN",
+                                    net=net,
+                                    layer=layer,
+                                    message=(
+                                        f"non_45_junction_tap ({diff:.1f} deg) on net {net} "
+                                        f"layer {layer} at ({nx:.2f}, {ny:.2f}) mm"
+                                    ),
+                                    coords_mm=[_round_pt(nx, ny)],
+                                    details={
+                                        "angle_deg": round(diff, 2),
+                                        "kind": "non_45_junction_tap",
+                                        "is_critical_net": is_critical,
+                                        "has_collinear_trunk": has_collinear,
+                                        "segment_ids": [s1.seg_id, s2.seg_id],
+                                    },
+                                )
+                            )
+
+            # Rectangular SMD pad 45-degree oblique exit detection
+            rect_smd_pads = [
+                p
+                for p in net_pads
+                if not p.is_through_hole
+                and p.layer == layer
+                and p.width > 0
+                and p.height > 0
+                and (p.shape or "").lower() not in ("circle", "round", "ellipse")
+            ]
+            if rect_smd_pads:
+                seen_pad_exits: set[tuple[str, str]] = set()
+                for s in segs:
+                    if s.length < config.min_angle_seg_mm:
+                        continue
+                    for px, py, ox, oy in ((s.sx, s.sy, s.ex, s.ey), (s.ex, s.ey, s.sx, s.sy)):
+                        for p in rect_smd_pads:
+                            key = (p.pad_id, s.seg_id)
+                            if key in seen_pad_exits:
+                                continue
+                            lx, ly = _pad_local_coords(px, py, p)
+                            if abs(lx) > p.width * 0.5 + snap or abs(ly) > p.height * 0.5 + snap:
+                                continue
+                            # Segment must extend beyond the pad boundary
+                            olx, oly = _pad_local_coords(ox, oy, p)
+                            if abs(olx) <= p.width * 0.5 + snap and abs(oly) <= p.height * 0.5 + snap:
+                                continue
+                            # Angle of exit vector in pad-local frame relative to nearest orthogonal axis
+                            dx_l = olx - lx
+                            dy_l = oly - ly
+                            ang_mod90 = abs(math.degrees(math.atan2(dy_l, dx_l))) % 90.0
+                            axis_dev = min(ang_mod90, 90.0 - ang_mod90)
+                            if 30.0 <= axis_dev <= 60.0:
+                                seen_pad_exits.add(key)
+                                pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else p.pad_id
+                                sev = "ERROR" if (is_critical or config.strict_angles) else "WARN"
+                                findings.append(
+                                    Finding(
+                                        check="bad_angle",
+                                        severity=sev,
+                                        net=net,
+                                        layer=layer,
+                                        message=(
+                                            f"pad_oblique_exit ({axis_dev:.1f} deg off pad axis) on net {net} "
+                                            f"layer {layer} exiting rectangular SMD pad {pad_label} at ({px:.2f}, {py:.2f}) mm"
+                                        ),
+                                        coords_mm=[_round_pt(px, py)],
+                                        details={
+                                            "angle_deg": round(axis_dev, 2),
+                                            "kind": "pad_oblique_exit",
+                                            "pad_id": p.pad_id,
+                                            "pad_label": pad_label,
+                                            "is_critical_net": is_critical,
+                                            "segment_ids": [s.seg_id],
+                                        },
+                                    )
+                                )
 
     return findings
 
@@ -1534,7 +1621,21 @@ def check_dangling_trace_stub(
             for tip_nid in range(len(nodes)):
                 if len(adj[tip_nid]) != 1:
                     continue
-                if anchors[tip_nid] is not None:
+                tip_anchor = anchors[tip_nid]
+                tip_in_pour_halo = False
+                if tip_anchor == "pour":
+                    tx_c, ty_c = nodes[tip_nid]
+                    # A pour polygon ignores pad clearance/thermal-relief voids.
+                    # If a dead-end tip has NO pad/via/junction anchor and lies inside
+                    # a nearby pad's clearance halo (<= 0.6 mm from pad edge), treat it
+                    # as an unanchored dangling stub inside the pour void!
+                    for p in net_pads:
+                        if not p.is_through_hole and p.layer != layer:
+                            continue
+                        if _circle_to_pad_edge_dist(tx_c, ty_c, 0.0, p) <= 0.6:
+                            tip_in_pour_halo = True
+                            break
+                if tip_anchor is not None and not tip_in_pour_halo:
                     continue
                 _, first_eid, _, _ = adj[tip_nid][0]
                 if first_eid in visited_eids:
@@ -1593,8 +1694,14 @@ def check_dangling_trace_stub(
                     continue
                 if stub_len < config.dangling_stub_min_warn_mm:
                     continue
+                # If tip only matched pour inside a pad halo, only flag when the other end is a pad
+                # (a one-ended stub exiting a pad into its clearance void).
+                if tip_in_pour_halo and stopped_at != "anchor_pad":
+                    continue
 
-                if stopped_at == "junction":
+                if tip_in_pour_halo:
+                    kind = "dangling_stub_in_pour_void"
+                elif stopped_at == "junction":
                     kind = "dangling_branch_stub"
                 elif stopped_at.startswith("anchor_"):
                     kind = "dangling_end_stub"
@@ -1602,13 +1709,18 @@ def check_dangling_trace_stub(
                     kind = "floating_isolated_trace"
 
                 possible_unexported_pour = (
-                    is_pwr_or_gnd
+                    not tip_in_pour_halo
+                    and is_pwr_or_gnd
                     and not is_crit
                     and stopped_at != "floating"
+                    and stopped_at != "anchor_pad"
                     and (layer in geometryless_pour_layers or net in geometryless_pour_nets)
                     and not any(pr.layer == layer for pr in net_pours)
                 )
-                if is_crit:
+                if tip_in_pour_halo:
+                    sev = "ERROR"
+                    threshold = config.dangling_stub_hs_error_mm if is_crit else config.dangling_stub_normal_error_mm
+                elif is_crit:
                     sev = "ERROR" if stub_len > config.dangling_stub_hs_error_mm else "WARN"
                     threshold = config.dangling_stub_hs_error_mm
                 elif possible_unexported_pour:
@@ -2077,41 +2189,9 @@ def check_same_net_trace_in_pour(
             pour_ids = sorted({pid for s in run for pid in seg_pour_ids[s.seg_id]})
             terminals = _run_terminal_endpoints(run, snap)
 
-            # Exempt short pad/via fanout bridges where pour clearance may not reach fine-pitch pads
-            if total_in_len <= config.pour_trace_fanout_mm + EPS:
-                touches_anchor = any(
-                    _pt_near_pad(tx, ty, layer, net_pads, config.snap_tol_mm + 0.15)
-                    or _pt_near_any_via(tx, ty, net_vias, config.snap_tol_mm + 0.15)
-                    for tx, ty in terminals
-                )
-                if touches_anchor:
-                    if config.report_info:
-                        findings.append(
-                            Finding(
-                                check="same_net_trace_in_pour",
-                                severity="INFO",
-                                net=net,
-                                layer=layer,
-                                message=(
-                                    f"Short pad/via pour bridge on {net} layer {layer} "
-                                    f"({total_in_len:.2f} mm inside {', '.join(pour_ids)}, exempt)"
-                                ),
-                                coords_mm=[_round_pt(tx, ty) for tx, ty in terminals[:2]],
-                                details={
-                                    "kind": "pad_via_pour_bridge",
-                                    "exempt_reason": "short_pad_via_bridge",
-                                    "inside_length_mm": round(total_in_len, 3),
-                                    "total_run_length_mm": round(total_run_len, 3),
-                                    "segment_count": len(run),
-                                    "pour_ids": pour_ids,
-                                    "segment_ids": [s.seg_id for s in run],
-                                },
-                            )
-                        )
-                    continue
-
-            # Detect specific hazards: bridging same-net pad thermal reliefs or cutting near
-            # foreign-net pad/via clearance zones where the pour intentionally pulls back.
+            # Detect specific hazards FIRST (before any short-bridge exemption):
+            # bridging same-net pad thermal reliefs or cutting near foreign-net
+            # pad/via clearance zones where the pour intentionally pulls back.
             bridged_pads: list[str] = []
             near_foreign: list[str] = []
             foreign_moat_margin_mm = 0.40
@@ -2147,6 +2227,42 @@ def check_same_net_trace_in_pour(
                 hazards.append("thermal_relief_bridge")
             if near_foreign:
                 hazards.append("foreign_clearance_moat_intrusion")
+
+            # Exempt short pad/via fanout bridges ONLY when:
+            # 1) No thermal-relief / foreign-clearance moat hazards exist
+            # 2) BOTH ends of the run are anchored to real non-pour entities (pad/via)
+            #    so a one-ended dangling stub inside a pour void is never exempted.
+            if not hazards and total_in_len <= config.pour_trace_fanout_mm + EPS:
+                both_ends_anchored = len(terminals) >= 2 and all(
+                    _pt_near_pad(tx, ty, layer, net_pads, config.snap_tol_mm + 0.15)
+                    or _pt_near_any_via(tx, ty, net_vias, config.snap_tol_mm + 0.15)
+                    for tx, ty in terminals
+                )
+                if both_ends_anchored:
+                    if config.report_info:
+                        findings.append(
+                            Finding(
+                                check="same_net_trace_in_pour",
+                                severity="INFO",
+                                net=net,
+                                layer=layer,
+                                message=(
+                                    f"Short pad/via pour bridge on {net} layer {layer} "
+                                    f"({total_in_len:.2f} mm inside {', '.join(pour_ids)}, exempt)"
+                                ),
+                                coords_mm=[_round_pt(tx, ty) for tx, ty in terminals[:2]],
+                                details={
+                                    "kind": "pad_via_pour_bridge",
+                                    "exempt_reason": "short_pad_via_bridge",
+                                    "inside_length_mm": round(total_in_len, 3),
+                                    "total_run_length_mm": round(total_run_len, 3),
+                                    "segment_count": len(run),
+                                    "pour_ids": pour_ids,
+                                    "segment_ids": [s.seg_id for s in run],
+                                },
+                            )
+                        )
+                    continue
 
             kind = "pour_thermal_or_clearance_override" if hazards else "redundant_same_net_trace_in_pour"
             sev = "ERROR" if config.strict_pour_traces else "WARN"

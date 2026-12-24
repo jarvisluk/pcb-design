@@ -211,7 +211,8 @@ class PcbGeomCheckTests(unittest.TestCase):
         kinds = {f["details"]["pair_name"]: f["details"]["kind"] for f in report["findings"]}
         self.assertEqual(kinds.get("PAIR_SPLIT"), "uncoupled_spacing")
         self.assertEqual(kinds.get("PAIR_LAYER"), "layer_mismatch")
-        self.assertEqual(report["summary"]["by_check"]["diff_pair_uncoupled"]["ERROR"], 2)
+        # Bidirectional P->M and M->P flags layer_mismatch on both Top and Bottom legs
+        self.assertEqual(report["summary"]["by_check"]["diff_pair_uncoupled"]["ERROR"], 3)
 
     # ------------------------------------------------------------------
     # 4. Narrow serpentine / same-net self-coupling
@@ -345,17 +346,19 @@ class PcbGeomCheckTests(unittest.TestCase):
             "pads": [
                 _pad("p_dp1", "USB_DP", 1, 0, 0),
                 _pad("p_dm1", "USB_DM", 1, 0, -d),
-                _pad("p_dp2", "USB_DP", 1, 10, 5),
-                _pad("p_dm2", "USB_DM", 1, 10 + d, 5),
+                _pad("p_dp2", "USB_DP", 1, 10, 5.5),
+                _pad("p_dm2", "USB_DM", 1, 10 + d, 5.5),
                 _pad("p_pwr", "+5V", 1, 0, 10, 0.5, 0.5),
             ],
             "tracks": [
                 # USB_DP: horizontal -> 45 deg diagonal -> vertical (all 135 deg bends!)
                 _seg("dp1", "USB_DP", 1, 0, 0, 5, 0, 0.15),
                 _seg("dp2", "USB_DP", 1, 5, 0, 10, 5, 0.15),
+                _seg("dp3", "USB_DP", 1, 10, 5, 10, 5.5, 0.15),
                 # USB_DM: parallel at exact constant offset d=0.30 mm with 135 deg bend
                 _seg("dm1", "USB_DM", 1, 0, -d, 5 + s, -d, 0.15),
                 _seg("dm2", "USB_DM", 1, 5 + s, -d, 10 + d, 5 - d + s, 0.15),
+                _seg("dm3", "USB_DM", 1, 10 + d, 5 - d + s, 10 + d, 5.5, 0.15),
                 # Uniform +5V trunk with short pad neckdown
                 _seg("pw0", "+5V", 1, 0, 10, 0.6, 10, 0.25),
                 _seg("pw1", "+5V", 1, 0.6, 10, 12, 10, 0.50),
@@ -974,6 +977,7 @@ class PcbGeomCheckTests(unittest.TestCase):
             ],
             "vias": [
                 *[_via(f"nv{i}", "CI522_TX1", i * 3, 2) for i in range(3)],
+                *[_via(f"nv2_{i}", "CI522_TX2", i * 3, 2.5) for i in range(3)],
                 *[_via(f"uv{i}", "SSTX1_P", i * 3, 7) for i in range(3)],
             ],
         }
@@ -1088,7 +1092,9 @@ class PcbGeomCheckTests(unittest.TestCase):
                 _via("v1", "OTHER1", 0.8, 0.0, d=0.45, hole=0.25),
                 _via("v2", "OTHER2", 0.0, 0.8, d=0.45, hole=0.25),
             ],
-            "pads": [],
+            "pads": [
+                _pad("p_bga", "SIG_GPIO1", "Top", 0.0, 0.0, w=0.35, h=0.35),
+            ],
         }
         r_bga = gc.run_audit(board_bga, gc.CheckConfig(enabled_checks=("trace_width_uniformity",), report_info=True))
         self.assertEqual(r_bga["summary"]["by_check"]["trace_width_uniformity"]["WARN"], 0)
@@ -1586,9 +1592,11 @@ class PcbGeomCheckTests(unittest.TestCase):
             ],
         }
         r_ang = gc.run_audit(angle_board, gc.CheckConfig(enabled_checks=("bad_angle",)))
-        self.assertEqual(len(r_ang["findings"]), 1)
-        self.assertEqual(r_ang["findings"][0]["details"]["kind"], "acute_angle")
-        self.assertEqual(r_ang["findings"][0]["severity"], "ERROR")
+        # Both acute bend AND 90-deg corner on HS net U3_RXM inside pad fanout are ERROR
+        self.assertEqual(len(r_ang["findings"]), 2)
+        kinds = {f["details"]["kind"] for f in r_ang["findings"]}
+        self.assertEqual(kinds, {"acute_angle", "right_angle_90"})
+        self.assertTrue(all(f["severity"] == "ERROR" for f in r_ang["findings"]))
 
         # 5. diff_pair_via_asymmetry: USB2 3.0 mm passes (<=3.5 mm), SuperSpeed 3.0 mm fails (>2.0 mm)
         via_board = {
@@ -1630,7 +1638,7 @@ class PcbGeomCheckTests(unittest.TestCase):
             for f in r_ang_info["findings"]
             if f["severity"] == "INFO"
         }
-        self.assertEqual(info_reasons, {"near_straight_angle", "dc_or_gnd_net", "pad_or_via_fanout"})
+        self.assertEqual(info_reasons, {"near_straight_angle", "dc_or_gnd_net"})
 
         # 8. Trunk-to-bevel 90-deg join is NOT exempted by _is_clean_45_bevel_group
         hook_board = {
@@ -1938,6 +1946,280 @@ class PcbGeomCheckTests(unittest.TestCase):
         )
         tree_no_ex = [f for f in r_no_ex["findings"] if f["net"] == "+5V_TREE" and f["severity"] == "ERROR"]
         self.assertEqual(len(tree_no_ex), 3)
+
+    # ------------------------------------------------------------------
+    # Swarm geom fixes: screenshot blind spots + P0 + P1 + P2 regressions
+    # ------------------------------------------------------------------
+    def test_dangling_stub_in_pour_clearance_void_flagged_error(self):
+        board = {
+            "units": "mm",
+            "pours": [
+                {"id": "p_gnd", "net": "GND", "layer": "Top", "polygon": [[0, 0], [30, 0], [30, 30], [0, 30]]}
+            ],
+            "pads": [
+                _pad("pad_g1", "GND", "Top", 10.0, 10.0, w=1.0, h=0.8),
+            ],
+            "tracks": [
+                # One-ended stub exiting pad_g1 into its clearance void (0.45 mm past pad edge)
+                _seg("stub_void", "GND", "Top", 10.0, 10.0, 10.95, 10.0, 0.25),
+                # Normal trace terminating well inside pour away from pad halo -> stays exempt
+                _seg("pour_ok", "GND", "Top", 20.0, 20.0, 25.0, 20.0, 0.25),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("dangling_trace_stub",)))
+        void_errs = [
+            f for f in r["findings"]
+            if f["check"] == "dangling_trace_stub"
+            and f["severity"] == "ERROR"
+            and f["details"].get("kind") == "dangling_stub_in_pour_void"
+        ]
+        self.assertEqual(len(void_errs), 1)
+        self.assertEqual(void_errs[0]["details"]["segment_ids"], ["stub_void"])
+
+    def test_same_net_trace_in_pour_requires_both_ends_and_hazards_first(self):
+        board = {
+            "units": "mm",
+            "pours": [
+                {"id": "p_gnd", "net": "GND", "layer": "Top", "polygon": [[0, 0], [30, 0], [30, 30], [0, 30]]}
+            ],
+            "pads": [
+                _pad("p1", "GND", "Top", 5.0, 5.0, w=0.6, h=0.6),
+                _pad("p_for", "SIG_X", "Top", 15.0, 5.4, w=0.5, h=0.5),
+                _pad("p2", "GND", "Top", 14.5, 5.0, w=0.6, h=0.6),
+            ],
+            "vias": [
+                _via("v2", "GND", 15.5, 5.0, d=0.45, hole=0.25),
+            ],
+            "tracks": [
+                # Short one-ended stub inside pour (only one end anchored to pad p1) -> NOT exempt!
+                _seg("one_end_stub", "GND", "Top", 5.0, 5.0, 6.0, 5.0, 0.25),
+                # Short bridge anchored at BOTH ends (p2 -> v2) BUT intrudes foreign moat of p_for -> NOT exempt!
+                _seg("hazard_bridge", "GND", "Top", 14.5, 5.0, 15.5, 5.0, 0.25),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("same_net_trace_in_pour",)))
+        seg_ids = {sid for f in r["findings"] for sid in f["details"].get("segment_ids", [])}
+        self.assertIn("one_end_stub", seg_ids)
+        self.assertIn("hazard_bridge", seg_ids)
+        haz_f = next(f for f in r["findings"] if "hazard_bridge" in f["details"].get("segment_ids", []))
+        self.assertIn("foreign_clearance_moat_intrusion", haz_f["details"]["hazards"])
+
+    def test_rect_smd_pad_45_oblique_exit_detection(self):
+        board = {
+            "units": "mm",
+            "pads": [
+                _pad("r1", "SPI_CLK", "Top", 10.0, 10.0, w=1.0, h=0.6),
+                _pad("r2", "SIG_NORM", "Top", 20.0, 10.0, w=1.0, h=0.6),
+            ],
+            "tracks": [
+                # 45-degree diagonal exit off rectangular SMD pad r1 on HS net -> ERROR
+                _seg("ob_hs", "SPI_CLK", "Top", 10.0, 10.0, 12.0, 12.0, 0.15),
+                # Clean orthogonal exit off r2 -> no pad_oblique_exit
+                _seg("orth_ok", "SIG_NORM", "Top", 20.0, 10.0, 22.0, 10.0, 0.15),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("bad_angle",)))
+        ob = [f for f in r["findings"] if f["details"].get("kind") == "pad_oblique_exit"]
+        self.assertEqual(len(ob), 1)
+        self.assertEqual(ob[0]["net"], "SPI_CLK")
+        self.assertEqual(ob[0]["severity"], "ERROR")
+
+    def test_fanout_angle_jog_does_not_exempt_90_or_hs_rf(self):
+        board = {
+            "units": "mm",
+            "pads": [
+                _pad("p_sig", "CTRL_A", "Top", 5.0, 5.0, w=0.5, h=0.5),
+                _pad("p_rf", "RF_LO", "Top", 15.0, 5.0, w=0.5, h=0.5),
+            ],
+            "tracks": [
+                # Exact 90 deg on normal signal inside 0.6 mm of pad -> NOT exempted (WARN)
+                _seg("s1", "CTRL_A", "Top", 5.0, 5.0, 5.3, 5.0, 0.15),
+                _seg("s2", "CTRL_A", "Top", 5.3, 5.0, 5.3, 8.0, 0.15),
+                # Non-90 obtuse bend (~105 deg) on RF net inside 0.6 mm of pad -> NOT exempted (ERROR)
+                _seg("r1", "RF_LO", "Top", 15.0, 5.0, 15.3, 5.0, 0.15),
+                _seg("r2", "RF_LO", "Top", 15.3, 5.0, 15.559, 5.966, 0.15),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("bad_angle",)))
+        by_net = {f["net"]: f for f in r["findings"]}
+        self.assertIn("CTRL_A", by_net)
+        self.assertEqual(by_net["CTRL_A"]["details"]["kind"], "right_angle_90")
+        self.assertIn("RF_LO", by_net)
+        self.assertEqual(by_net["RF_LO"]["severity"], "ERROR")
+
+    def test_non_45_obtuse_junction_tap_detection(self):
+        board = {
+            "units": "mm",
+            "tracks": [
+                # Horizontal trunk with a 120-deg obtuse tap at (5, 0)
+                _seg("t1", "SIG_TAP", "Top", 0.0, 0.0, 5.0, 0.0, 0.15),
+                _seg("t2", "SIG_TAP", "Top", 5.0, 0.0, 10.0, 0.0, 0.15),
+                _seg("t3", "SIG_TAP", "Top", 5.0, 0.0, 6.0, 1.732, 0.15),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("bad_angle",)))
+        taps = [f for f in r["findings"] if f["details"].get("kind") == "non_45_junction_tap"]
+        self.assertGreaterEqual(len(taps), 1)
+        self.assertEqual(taps[0]["net"], "SIG_TAP")
+
+    def test_via_pad_clearance_gnd_power_foreign_and_copper_short_error(self):
+        board = {
+            "units": "mm",
+            "pads": [
+                _pad("p_sig", "SPI_CS", "Top", 5.0, 5.0, w=0.6, h=0.6),
+                _pad("p_unassigned", "", "Top", 15.0, 5.0, w=0.6, h=0.6),
+            ],
+            "vias": [
+                # GND via copper overlaps foreign pad p_sig (drill outside, copper inside) -> ERROR
+                _via("v_gnd_short", "GND", 5.45, 5.0, d=0.50, hole=0.20),
+                # Power via too close to unassigned pad (retained by parsing) -> ERROR/WARN
+                _via("v_pwr_un", "+3V3", 15.5, 5.0, d=0.50, hole=0.20),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("via_pad_clearance",)))
+        by_via = {f["details"]["via_id"]: f for f in r["findings"]}
+        self.assertIn("v_gnd_short", by_via)
+        self.assertEqual(by_via["v_gnd_short"]["severity"], "ERROR")
+        self.assertEqual(by_via["v_gnd_short"]["details"]["kind"], "via_short_foreign_pad")
+        self.assertIn("v_pwr_un", by_via)
+        self.assertEqual(by_via["v_pwr_un"]["severity"], "ERROR")
+
+    def test_pad_rotation_unassigned_pads_and_layer_canonicalization(self):
+        from _geom.geometry import _circle_to_pad_edge_dist, _pad_aabb_half_extents
+        from _geom.models import Pad
+        from _geom.parsing import _norm_layer
+
+        self.assertEqual(_norm_layer("F.Cu"), "Top")
+        self.assertEqual(_norm_layer("1"), "Top")
+        self.assertEqual(_norm_layer("top_layer"), "Top")
+        self.assertEqual(_norm_layer("B.Cu"), "Bottom")
+        self.assertEqual(_norm_layer("2"), "Bottom")
+        self.assertEqual(_norm_layer("L2"), "Bottom")
+        self.assertEqual(_norm_layer("b_cu"), "Bottom")
+
+        p_rot = Pad("pr", "NET1", "Top", 0.0, 0.0, 2.0, 0.5, False, rotation=90.0)
+        hx, hy = _pad_aabb_half_extents(p_rot)
+        self.assertAlmostEqual(hx, 0.25, places=4)
+        self.assertAlmostEqual(hy, 1.0, places=4)
+        # Circle at (0.5, 0) with r=0.1: distance to rotated 0.5x2.0 pad is 0.5 - 0.25 - 0.1 = 0.15
+        self.assertAlmostEqual(_circle_to_pad_edge_dist(0.5, 0.0, 0.1, p_rot), 0.15, places=4)
+
+        board = {"units": "mm", "pads": [{"id": "p_blank", "net": "", "layer": "F.Cu", "x": 1, "y": 2, "width": 0.5, "height": 0.5, "rotation": 45.0}]}
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=()))
+        self.assertEqual(r["stats"]["pads"], 1)
+
+    def test_unit_detection_pad_fallback(self):
+        from _geom.parsing import _detect_units
+
+        self.assertEqual(_detect_units({"pads": [{"width": 40, "height": 20}]}, "auto"), "mil")
+        self.assertEqual(_detect_units({"pads": [{"width": 1.0, "height": 0.5}]}, "auto"), "mm")
+
+    def test_diff_pair_bidirectional_m_leg_empty_leg_dedup_via_z_delay_and_length_error(self):
+        # 1) Empty leg emits ERROR instead of silent skip
+        board_empty = {
+            "units": "mm",
+            "diffPairs": [{"name": "DP_MISS", "positiveNet": "DP_P", "negativeNet": "DP_N"}],
+            "tracks": [_seg("p1", "DP_P", "Top", 0, 0, 10, 0, 0.15)],
+        }
+        r_empty = gc.run_audit(board_empty, gc.CheckConfig(enabled_checks=("diff_pair_uncoupled",)))
+        self.assertEqual(len(r_empty["findings"]), 1)
+        self.assertEqual(r_empty["findings"][0]["severity"], "ERROR")
+        self.assertEqual(r_empty["findings"][0]["details"]["kind"], "missing_diff_pair_leg")
+
+        # 2) Duplicate segment dedup + via Z-delay in skew + >1.2x length limit ERROR
+        board_skew = {
+            "units": "mm",
+            "diffPairs": [{"name": "USB3_D", "positiveNet": "SSTX_P", "negativeNet": "SSTX_N"}],
+            "tracks": [
+                _seg("s1", "SSTX_P", "Top", 0, 0, 180.0, 0, 0.15),
+                _seg("s1_dup", "SSTX_P", "Top", 0, 0, 180.0, 0, 0.15),
+                _seg("s2", "SSTX_N", "Top", 0, 0.3, 180.0, 0.3, 0.15),
+            ],
+            "vias": [_via("v_p1", "SSTX_P", 50.0, 0.0)],
+        }
+        r_sk = gc.run_audit(
+            board_skew,
+            gc.CheckConfig(enabled_checks=("diff_pair_skew", "diff_pair_length_limit")),
+        )
+        by_chk = {f["check"]: f for f in r_sk["findings"]}
+        # Exact dup removed -> skew comes purely from via Z-delay (0.8 mm > 0.127 mm USB3 limit)
+        self.assertAlmostEqual(by_chk["diff_pair_skew"]["details"]["pos_length_mm"], 180.8, places=2)
+        self.assertAlmostEqual(by_chk["diff_pair_skew"]["details"]["skew_mm"], 0.8, places=2)
+        # 180 mm > 139.7 * 1.2 = 167.64 mm -> ERROR
+        self.assertEqual(by_chk["diff_pair_length_limit"]["severity"], "ERROR")
+
+    def test_rf_antenna_stub_regex_tightened(self):
+        from _geom.models import RF_ANTENNA_STUB_EXEMPT_RE
+
+        self.assertIsNotNone(RF_ANTENNA_STUB_EXEMPT_RE.search("BLE_ANT"))
+        self.assertIsNotNone(RF_ANTENNA_STUB_EXEMPT_RE.search("OPEN_STUB_1"))
+        self.assertIsNone(RF_ANTENNA_STUB_EXEMPT_RE.search("RF_ANT_TEST"))
+        self.assertIsNone(RF_ANTENNA_STUB_EXEMPT_RE.search("MY_COIL_DRV"))
+
+    def test_width_strict_disables_pad_neckdown_and_fanout_requires_pad(self):
+        board = {
+            "units": "mm",
+            "pads": [_pad("p0", "SIG_A", "Top", 0.0, 0.0, w=0.3, h=0.3)],
+            "tracks": [
+                _seg("n1", "SIG_A", "Top", 0.0, 0.0, 0.8, 0.0, 0.15),
+                _seg("n2", "SIG_A", "Top", 0.8, 0.0, 10.0, 0.0, 0.25),
+                # 3 vias clustered far from any pad must NOT be exempted as fanout via
+                _seg("f1", "SIG_FAR", "In1.Cu", 20.0, 0.0, 20.8, 0.0, 0.16),
+                _seg("f2", "SIG_FAR", "In1.Cu", 20.8, 0.0, 30.0, 0.0, 0.20),
+            ],
+            "vias": [
+                _via("vf0", "SIG_FAR", 20.0, 0.0, d=0.45, hole=0.25),
+                _via("vf1", "OTHER1", 20.8, 0.0, d=0.45, hole=0.25),
+                _via("vf2", "OTHER2", 20.0, 0.8, d=0.45, hole=0.25),
+            ],
+        }
+        r_norm = gc.run_audit(board, gc.CheckConfig(enabled_checks=("trace_width_uniformity",)))
+        nets_norm = {f["net"] for f in r_norm["findings"]}
+        self.assertNotIn("SIG_A", nets_norm)
+        self.assertIn("SIG_FAR", nets_norm)
+
+        r_strict = gc.run_audit(board, gc.CheckConfig(enabled_checks=("trace_width_uniformity",), strict_width=True))
+        nets_strict = {f["net"] for f in r_strict["findings"] if f["severity"] == "ERROR"}
+        self.assertIn("SIG_A", nets_strict)
+
+    def test_sw_bst_via_error_and_manifest_net_classes_in_via_checks(self):
+        board = {
+            "units": "mm",
+            "tracks": [_seg("sw1", "SW_BUCK1", "Top", 0, 0, 5, 0, 0.5)],
+            "vias": [
+                _via("vsw", "SW_BUCK1", 2, 0),
+                _via("vg1", "MY_RETURN", 10, 0),
+                _via("vg2", "MY_RETURN", 10.5, 0),
+            ],
+        }
+        manifest = {"net_classes": {"gnd": ["MY_RETURN"]}}
+        r = gc.run_audit(
+            board,
+            gc.CheckConfig(
+                enabled_checks=("sw_bst_via_check", "close_redundant_via"),
+                rules_manifest=manifest,
+            ),
+        )
+        sw = [f for f in r["findings"] if f["check"] == "sw_bst_via_check"]
+        self.assertEqual(len(sw), 1)
+        self.assertEqual(sw[0]["severity"], "ERROR")
+        # MY_RETURN is classified as GND via manifest -> exempt from close_redundant_via
+        dup = [f for f in r["findings"] if f["check"] == "close_redundant_via"]
+        self.assertEqual(dup, [])
+
+    def test_mechanical_outer_layer_aliases_and_oval_pad_geometry(self):
+        from _geom.checks_mechanical import _outer_layer_side
+        from _geom.geometry import _circle_to_pad_edge_dist
+        from _geom.models import Pad
+
+        self.assertEqual(_outer_layer_side("l2"), "bottom")
+        self.assertEqual(_outer_layer_side("b_cu"), "bottom")
+        self.assertEqual(_outer_layer_side("f_cu"), "top")
+
+        p_oval = Pad("po", "NET1", "Top", 0.0, 0.0, 2.0, 1.0, False, shape="oval")
+        # At corner (1.0, 0.5), oval cap center is (0.5, 0) with radius 0.5 -> distance = sqrt(0.5^2+0.5^2)-0.5
+        expected = math.hypot(0.5, 0.5) - 0.5
+        self.assertAlmostEqual(_circle_to_pad_edge_dist(1.0, 0.5, 0.0, p_oval), expected, places=4)
 
 
 import math  # noqa: E402

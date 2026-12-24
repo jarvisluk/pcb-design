@@ -12,10 +12,35 @@ from _pcb_common import to_float as _to_float
 from .models import CheckConfig, DiffPair, MIL_TO_MM, Pad, Pour, Segment, Via
 
 
+_LAYER_ALIASES: dict[str, str] = {
+    "1": "Top",
+    "top": "Top",
+    "toplayer": "Top",
+    "top_layer": "Top",
+    "f.cu": "Top",
+    "f_cu": "Top",
+    "gtl": "Top",
+    "l1": "Top",
+    "layer1": "Top",
+    "2": "Bottom",
+    "bottom": "Bottom",
+    "bottomlayer": "Bottom",
+    "bottom_layer": "Bottom",
+    "b.cu": "Bottom",
+    "b_cu": "Bottom",
+    "gbl": "Bottom",
+    "l2": "Bottom",
+    "layer2": "Bottom",
+}
+
+
 def _norm_layer(layer: Any) -> str:
     if layer is None:
         return "UNKNOWN"
-    return str(layer).strip()
+    s = str(layer).strip()
+    if not s:
+        return "UNKNOWN"
+    return _LAYER_ALIASES.get(s.lower(), s)
 
 
 def _detect_units(raw: dict[str, Any], requested: str) -> str:
@@ -48,9 +73,20 @@ def _detect_units(raw: dict[str, Any], requested: str) -> str:
             return "mil"
         if via_ds and statistics.median(via_ds) >= 8.0:
             return "mil"
+        # Check if track widths are consistent with mm (< 2.5) while coords are huge
         return "mm"
     if via_ds:
         return "mil" if statistics.median(via_ds) >= 8.0 else "mm"
+    # Fallback to pad dimensions when no tracks or vias are present
+    pads = raw.get("pads") or []
+    pad_dims = []
+    for p in pads[:200] if isinstance(pads, list) else []:
+        if isinstance(p, dict):
+            pw = _to_float(_first_present(p, ("width", "w", "sizeX")), 0.0)
+            if pw > 0:
+                pad_dims.append(pw)
+    if pad_dims and statistics.median(pad_dims) >= 15.0:
+        return "mil"
     return "mm"
 
 
@@ -162,11 +198,14 @@ def parse_board(
         if not isinstance(p, dict):
             continue
         net = str(p.get("net") or "").strip()
-        if not net:
-            continue
         x = _to_float(_first_present(p, ("x", "centerX", "cx"))) * scale
         y = _to_float(_first_present(p, ("y", "centerY", "cy"))) * scale
         pw, ph, is_th = _extract_pad_dims(p, scale)
+        rot = _to_float(_first_present(p, ("rotation", "angle", "rot")), 0.0)
+        raw_shape = _first_present(p, ("shape", "padShape", "pad_shape"))
+        if raw_shape is None and isinstance(p.get("pad"), list) and p["pad"]:
+            raw_shape = p["pad"][0]
+        shape = str(raw_shape or "").strip().lower()
         pads.append(
             Pad(
                 pad_id=str(p.get("id") or f"pad_{idx}"),
@@ -179,6 +218,8 @@ def parse_board(
                 is_through_hole=is_th,
                 comp=str(p.get("comp") or p.get("component") or ""),
                 num=str(p.get("num") or p.get("number") or ""),
+                rotation=rot,
+                shape=shape,
             )
         )
 

@@ -213,7 +213,7 @@ HIGH_SPEED_NET_RE = re.compile(
 
 
 RF_ANTENNA_STUB_EXEMPT_RE = re.compile(
-    r"(?:^|[_-])(?:ANT|ANTENNA|PCB_ANT|BLE_ANT|WIFI_ANT|GPS_ANT|GNSS_ANT|NFC_ANT|LF_ANT|HF_ANT|COIL|NFC_COIL|HF_COIL|LOOP_ANT|OPEN_STUB|TUNING_STUB)(?:$|[_-]|[0-9])",
+    r"(?:^|[_-])(?:ANTENNA|PCB_ANT|BLE_ANT|WIFI_ANT|GPS_ANT|GNSS_ANT|NFC_ANT|LF_ANT|HF_ANT|LOOP_ANT|NFC_COIL|HF_COIL|OPEN_STUB|TUNING_STUB)(?:$|[_-]|[0-9])",
     re.IGNORECASE,
 )
 
@@ -265,6 +265,8 @@ class Pad:
     is_through_hole: bool
     comp: str = ""
     num: str = ""
+    rotation: float = 0.0
+    shape: str = ""
 
 
 @dataclass(frozen=True)

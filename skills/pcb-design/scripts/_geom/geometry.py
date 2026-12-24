@@ -41,14 +41,39 @@ def _segments_intersect(s1: Segment, s2: Segment) -> bool:
     )
 
 
+def _pad_local_coords(x: float, y: float, p: Pad) -> tuple[float, float]:
+    """Transform world point (x, y) into pad-local coordinates accounting for rotation."""
+    dx = x - p.x
+    dy = y - p.y
+    if not p.rotation:
+        return dx, dy
+    rad = math.radians(-p.rotation)
+    ca = math.cos(rad)
+    sa = math.sin(rad)
+    return dx * ca - dy * sa, dx * sa + dy * ca
+
+
+def _pad_aabb_half_extents(p: Pad) -> tuple[float, float]:
+    """Return axis-aligned bounding box half-extents (hx, hy) for a possibly rotated pad."""
+    hw = p.width * 0.5
+    hh = p.height * 0.5
+    if not p.rotation:
+        return hw, hh
+    rad = math.radians(p.rotation)
+    ca = abs(math.cos(rad))
+    sa = abs(math.sin(rad))
+    return hw * ca + hh * sa, hw * sa + hh * ca
+
+
 def _pt_near_pad(x: float, y: float, layer: str | None, pads: list[Pad], margin: float) -> bool:
     for p in pads:
         if layer is not None and not p.is_through_hole and p.layer != layer:
             continue
+        lx, ly = _pad_local_coords(x, y, p)
         rx = max(p.width * 0.5, 0.15) + margin
         ry = max(p.height * 0.5, 0.15) + margin
-        if abs(x - p.x) <= rx and abs(y - p.y) <= ry:
-            if math.hypot(x - p.x, y - p.y) <= max(rx, ry):
+        if abs(lx) <= rx and abs(ly) <= ry:
+            if math.hypot(lx, ly) <= max(rx, ry):
                 return True
     return False
 
@@ -230,9 +255,10 @@ def _via_connected_pads(
     margin = max(snap * 2.0, via.diameter * 0.5 + 0.05)
     matched: list[Pad] = []
     for p in net_pads:
+        lx, ly = _pad_local_coords(via.x, via.y, p)
         rx = max(p.width * 0.5, 0.15) + margin
         ry = max(p.height * 0.5, 0.15) + margin
-        if abs(via.x - p.x) <= rx and abs(via.y - p.y) <= ry:
+        if abs(lx) <= rx and abs(ly) <= ry:
             matched.append(p)
     return matched
 
@@ -244,9 +270,50 @@ def _pt_near_any_via(x: float, y: float, vias: list[Via], margin: float) -> bool
     return False
 
 
-def _circle_to_rect_edge_dist(cx: float, cy: float, r: float, px: float, py: float, pw: float, ph: float) -> float:
-    dx = max(abs(cx - px) - pw * 0.5, 0.0)
-    dy = max(abs(cy - py) - ph * 0.5, 0.0)
+def _circle_to_rect_edge_dist(
+    cx: float,
+    cy: float,
+    r: float,
+    px: float,
+    py: float,
+    pw: float,
+    ph: float,
+    rotation: float = 0.0,
+) -> float:
+    dx_w = cx - px
+    dy_w = cy - py
+    if rotation:
+        rad = math.radians(-rotation)
+        ca = math.cos(rad)
+        sa = math.sin(rad)
+        lx = dx_w * ca - dy_w * sa
+        ly = dx_w * sa + dy_w * ca
+    else:
+        lx, ly = dx_w, dy_w
+    dx = max(abs(lx) - pw * 0.5, 0.0)
+    dy = max(abs(ly) - ph * 0.5, 0.0)
+    return math.hypot(dx, dy) - r
+
+
+def _circle_to_pad_edge_dist(cx: float, cy: float, r: float, p: Pad) -> float:
+    """Signed edge-to-edge distance from circle (cx, cy, r) to pad `p` (handles rotation & oval/ellipse)."""
+    lx, ly = _pad_local_coords(cx, cy, p)
+    shape = (p.shape or "").strip().lower()
+    if shape in ("circle", "round", "ellipse") and abs(p.width - p.height) <= 1e-6:
+        return math.hypot(lx, ly) - max(p.width, p.height) * 0.5 - r
+    if shape in ("oval", "oblong", "stadium", "slot"):
+        if p.width >= p.height:
+            cap_r = p.height * 0.5
+            seg_half = max(p.width * 0.5 - cap_r, 0.0)
+            clamped_x = max(-seg_half, min(seg_half, lx))
+            return math.hypot(lx - clamped_x, ly) - cap_r - r
+        else:
+            cap_r = p.width * 0.5
+            seg_half = max(p.height * 0.5 - cap_r, 0.0)
+            clamped_y = max(-seg_half, min(seg_half, ly))
+            return math.hypot(lx, ly - clamped_y) - cap_r - r
+    dx = max(abs(lx) - p.width * 0.5, 0.0)
+    dy = max(abs(ly) - p.height * 0.5, 0.0)
     return math.hypot(dx, dy) - r
 
 

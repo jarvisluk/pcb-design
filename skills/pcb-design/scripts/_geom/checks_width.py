@@ -43,23 +43,9 @@ def _is_fanout_via(
     all_vias: list[Via],
     config: CheckConfig,
 ) -> bool:
-    if _via_near_any_pad(via, net_pads, config.via_fanout_pad_radius_mm):
-        return True
-    crowd_r = config.via_fanout_crowd_radius_mm
-    min_neighbors = config.via_fanout_min_neighbors
-    if crowd_r > 0 and min_neighbors > 0 and all_vias:
-        neighbors = 0
-        for other in all_vias:
-            if other is via:
-                continue
-            dist = math.hypot(other.x - via.x, other.y - via.y)
-            if dist <= 1e-9:
-                continue
-            if dist <= crowd_r:
-                neighbors += 1
-                if neighbors >= min_neighbors:
-                    return True
-    return False
+    # Require actual proximity to a component pad; crowd of vias alone far from pads
+    # must not qualify as a component fanout via.
+    return _via_near_any_pad(via, net_pads, config.via_fanout_pad_radius_mm)
 
 
 def _is_teardrop_step_run(
@@ -384,7 +370,7 @@ def check_trace_width_uniformity(
                     exempt_reason: str | None = None
                     if not below_min:
                         if w_val < nominal_w:
-                            if _is_pad_neckdown_run(run, layer, net_pads, max_neckdown_len, snap):
+                            if not config.strict_width and _is_pad_neckdown_run(run, layer, net_pads, max_neckdown_len, snap):
                                 exempt_reason = "pad_neckdown"
                             elif (
                                 is_pwr
