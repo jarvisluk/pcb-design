@@ -678,6 +678,424 @@ class EasyEdaProAdapterTests(unittest.TestCase):
         self.assertEqual(comp["courtyard"], [50.0, 150.0, 150.0, 250.0])
         self.assertEqual(comp["bbox"], [50.0, 150.0, 150.0, 250.0])
 
+    def test_pours_voids_connect_mode_and_is_fill(self) -> None:
+        raw = {
+            "pours": [
+                {
+                    "id": "PR1",
+                    "net": "GND",
+                    "layer": 2,
+                    "polygon": [[0, 0], [1000, 0], [1000, 1000], [0, 1000]],
+                    "voids": [
+                        [[100, 100], [200, 100], [200, 200], [100, 200]],
+                        {"polygon": [[300, 300], [400, 300], [400, 400]]},
+                    ],
+                    "connectMode": "thermal_relief",
+                    "isFill": True,
+                },
+                {
+                    "id": "PR2",
+                    "net": "VCC",
+                    "layer": 1,
+                    "polygon": [[0, 0], [500, 0], [500, 500], [0, 500]],
+                    "thermalRelief": False,
+                    "is_fill": False,
+                },
+                {
+                    "id": "PR3",
+                    "net": "GND",
+                    "layer": 15,
+                    "polygon": [[0, 0], [500, 0], [500, 500], [0, 500]],
+                    "padConnection": "spoke",
+                },
+                {
+                    "id": "PR4",
+                    "net": "GND",
+                    "layer": 16,
+                    "polygon": [[0, 0], [500, 0], [500, 500], [0, 500]],
+                },
+            ]
+        }
+        out = normalize_pcb_payload(raw, units="mm")
+        pr1, pr2, pr3, pr4 = out["pours"]
+        self.assertEqual(len(pr1["voids"]), 2)
+        self.assertAlmostEqual(pr1["voids"][0][1][0], round(200 * MIL_TO_MM, 4))
+        self.assertEqual(len(pr1["voids"][1]), 3)
+        self.assertEqual(pr1["connect_mode"], "thermal_relief")
+        self.assertTrue(pr1["is_fill"])
+
+        self.assertEqual(pr2["connect_mode"], "solid")
+        self.assertFalse(pr2["is_fill"])
+
+        self.assertEqual(pr3["connect_mode"], "spoke")
+        self.assertNotIn("voids", pr4)
+        self.assertNotIn("connect_mode", pr4)
+        self.assertNotIn("is_fill", pr4)
+        self.assertEqual(out["metadata_coverage"]["summary"]["pours_with_voids"], 1)
+        self.assertEqual(out["metadata_coverage"]["summary"]["pours_with_connect_mode"], 3)
+
+    def test_vias_antipad_nfp_fill_plugged_backdrill(self) -> None:
+        raw = {
+            "vias": [
+                {
+                    "id": "V1",
+                    "net": "HS_P",
+                    "x": 0,
+                    "y": 0,
+                    "d": 20,
+                    "hole": 10,
+                    "antipad_mm": 0.9,
+                    "has_nfp": False,
+                    "via_fill": "pofv",
+                    "plugged": True,
+                    "backdrill_depth_mm": 0.45,
+                },
+                {
+                    "id": "V2",
+                    "net": "HS_N",
+                    "x": 100,
+                    "y": 0,
+                    "d": 20,
+                    "hole": 10,
+                    "antiPadDiameter": 40,
+                    "nonFunctionalPads": True,
+                    "ipc4761Type": "type_v",
+                    "plugged": False,
+                    "backdrillDepth": 20,
+                },
+                {
+                    "id": "V3",
+                    "net": "GND",
+                    "x": 200,
+                    "y": 0,
+                    "d": 20,
+                    "hole": 10,
+                    "fillType": "VII",
+                },
+                {
+                    "id": "V4",
+                    "net": "SIG",
+                    "x": 300,
+                    "y": 0,
+                    "d": 20,
+                    "hole": 10,
+                },
+            ]
+        }
+        out = normalize_pcb_payload(raw, units="mm")
+        v1, v2, v3, v4 = out["vias"]
+        self.assertAlmostEqual(v1["antipad_mm"], 0.9)
+        self.assertFalse(v1["has_nfp"])
+        self.assertEqual(v1["via_fill"], "pofv")
+        self.assertTrue(v1["plugged"])
+        self.assertAlmostEqual(v1["backdrill_depth_mm"], 0.45)
+
+        self.assertAlmostEqual(v2["antipad_mm"], round(40 * MIL_TO_MM, 4))
+        self.assertTrue(v2["has_nfp"])
+        self.assertEqual(v2["via_fill"], "non_conductive_epoxy")
+        self.assertFalse(v2["plugged"])
+        self.assertAlmostEqual(v2["backdrill_depth_mm"], round(20 * MIL_TO_MM, 4))
+
+        self.assertEqual(v3["via_fill"], "pofv")
+        self.assertNotIn("antipad_mm", v4)
+        self.assertNotIn("has_nfp", v4)
+        self.assertNotIn("via_fill", v4)
+        self.assertNotIn("plugged", v4)
+        self.assertNotIn("backdrill_depth_mm", v4)
+        self.assertEqual(out["metadata_coverage"]["summary"]["vias_with_antipad"], 2)
+        self.assertEqual(out["metadata_coverage"]["summary"]["vias_with_via_fill"], 3)
+        self.assertEqual(out["metadata_coverage"]["summary"]["vias_with_backdrill"], 2)
+
+    def test_stackup_and_board_fab_parameters(self) -> None:
+        raw = {
+            "stackup": [
+                {
+                    "name": "Top",
+                    "type": "signal",
+                    "thicknessMm": 0.035,
+                    "copperOz": 1.0,
+                    "dielectricBelowMm": 0.1,
+                    "dk": 4.05,
+                    "glassStyle": "1080",
+                },
+                {
+                    "name": "In1.Cu",
+                    "type": "plane",
+                    "net": "GND",
+                    "thickness_mm": 0.018,
+                    "copper_oz": 0.5,
+                    "dielectric_below_mm": 1.2,
+                    "er": 4.3,
+                    "glass_style": "2116",
+                },
+            ],
+            "board_thickness_mm": 1.6,
+            "surface_finish": "ENIG",
+            "copper_weight_oz": 1.0,
+            "solder_mask_color": "black",
+        }
+        out = normalize_pcb_payload(raw, units="mm")
+        self.assertEqual(len(out["stackup"]), 2)
+        self.assertEqual(out["stackup"][0]["name"], "Top")
+        self.assertAlmostEqual(out["stackup"][0]["thickness_mm"], 0.035)
+        self.assertAlmostEqual(out["stackup"][0]["copper_oz"], 1.0)
+        self.assertAlmostEqual(out["stackup"][0]["dielectric_below_mm"], 0.1)
+        self.assertAlmostEqual(out["stackup"][0]["er"], 4.05)
+        self.assertEqual(out["stackup"][0]["glass_style"], "1080")
+        self.assertEqual(out["stackup"][1]["net"], "GND")
+        self.assertEqual(out["board_thickness_mm"], 1.6)
+        self.assertEqual(out["surface_finish"], "ENIG")
+        self.assertEqual(out["copper_weight_oz"], 1.0)
+        self.assertEqual(out["solder_mask_color"], "black")
+        self.assertEqual(out["layer_count"], 2)
+        self.assertEqual(out["metadata_coverage"]["by_field"]["stackup"]["source"], "raw")
+        self.assertEqual(out["metadata_coverage"]["by_field"]["surface_finish"]["source"], "raw")
+
+    def test_pads_paste_apertures_mask_defined_and_cutouts_plated(self) -> None:
+        raw = {
+            "pads": [
+                {
+                    "id": "P1",
+                    "layer": 1,
+                    "x": 0,
+                    "y": 0,
+                    "pad": ["RECT", 100, 100],
+                    "solderMaskExpansion": 2,
+                    "paste_apertures": [
+                        {"x": -20, "y": -20, "w": 30, "h": 30, "rotation": 0},
+                        {"polygon": [[0, 0], [30, 0], [30, 30], [0, 30]]},
+                        [[5, 5], [15, 5], [15, 15]],
+                    ],
+                    "solder_mask_defined": "smd",
+                },
+                {
+                    "id": "P2",
+                    "layer": 1,
+                    "x": 100,
+                    "y": 0,
+                    "pad": ["ROUND", 40, 40],
+                    "smd": False,
+                },
+                {
+                    "id": "P3",
+                    "layer": 1,
+                    "x": 200,
+                    "y": 0,
+                    "w": 30,
+                    "h": 30,
+                },
+            ],
+            "cutouts": [
+                {
+                    "polygon": [[0, 0], [100, 0], [100, 50], [0, 50]],
+                    "plated": True,
+                }
+            ],
+            "slots": [
+                {
+                    "polygon": [[200, 0], [300, 0], [300, 50], [200, 50]],
+                    "isPlated": False,
+                },
+                {
+                    "polygon": [[400, 0], [500, 0], [500, 50], [400, 50]],
+                },
+            ],
+        }
+        out = normalize_pcb_payload(raw, units="mm")
+        p1, p2, p3 = out["pads"]
+        self.assertEqual(len(p1["paste_apertures"]), 3)
+        self.assertAlmostEqual(p1["paste_apertures"][0]["w"], round(30 * MIL_TO_MM, 4))
+        self.assertAlmostEqual(p1["paste_apertures"][1]["polygon"][1][0], round(30 * MIL_TO_MM, 4))
+        self.assertEqual(p1["solder_mask_defined"], "smd")
+        self.assertEqual(p2["solder_mask_defined"], "nsmd")
+        self.assertNotIn("paste_apertures", p3)
+        self.assertNotIn("solder_mask_defined", p3)
+
+        c1, c2, c3 = out["cutouts"]
+        self.assertTrue(c1["plated"])
+        self.assertFalse(c2["plated"])
+        self.assertNotIn("plated", c3)
+        self.assertEqual(out["metadata_coverage"]["summary"]["pads_with_paste_apertures"], 1)
+        self.assertEqual(out["metadata_coverage"]["summary"]["pads_with_mask_defined"], 2)
+        self.assertEqual(out["metadata_coverage"]["summary"]["cutouts_with_plated"], 2)
+
+    def test_sch_pins_and_component_electrical_thermal_metadata(self) -> None:
+        raw_pcb = {
+            "components": [
+                {
+                    "ref": "U1",
+                    "value": "BUCK",
+                    "layer": 1,
+                    "x": 0,
+                    "y": 0,
+                    "voltage_rating": 36.0,
+                    "shielded": True,
+                    "power_diss_w": 1.25,
+                    "pitch_mm": 0.5,
+                    "thermal": True,
+                },
+                {
+                    "ref": "L1",
+                    "value": "4.7uH",
+                    "layer": 1,
+                    "x": 100,
+                    "y": 0,
+                    "attributes": {
+                        "voltageRating": 25,
+                        "isShielded": False,
+                        "powerW": 0.4,
+                        "pitch": 100,
+                        "hasThermalPad": False,
+                    },
+                },
+            ]
+        }
+        raw_sch = {
+            "sch_components": [
+                {"ref": "U1", "value": "BUCK", "voltage_rating": 36, "power_diss_w": 1.25, "pitch_mm": 0.5, "thermal": True, "shielded": False},
+            ],
+            "sch_pins": [
+                {"comp": "U1", "num": "1", "net": "VIN", "pinType": "powerin"},
+                {"comp": "U1", "num": "2", "net": "VOUT", "electricalType": "power_out"},
+                {"comp": "U1", "num": "3", "net": "EN", "type": "in"},
+                {"comp": "U1", "num": "4", "net": "PG", "pin_type": "od"},
+                {"comp": "U1", "num": "5", "net": "IO", "pin_type": "bidir"},
+                {"comp": "U1", "num": "6", "net": "", "pin_type": "no_connect", "noConnect": True},
+            ],
+            "sch_wires": [],
+        }
+        norm_pcb = normalize_pcb_payload(raw_pcb, units="mm")
+        u1, l1 = norm_pcb["components"]
+        self.assertEqual(u1["voltage_rating"], 36.0)
+        self.assertTrue(u1["shielded"])
+        self.assertEqual(u1["power_diss_w"], 1.25)
+        self.assertEqual(u1["pitch_mm"], 0.5)
+        self.assertTrue(u1["thermal"])
+
+        self.assertEqual(l1["voltage_rating"], 25.0)
+        self.assertFalse(l1["shielded"])
+        self.assertEqual(l1["power_diss_w"], 0.4)
+        self.assertAlmostEqual(l1["pitch_mm"], round(100 * MIL_TO_MM, 4))
+        self.assertFalse(l1["thermal"])
+
+        norm_sch = normalize_sch_payload(raw_sch, normalized_pcb=norm_pcb)
+        pin_types = [p["pin_type"] for p in norm_sch["sch_pins"]]
+        self.assertEqual(pin_types, ["power_in", "power_out", "input", "open_drain", "bidirectional", "nc"])
+        self.assertTrue(norm_sch["sch_pins"][5]["no_connect"])
+        self.assertEqual(norm_sch["sch_components"][0]["voltage_rating"], 36.0)
+        self.assertEqual(norm_sch["pcb_components"][0]["power_diss_w"], 1.25)
+        self.assertEqual(norm_sch["metadata_coverage"]["summary"]["sch_pins_with_pin_type"], 6)
+        self.assertEqual(norm_sch["metadata_coverage"]["summary"]["sch_pins_with_no_connect"], 1)
+
+    def test_rules_manifest_merge_and_cli(self) -> None:
+        raw_pcb = {
+            "diffPairs": [
+                {"name": "USB3_TX", "pos": "TX_P", "neg": "TX_N", "width": 4, "spacing": 4}
+            ],
+            "glass_style": "1067",  # raw should take precedence over manifest
+            "memory_type": "",  # empty raw should be filled by manifest
+        }
+        manifest = {
+            "rail_currents_a": {"+3V3": 2.5, "+5V": 3.0},
+            "diffPairs": [
+                {
+                    "name": "USB3_TX",
+                    "pos": "TX_P",
+                    "neg": "TX_N",
+                    "interface": "USB3",
+                    "data_rate_gbps": 10.0,
+                    "bus_group": "USB3_LANE0",
+                    "target_z_ohm": 90.0,
+                }
+            ],
+            "glass_style": "7628",
+            "panel_rotation_deg": 10.0,
+            "antenna_zones": [{"name": "BLE", "bbox": [0, 0, 10, 10]}],
+            "rf_connectors": ["J_RF1"],
+            "isolation_barriers": [{"name": "ISO1", "clearance_mm": 4.0}],
+            "hv_rules": {"max_v": 400.0},
+            "esd_components": ["D1"],
+            "connectors": ["J1"],
+            "power_stages": [{"ref": "U2", "fsw_khz": 500}],
+            "memory_type": "LPDDR4",
+            "vref_by_ref": {"U1": 1.2},
+            "strap_rules": [{"net": "BOOT0", "expected": "low"}],
+            "i2c_internal_pullup_nets": ["I2C_INT"],
+            "surface_finish": "HASL",
+            "stackup": [{"name": "Top", "type": "signal", "copper_oz": 1.0}],
+        }
+        out_pcb = normalize_pcb_payload(raw_pcb, units="mm", rules_manifest=manifest)
+        self.assertEqual(out_pcb["glass_style"], "1067")
+        self.assertEqual(out_pcb["memory_type"], "LPDDR4")
+        self.assertEqual(out_pcb["rail_currents_a"], {"+3V3": 2.5, "+5V": 3.0})
+        self.assertEqual(out_pcb["panel_rotation_deg"], 10.0)
+        self.assertEqual(out_pcb["surface_finish"], "HASL")
+        self.assertEqual(out_pcb["rf_connectors"], ["J_RF1"])
+        self.assertEqual(out_pcb["i2c_internal_pullup_nets"], ["I2C_INT"])
+        self.assertEqual(out_pcb["stackup"][0]["name"], "Top")
+        dp = out_pcb["diffPairs"][0]
+        self.assertEqual(dp["interface"], "USB3")
+        self.assertEqual(dp["data_rate_gbps"], 10.0)
+        self.assertEqual(dp["bus_group"], "USB3_LANE0")
+        self.assertEqual(dp["target_z_ohm"], 90.0)
+
+        cov = out_pcb["metadata_coverage"]
+        self.assertEqual(cov["by_field"]["glass_style"]["source"], "raw")
+        self.assertEqual(cov["by_field"]["memory_type"]["source"], "manifest")
+        self.assertEqual(cov["by_field"]["diffPairs"]["source"], "merged")
+        self.assertIn("board_thickness_mm", cov["absent"])
+        self.assertIn("rail_currents_a", cov["present"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pcb_in = tmp_path / "raw_pcb.json"
+            sch_in = tmp_path / "raw_sch.json"
+            man_in = tmp_path / "rules_manifest.json"
+            pcb_out = tmp_path / "board_export.json"
+            sch_out = tmp_path / "sch_export.json"
+            pcb_in.write_text(json.dumps(raw_pcb), encoding="utf-8")
+            sch_in.write_text(json.dumps({"sch_components": [], "sch_pins": []}), encoding="utf-8")
+            man_in.write_text(json.dumps(manifest), encoding="utf-8")
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(ADAPTER_SCRIPT),
+                    "normalize-pcb",
+                    str(pcb_in),
+                    "--rules-manifest",
+                    str(man_in),
+                    "-o",
+                    str(pcb_out),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            loaded_pcb = json.loads(pcb_out.read_text(encoding="utf-8"))
+            self.assertEqual(loaded_pcb["memory_type"], "LPDDR4")
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(ADAPTER_SCRIPT),
+                    "normalize-sch",
+                    str(sch_in),
+                    "--pcb-json",
+                    str(pcb_out),
+                    "--rules-manifest",
+                    str(man_in),
+                    "-o",
+                    str(sch_out),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            loaded_sch = json.loads(sch_out.read_text(encoding="utf-8"))
+            self.assertEqual(loaded_sch["strap_rules"], [{"net": "BOOT0", "expected": "low"}])
+            self.assertEqual(loaded_sch["i2c_internal_pullup_nets"], ["I2C_INT"])
+
 
 if __name__ == "__main__":
     unittest.main()
