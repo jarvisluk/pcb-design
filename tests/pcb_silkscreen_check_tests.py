@@ -474,6 +474,75 @@ class PcbSilkscreenCheckTests(unittest.TestCase):
         body_hits = [f for f in report["findings"] if f["details"]["subtype"] == "outline_into_component"]
         self.assertEqual([h["details"]["line_id"] for h in body_hits], ["l_hit"])
 
+    def test_silk_under_component_body_own_foreign_and_exemptions(self):
+        board = {
+            "units": "mm",
+            "board_outline": {"minX": 0, "minY": 0, "maxX": 80, "maxY": 60},
+            "components": [
+                # Opaque assembly body_bbox
+                {"ref": "U1", "layer": "TOP", "body_bbox": [8, 8, 12, 12]},
+                # Opaque courtyard (fallback when body_bbox absent)
+                {"ref": "U2", "layer": "TOP", "courtyard": [20, 8, 24, 12]},
+                # Explicitly pad_bounds -> exempted
+                {"ref": "R1", "layer": "TOP", "bbox": [30, 8, 34, 12], "bbox_source": "pad_bounds"},
+                # Explicit enclosure -> exempted
+                {"ref": "MOD1", "layer": "TOP", "body_bbox": [40, 8, 50, 18], "enclosure": True},
+                # RF shield by SHIELD* ref -> exempted
+                {"ref": "SHIELD1", "layer": "TOP", "body_bbox": [55, 8, 65, 18]},
+                # Geometrically enclosing shield (area >= 2.5x nested R_IN) -> exempted
+                {"ref": "SH1", "layer": "TOP", "body_bbox": [8, 25, 28, 45]},
+                {"ref": "R_IN", "layer": "TOP", "bbox": [17, 34, 19, 36], "bbox_source": "pad_bounds"},
+                # Bottom-side body at same XY as U1 -> must NOT trigger for TOP text
+                {"ref": "U_BOT", "layer": "BOTTOM", "body_bbox": [8, 8, 12, 12]},
+            ],
+            "pads": [
+                # Pad-only component R_PAD -> derived with bbox_source="pad_bounds" -> exempted
+                {"id": "p1", "comp": "R_PAD", "layer": "TOP", "x": 38, "y": 30, "width": 1.0, "height": 1.0},
+                {"id": "p2", "comp": "R_PAD", "layer": "TOP", "x": 40, "y": 30, "width": 1.0, "height": 1.0},
+            ],
+            "silk_texts": [
+                # Own body overlap on U1 -> WARN
+                {"id": "t_own", "text": "U1", "comp": "U1", "kind": "designator", "layer": "TOP", "x": 10, "y": 10, "height": 1.0, "strokeWidth": 0.15},
+                # Foreign body overlap on U2 (owner is R9) -> WARN
+                {"id": "t_foreign", "text": "R9", "comp": "R9", "kind": "designator", "layer": "TOP", "x": 22, "y": 10, "height": 1.0, "strokeWidth": 0.15},
+                # Cleanly outside U1 -> OK
+                {"id": "t_clear", "text": "U1", "comp": "U1", "kind": "designator", "layer": "TOP", "x": 10, "y": 14, "height": 1.0, "strokeWidth": 0.15},
+                # Explicit allow_on_body on U1 -> exempted
+                {"id": "t_allow", "text": "PIN1", "comp": "U1", "kind": "text", "layer": "TOP", "x": 9, "y": 9, "height": 0.8, "strokeWidth": 0.15, "allow_on_body": True},
+                # Overlaps pad_bounds R1 -> exempted
+                {"id": "t_padb", "text": "R1", "comp": "R1", "kind": "designator", "layer": "TOP", "x": 32, "y": 10, "height": 1.0, "strokeWidth": 0.15},
+                # Overlaps pad-derived R_PAD -> exempted
+                {"id": "t_rpad", "text": "R_PAD", "comp": "R_PAD", "kind": "designator", "layer": "TOP", "x": 39, "y": 30, "height": 1.0, "strokeWidth": 0.15},
+                # Overlaps explicit enclosure MOD1 -> exempted
+                {"id": "t_enc", "text": "MOD1", "comp": "MOD1", "kind": "designator", "layer": "TOP", "x": 45, "y": 13, "height": 1.0, "strokeWidth": 0.15},
+                # Overlaps SHIELD1 -> exempted
+                {"id": "t_sh", "text": "SHIELD1", "comp": "SHIELD1", "kind": "designator", "layer": "TOP", "x": 60, "y": 13, "height": 1.0, "strokeWidth": 0.15},
+                # Inside enclosing shield SH1 -> exempted
+                {"id": "t_in_sh1", "text": "R_IN", "comp": "R_IN", "kind": "designator", "layer": "TOP", "x": 15, "y": 35, "height": 1.0, "strokeWidth": 0.15},
+            ],
+        }
+        report = sc.run_audit(board, sc.CheckConfig(enabled_checks=("silk_under_component_body",)))
+        self.assertTrue(report["summary"]["passed"])
+        self.assertEqual(report["summary"]["totals"]["ERROR"], 0)
+        self.assertEqual(report["summary"]["by_check"]["silk_under_component_body"]["WARN"], 2)
+
+        by_tid = {f["details"]["text_id"]: f for f in report["findings"]}
+        self.assertEqual(set(by_tid.keys()), {"t_own", "t_foreign"})
+
+        own_f = by_tid["t_own"]
+        self.assertEqual(own_f["severity"], "WARN")
+        self.assertEqual(own_f["details"]["target_component"], "U1")
+        self.assertEqual(own_f["details"]["ownership"], "own")
+        self.assertTrue(own_f["details"]["is_own_body"])
+        self.assertEqual(own_f["details"]["bbox_source"], "assembly")
+
+        for_f = by_tid["t_foreign"]
+        self.assertEqual(for_f["severity"], "WARN")
+        self.assertEqual(for_f["details"]["target_component"], "U2")
+        self.assertEqual(for_f["details"]["ownership"], "foreign")
+        self.assertFalse(for_f["details"]["is_own_body"])
+        self.assertEqual(for_f["details"]["bbox_source"], "courtyard")
+
 
 if __name__ == "__main__":
     unittest.main()

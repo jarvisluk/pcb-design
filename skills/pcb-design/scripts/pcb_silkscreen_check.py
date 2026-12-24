@@ -42,6 +42,7 @@ ALL_CHECKS = (
     "silkscreen_owner_ambiguity",
     "silkscreen_orientation_consistency",
     "silk_outline_intrusion",
+    "silk_under_component_body",
 )
 
 TOP_SILK_ALIASES = {
@@ -131,6 +132,7 @@ class SilkText:
     kind: str = "text"  # "designator" or "text"
     comp: str = ""
     explicit_bbox: bool = False
+    allow_on_body: bool = False
 
 
 @dataclass(frozen=True)
@@ -242,6 +244,8 @@ class ComponentBox:
     max_x: float
     max_y: float
     rotation_deg: float = 0.0
+    bbox_source: str = ""  # "courtyard" | "assembly" | "pad_bounds" | ""
+    enclosure: bool = False
 
     @property
     def cx(self) -> float:
@@ -816,6 +820,7 @@ def parse_board(
             obb, has_explicit = _build_text_obb(item, txt, x, y, h if h > 0 else 1.0, rot, scale, config.char_aspect)
             kind = str(item.get("kind") or ("designator" if key == "designators" or item.get("isDesignator") else "text"))
             comp = str(_first_present(item, ("comp", "component", "owner", "refdes", "parent"), ""))
+            allow_on_body = bool(item.get("allow_on_body") or item.get("allowOnBody"))
             texts.append(
                 SilkText(
                     text_id=tid,
@@ -830,6 +835,7 @@ def parse_board(
                     kind=kind,
                     comp=comp,
                     explicit_bbox=has_explicit,
+                    allow_on_body=allow_on_body,
                 )
             )
 
@@ -869,6 +875,7 @@ def parse_board(
                         kind="designator",
                         comp=str(comp.get("ref") or comp.get("name") or ""),
                         explicit_bbox=has_explicit,
+                        allow_on_body=bool(des.get("allow_on_body") or des.get("allowOnBody")),
                     )
                 )
 
@@ -1894,6 +1901,23 @@ def check_silk_dfm(
     return findings
 
 
+def _parse_bbox_rect(val: Any, scale: float) -> tuple[float, float, float, float] | None:
+    """Parse a bbox from [x0, y0, x1, y1] or {minX/min_x, minY/min_y, maxX/max_x, maxY/max_y}."""
+    if isinstance(val, list) and len(val) == 4:
+        x0, y0, x1, y1 = (_to_float(v) * scale for v in val)
+        return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+    if isinstance(val, dict):
+        if "minX" in val and "maxX" in val and "minY" in val and "maxY" in val:
+            x0, y0 = _to_float(val["minX"]) * scale, _to_float(val["minY"]) * scale
+            x1, y1 = _to_float(val["maxX"]) * scale, _to_float(val["maxY"]) * scale
+            return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+        if "min_x" in val and "max_x" in val and "min_y" in val and "max_y" in val:
+            x0, y0 = _to_float(val["min_x"]) * scale, _to_float(val["min_y"]) * scale
+            x1, y1 = _to_float(val["max_x"]) * scale, _to_float(val["max_y"]) * scale
+            return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+    return None
+
+
 def _extract_components(raw: dict[str, Any], pads: list[Pad], scale: float) -> list[ComponentBox]:
     comps: dict[tuple[str, str], ComponentBox] = {}
     for c_key in ("components", "footprints"):
@@ -1907,24 +1931,40 @@ def _extract_components(raw: dict[str, Any], pads: list[Pad], scale: float) -> l
                 continue
             layer = _norm_silk_layer(item.get("layer"), strict_silk_only=False) or "TOP"
             rot = _to_float(_first_present(item, ("rotation", "rot", "angle")), 0.0)
-            bbox = item.get("bbox")
-            if isinstance(bbox, list) and len(bbox) == 4:
-                x0, y0, x1, y1 = (_to_float(v) * scale for v in bbox)
-                comps[(ref, layer)] = ComponentBox(ref, layer, min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), rot)
-            elif isinstance(bbox, dict) and "minX" in bbox and "maxX" in bbox:
-                x0, y0 = _to_float(bbox["minX"]) * scale, _to_float(bbox["minY"]) * scale
-                x1, y1 = _to_float(bbox["maxX"]) * scale, _to_float(bbox["maxY"]) * scale
-                comps[(ref, layer)] = ComponentBox(ref, layer, min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), rot)
+            explicit_src = str(_first_present(item, ("bbox_source", "bboxSource"), "")).strip().lower()
+            enclosure = bool(item.get("enclosure") or item.get("is_enclosure") or item.get("isEnclosure"))
+
+            body_rect = _parse_bbox_rect(_first_present(item, ("body_bbox", "bodyBbox")), scale)
+            courtyard_rect = _parse_bbox_rect(
+                _first_present(item, ("courtyard", "courtyard_bbox", "courtyardBbox")), scale
+            )
+            bbox_rect = _parse_bbox_rect(item.get("bbox"), scale)
+
+            if body_rect is not None:
+                x0, y0, x1, y1 = body_rect
+                src = explicit_src or "assembly"
+                comps[(ref, layer)] = ComponentBox(ref, layer, x0, y0, x1, y1, rot, bbox_source=src, enclosure=enclosure)
+            elif courtyard_rect is not None:
+                x0, y0, x1, y1 = courtyard_rect
+                src = explicit_src or "courtyard"
+                comps[(ref, layer)] = ComponentBox(ref, layer, x0, y0, x1, y1, rot, bbox_source=src, enclosure=enclosure)
+            elif bbox_rect is not None:
+                x0, y0, x1, y1 = bbox_rect
+                comps[(ref, layer)] = ComponentBox(ref, layer, x0, y0, x1, y1, rot, bbox_source=explicit_src, enclosure=enclosure)
             elif item.get("width") is not None and item.get("height") is not None:
                 cx = _to_float(_first_present(item, ("x", "cx", "centerX"))) * scale
                 cy = _to_float(_first_present(item, ("y", "cy", "centerY"))) * scale
                 hw = 0.5 * _to_float(item.get("width")) * scale
                 hh = 0.5 * _to_float(item.get("height")) * scale
-                comps[(ref, layer)] = ComponentBox(ref, layer, cx - hw, cy - hh, cx + hw, cy + hh, rot)
+                comps[(ref, layer)] = ComponentBox(
+                    ref, layer, cx - hw, cy - hh, cx + hw, cy + hh, rot, bbox_source=explicit_src, enclosure=enclosure
+                )
             elif item.get("x") is not None and item.get("y") is not None:
                 cx = _to_float(_first_present(item, ("x", "cx", "centerX"))) * scale
                 cy = _to_float(_first_present(item, ("y", "cy", "centerY"))) * scale
-                comps[(ref, layer)] = ComponentBox(ref, layer, cx, cy, cx, cy, rot)
+                comps[(ref, layer)] = ComponentBox(
+                    ref, layer, cx, cy, cx, cy, rot, bbox_source=explicit_src, enclosure=enclosure
+                )
 
     # Augment/derive component bboxes from pads when pads share a component ref
     pad_groups: dict[str, list[Pad]] = defaultdict(list)
@@ -1941,7 +1981,8 @@ def _extract_components(raw: dict[str, Any], pads: list[Pad], scale: float) -> l
         key = (ref, layer)
         if key in comps:
             old = comps[key]
-            if abs(old.rotation_deg) <= EPS:
+            # Preserve explicit body/courtyard extents rather than expanding to pad bounds
+            if abs(old.rotation_deg) <= EPS and old.bbox_source not in ("assembly", "courtyard"):
                 comps[key] = ComponentBox(
                     ref,
                     layer,
@@ -1949,9 +1990,11 @@ def _extract_components(raw: dict[str, Any], pads: list[Pad], scale: float) -> l
                     min(old.min_y, min_y),
                     max(old.max_x, max_x),
                     max(old.max_y, max_y),
+                    bbox_source=old.bbox_source,
+                    enclosure=old.enclosure,
                 )
         else:
-            comps[key] = ComponentBox(ref, layer, min_x, min_y, max_x, max_y)
+            comps[key] = ComponentBox(ref, layer, min_x, min_y, max_x, max_y, bbox_source="pad_bounds")
 
     return list(comps.values())
 
@@ -2383,6 +2426,109 @@ def check_silk_outline_intrusion(
     return findings
 
 
+def _is_enclosure_component(comp: ComponentBox) -> bool:
+    if comp.enclosure:
+        return True
+    ref_u = comp.ref.strip().upper()
+    return ref_u.startswith("SHIELD")
+
+
+def check_silk_under_component_body(
+    texts: list[SilkText],
+    components: list[ComponentBox],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Detect same-side silkscreen text overlapping opaque component bodies."""
+    if not texts or not components:
+        return []
+    findings: list[Finding] = []
+    comps_by_layer: dict[str, list[ComponentBox]] = defaultdict(list)
+    for c in components:
+        comps_by_layer[c.layer].append(c)
+
+    candidate_comps_by_layer: dict[str, list[tuple[ComponentBox, OBB, tuple[float, float, float, float]]]] = {}
+    for layer, lcomps in comps_by_layer.items():
+        enclosing_refs: set[str] = set()
+        n = len(lcomps)
+        for i in range(n):
+            ci = lcomps[i]
+            ai = max(ci.max_x - ci.min_x, 0.0) * max(ci.max_y - ci.min_y, 0.0)
+            if ai <= EPS:
+                continue
+            for j in range(n):
+                if i == j:
+                    continue
+                cj = lcomps[j]
+                aj = max(cj.max_x - cj.min_x, 0.0) * max(cj.max_y - cj.min_y, 0.0)
+                if aj <= EPS or ai < 2.5 * aj:
+                    continue
+                if (
+                    ci.min_x <= cj.min_x + EPS
+                    and ci.max_x >= cj.max_x - EPS
+                    and ci.min_y <= cj.min_y + EPS
+                    and ci.max_y >= cj.max_y - EPS
+                ):
+                    enclosing_refs.add(ci.ref)
+                    break
+
+        cands: list[tuple[ComponentBox, OBB, tuple[float, float, float, float]]] = []
+        for c in lcomps:
+            if c.bbox_source == "pad_bounds":
+                continue
+            if _is_enclosure_component(c) or c.ref in enclosing_refs:
+                continue
+            bw = c.max_x - c.min_x
+            bh = c.max_y - c.min_y
+            if bw <= EPS or bh <= EPS:
+                continue
+            obb = c.obb()
+            cands.append((c, obb, obb.aabb()))
+        candidate_comps_by_layer[layer] = cands
+
+    for t in texts:
+        if t.allow_on_body:
+            continue
+        cands = candidate_comps_by_layer.get(t.layer)
+        if not cands:
+            continue
+        t_owner = t.comp.strip() or (t.text.strip() if t.kind == "designator" else "")
+        ta = t.obb.aabb()
+        for comp, comp_obb, ca in cands:
+            if not _aabb_overlap(ta, ca):
+                continue
+            if not _obb_sat_overlap(t.obb, comp_obb):
+                continue
+            is_own = bool(t_owner) and t_owner == comp.ref
+            ownership = "own" if is_own else "foreign"
+            findings.append(
+                Finding(
+                    check="silk_under_component_body",
+                    severity="WARN",
+                    layer=t.layer,
+                    element=f"{t.text} -> {comp.ref}",
+                    message=(
+                        f"Silkscreen text '{t.text}' ({t.text_id}) on {t.layer} "
+                        f"overlaps {ownership} component {comp.ref} body "
+                        f"(source={comp.bbox_source or 'bbox'})"
+                    ),
+                    coords_mm=[
+                        _round_pt(t.obb.cx, t.obb.cy),
+                        _round_pt(comp.cx, comp.cy),
+                    ],
+                    details={
+                        "text": t.text,
+                        "text_id": t.text_id,
+                        "silk_owner": t_owner,
+                        "target_component": comp.ref,
+                        "ownership": ownership,
+                        "is_own_body": is_own,
+                        "bbox_source": comp.bbox_source,
+                    },
+                )
+            )
+    return findings
+
+
 def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[str, Any]:
     cfg = config or CheckConfig()
     texts, silk_lines, pads, vias, holes, outline_segs, outline_polys, units = parse_board(raw, cfg)
@@ -2427,6 +2573,8 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
         findings.extend(check_orientation_consistency(texts, cfg))
     if "silk_outline_intrusion" in enabled:
         findings.extend(check_silk_outline_intrusion(silk_lines, texts, components, cfg))
+    if "silk_under_component_body" in enabled:
+        findings.extend(check_silk_under_component_body(texts, components, cfg))
 
     by_check: dict[str, dict[str, int]] = {
         c: {"ERROR": 0, "WARN": 0, "INFO": 0} for c in ALL_CHECKS
