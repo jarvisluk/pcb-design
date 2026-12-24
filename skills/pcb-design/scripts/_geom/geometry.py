@@ -349,3 +349,262 @@ def _pt_in_same_net_pour(
             # Whole-layer plane declaration without explicit geometry
             return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# OBB (oriented bounding box) & polygon geometry helpers for placement checks
+# ---------------------------------------------------------------------------
+
+OBB = tuple[float, float, float, float, float]  # (cx, cy, width, height, rotation_deg)
+
+
+def _obb_axes(rotation_deg: float) -> tuple[tuple[float, float], tuple[float, float]]:
+    if not rotation_deg:
+        return (1.0, 0.0), (0.0, 1.0)
+    rad = math.radians(rotation_deg)
+    c = math.cos(rad)
+    s = math.sin(rad)
+    return (c, s), (-s, c)
+
+
+def _obb_corners(
+    cx: float, cy: float, w: float, h: float, rotation_deg: float = 0.0
+) -> list[tuple[float, float]]:
+    ux, uy = _obb_axes(rotation_deg)[0]
+    vx, vy = _obb_axes(rotation_deg)[1]
+    hw = w * 0.5
+    hh = h * 0.5
+    return [
+        (cx - hw * ux - hh * vx, cy - hw * uy - hh * vy),
+        (cx + hw * ux - hh * vx, cy + hw * uy - hh * vy),
+        (cx + hw * ux + hh * vx, cy + hw * uy + hh * vy),
+        (cx - hw * ux + hh * vx, cy - hw * uy + hh * vy),
+    ]
+
+
+def _obb_aabb(
+    cx: float, cy: float, w: float, h: float, rotation_deg: float = 0.0
+) -> tuple[float, float, float, float]:
+    hw = w * 0.5
+    hh = h * 0.5
+    if not rotation_deg:
+        return (cx - hw, cy - hh, cx + hw, cy + hh)
+    rad = math.radians(rotation_deg)
+    ca = abs(math.cos(rad))
+    sa = abs(math.sin(rad))
+    hx = hw * ca + hh * sa
+    hy = hw * sa + hh * ca
+    return (cx - hx, cy - hy, cx + hx, cy + hy)
+
+
+def _point_to_obb_dist(
+    px: float, py: float, cx: float, cy: float, w: float, h: float, rotation_deg: float = 0.0
+) -> float:
+    """Signed distance from point (px, py) to OBB: <0 inside, 0 on edge, >0 outside."""
+    dx = px - cx
+    dy = py - cy
+    if rotation_deg:
+        rad = math.radians(-rotation_deg)
+        ca = math.cos(rad)
+        sa = math.sin(rad)
+        lx = dx * ca - dy * sa
+        ly = dx * sa + dy * ca
+    else:
+        lx, ly = dx, dy
+    qx = abs(lx) - w * 0.5
+    qy = abs(ly) - h * 0.5
+    if qx <= 0.0 and qy <= 0.0:
+        return max(qx, qy)
+    return math.hypot(max(qx, 0.0), max(qy, 0.0))
+
+
+def _obbs_intersect(a: OBB, b: OBB, eps: float = EPS) -> bool:
+    """SAT intersection test between two 2D oriented bounding boxes."""
+    acx, acy, aw, ah, arot = a
+    bcx, bcy, bw, bh, brot = b
+    au, av = _obb_axes(arot)
+    bu, bv = _obb_axes(brot)
+    tx = bcx - acx
+    ty = bcy - acy
+    ahw, ahh = aw * 0.5, ah * 0.5
+    bhw, bhh = bw * 0.5, bh * 0.5
+    for ax, ay in (au, av, bu, bv):
+        dist = abs(tx * ax + ty * ay)
+        ra = ahw * abs(au[0] * ax + au[1] * ay) + ahh * abs(av[0] * ax + av[1] * ay)
+        rb = bhw * abs(bu[0] * ax + bu[1] * ay) + bhh * abs(bv[0] * ax + bv[1] * ay)
+        if dist > ra + rb - eps:
+            return False
+    return True
+
+
+def _obb_to_obb_gap(a: OBB, b: OBB, eps: float = EPS) -> float:
+    """Signed distance between two 2D OBBs: negative penetration if overlapping, >0 exact gap if separated."""
+    acx, acy, aw, ah, arot = a
+    bcx, bcy, bw, bh, brot = b
+    au, av = _obb_axes(arot)
+    bu, bv = _obb_axes(brot)
+    tx = bcx - acx
+    ty = bcy - acy
+    ahw, ahh = aw * 0.5, ah * 0.5
+    bhw, bhh = bw * 0.5, bh * 0.5
+    min_overlap = float("inf")
+    separated = False
+    for ax, ay in (au, av, bu, bv):
+        dist = abs(tx * ax + ty * ay)
+        ra = ahw * abs(au[0] * ax + au[1] * ay) + ahh * abs(av[0] * ax + av[1] * ay)
+        rb = bhw * abs(bu[0] * ax + bu[1] * ay) + bhh * abs(bv[0] * ax + bv[1] * ay)
+        overlap = (ra + rb) - dist
+        if overlap <= eps:
+            separated = True
+            break
+        if overlap < min_overlap:
+            min_overlap = overlap
+    if not separated:
+        return -min_overlap
+    # Exact Euclidean distance between two separated convex quads
+    corners_a = _obb_corners(*a)
+    corners_b = _obb_corners(*b)
+    best = float("inf")
+    for px, py in corners_a:
+        d = _point_to_obb_dist(px, py, *b)
+        if d < best:
+            best = d
+    for px, py in corners_b:
+        d = _point_to_obb_dist(px, py, *a)
+        if d < best:
+            best = d
+    # Edge-to-edge fallback (already covered by vertex-to-edge for convex polygons, but keep safe)
+    return max(best, 0.0)
+
+
+def _obb_contains_obb(outer: OBB, inner: OBB, tol: float = 0.05) -> bool:
+    """Return True if all 4 corners of `inner` lie inside `outer` within `tol`."""
+    for px, py in _obb_corners(*inner):
+        if _point_to_obb_dist(px, py, *outer) > tol:
+            return False
+    return True
+
+
+def _point_to_polygon_edge_dist(
+    px: float, py: float, poly: tuple[tuple[float, float], ...] | list[tuple[float, float]]
+) -> float:
+    n = len(poly)
+    if n < 2:
+        return float("inf")
+    best = float("inf")
+    for i in range(n):
+        ax, ay = poly[i]
+        bx, by = poly[(i + 1) % n]
+        d = _point_to_seg_dist(px, py, ax, ay, bx, by)
+        if d < best:
+            best = d
+    return best
+
+
+def _poly_contains_point(
+    px: float,
+    py: float,
+    poly: tuple[tuple[float, float], ...] | list[tuple[float, float]],
+    tol: float = EPS,
+) -> bool:
+    if len(poly) < 3:
+        return False
+    if _pt_in_polygon(px, py, poly):
+        return True
+    return _point_to_polygon_edge_dist(px, py, poly) <= tol
+
+
+def _segment_intersects_polygon_edge(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    poly: tuple[tuple[float, float], ...] | list[tuple[float, float]],
+    eps: float = EPS,
+) -> bool:
+    n = len(poly)
+    for i in range(n):
+        px, py = poly[i]
+        qx, qy = poly[(i + 1) % n]
+        if _segments_intersect_coords(ax, ay, bx, by, px, py, qx, qy, eps):
+            return True
+    return False
+
+
+def _segment_overlaps_polygon(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    poly: tuple[tuple[float, float], ...] | list[tuple[float, float]],
+    tol: float = EPS,
+) -> bool:
+    """Return True if segment intersects, enters, or touches polygon."""
+    if _poly_contains_point(ax, ay, poly, tol) or _poly_contains_point(bx, by, poly, tol):
+        return True
+    return _segment_intersects_polygon_edge(ax, ay, bx, by, poly, tol)
+
+
+def _polygon_overlaps_polygon(
+    poly_a: tuple[tuple[float, float], ...] | list[tuple[float, float]],
+    poly_b: tuple[tuple[float, float], ...] | list[tuple[float, float]],
+    tol: float = EPS,
+) -> bool:
+    if not poly_a or not poly_b:
+        return False
+    for px, py in poly_a:
+        if _poly_contains_point(px, py, poly_b, tol):
+            return True
+    for px, py in poly_b:
+        if _poly_contains_point(px, py, poly_a, tol):
+            return True
+    n = len(poly_a)
+    for i in range(n):
+        ax, ay = poly_a[i]
+        bx, by = poly_a[(i + 1) % n]
+        if _segment_intersects_polygon_edge(ax, ay, bx, by, poly_b, tol):
+            return True
+    return False
+
+
+def _obb_to_poly_edge_min_dist(
+    obb: OBB,
+    poly: tuple[tuple[float, float], ...] | list[tuple[float, float]],
+) -> float:
+    """Minimum unsigned distance from OBB boundary to polygon boundary (0 if crossing)."""
+    corners = _obb_corners(*obb)
+    for i in range(4):
+        ax, ay = corners[i]
+        bx, by = corners[(i + 1) % 4]
+        if _segment_intersects_polygon_edge(ax, ay, bx, by, poly, EPS):
+            return 0.0
+    best = float("inf")
+    for px, py in corners:
+        d = _point_to_polygon_edge_dist(px, py, poly)
+        if d < best:
+            best = d
+    for px, py in poly:
+        d = abs(_point_to_obb_dist(px, py, *obb))
+        if d < best:
+            best = d
+    return best
+
+
+def _circle_overlaps_pour(cx: float, cy: float, r: float, pr: Pour) -> bool:
+    """Return True if circle (cx, cy, r) overlaps a copper pour polygon or bbox."""
+    if pr.polygon is not None and len(pr.polygon) >= 3:
+        if pr.bbox is not None:
+            x0, y0, x1, y1 = pr.bbox
+            if cx < x0 - r - EPS or cx > x1 + r + EPS or cy < y0 - r - EPS or cy > y1 + r + EPS:
+                return False
+        if _pt_in_polygon(cx, cy, pr.polygon):
+            return True
+        if _point_to_polygon_edge_dist(cx, cy, pr.polygon) <= r + EPS:
+            return True
+        return False
+    if pr.bbox is not None:
+        x0, y0, x1, y1 = pr.bbox
+        nx = max(x0, min(x1, cx))
+        ny = max(y0, min(y1, cy))
+        return math.hypot(cx - nx, cy - ny) <= r + EPS
+    return True  # whole-layer plane without explicit geometry

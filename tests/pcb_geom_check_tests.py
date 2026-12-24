@@ -2315,6 +2315,300 @@ class PcbGeomCheckTests(unittest.TestCase):
         self.assertAlmostEqual(args.long_seg_angle_tol_deg, 0.75)
 
 
+class PlacementAndMechanicalHardGateTests(unittest.TestCase):
+    def test_placement_cli_flags_and_groups(self):
+        from _geom.cli import build_parser
+        from _geom.models import ALL_CHECKS, CHECK_GROUPS
+
+        expected = (
+            "component_body_collision",
+            "foreign_pad_in_body",
+            "board_outline_overhang",
+            "connector_mating_access",
+            "th_opposite_side_clearance",
+            "tall_component_rework_clearance",
+        )
+        for name in expected:
+            self.assertIn(name, ALL_CHECKS)
+            self.assertIn(name, CHECK_GROUPS["placement"])
+            self.assertIn(name, CHECK_GROUPS["mechanical"])
+
+        args = build_parser().parse_args([
+            "dummy.json",
+            "--min-body-gap-mm", "0.40",
+            "--edge-clearance-mm", "0.60",
+            "--conn-edge-max-mm", "2.5",
+            "--rework-gap-mm", "1.5",
+        ])
+        self.assertAlmostEqual(args.min_body_gap_mm, 0.40)
+        self.assertAlmostEqual(args.edge_clearance_mm, 0.60)
+        self.assertAlmostEqual(args.conn_edge_max_mm, 2.5)
+        self.assertAlmostEqual(args.rework_gap_mm, 1.5)
+
+    def test_component_body_collision_overlap_and_gap(self):
+        board = {
+            "units": "mm",
+            "components": [
+                {"ref": "U1", "side": "top", "x": 10.0, "y": 10.0, "width": 4.0, "height": 4.0},
+                {"ref": "U2", "side": "top", "x": 13.5, "y": 10.0, "width": 4.0, "height": 4.0},  # overlaps 0.5mm
+                {"ref": "U3", "side": "top", "x": 10.0, "y": 14.2, "width": 4.0, "height": 4.0},  # gap 0.2mm from U1 & U2 -> 2 WARNs
+                {"ref": "U4", "side": "bottom", "x": 10.0, "y": 10.0, "width": 4.0, "height": 4.0},  # opposite side
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("component_body_collision",)))
+        by_check = r["summary"]["by_check"]["component_body_collision"]
+        self.assertEqual(by_check["ERROR"], 1)
+        self.assertEqual(by_check["WARN"], 2)
+
+    def test_component_body_collision_rotated_obb_and_exemptions(self):
+        board = {
+            "units": "mm",
+            "components": [
+                # Two 4x1 bars rotated 45 deg: AABBs overlap at distance 2.2mm, but actual OBBs do not overlap
+                {"ref": "R1", "side": "top", "x": 10.0, "y": 10.0, "width": 4.0, "height": 1.0, "rotation": 45.0},
+                {"ref": "R2", "side": "top", "x": 12.2, "y": 10.0, "width": 4.0, "height": 1.0, "rotation": 45.0},
+                # Enclosing RF shield around U10 -> exempt
+                {"ref": "SHIELD1", "side": "top", "x": 30.0, "y": 30.0, "width": 12.0, "height": 12.0, "package": "RF_SHIELD"},
+                {"ref": "U10", "side": "top", "x": 30.0, "y": 30.0, "width": 4.0, "height": 4.0},
+                # Dummy mounting hole & fiducial with 0 pads -> exempt
+                {"ref": "MH1", "side": "top", "x": 30.0, "y": 30.0, "width": 6.0, "height": 6.0},
+                {"ref": "FID1", "side": "top", "x": 30.0, "y": 30.0, "width": 2.0, "height": 2.0},
+                # Explicit allow_overlap_with -> exempt
+                {"ref": "C1", "side": "top", "x": 50.0, "y": 50.0, "width": 3.0, "height": 3.0, "allow_overlap_with": ["C2"]},
+                {"ref": "C2", "side": "top", "x": 50.0, "y": 50.0, "width": 3.0, "height": 3.0},
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("component_body_collision",)))
+        by_check = r["summary"]["by_check"]["component_body_collision"]
+        self.assertEqual(by_check["ERROR"], 0)
+        self.assertEqual(by_check["WARN"], 0)
+
+    def test_component_body_collision_pad_bounds_downgrade_to_info(self):
+        board = {
+            "units": "mm",
+            "components": [
+                {"ref": "R1", "side": "top", "x": 10.0, "y": 10.0, "width": 2.0, "height": 2.0, "bbox_source": "pad_bounds"},
+                {"ref": "R2", "side": "top", "x": 12.15, "y": 10.0, "width": 2.0, "height": 2.0, "bbox_source": "pad_bounds"},
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("component_body_collision",)))
+        by_check = r["summary"]["by_check"]["component_body_collision"]
+        self.assertEqual(by_check["ERROR"], 0)
+        self.assertEqual(by_check["WARN"], 0)
+        self.assertEqual(by_check["INFO"], 1)
+
+    def test_foreign_pad_in_body_smt_and_th_and_exemptions(self):
+        board = {
+            "units": "mm",
+            "components": [
+                {"ref": "U1", "comp_id": "id_u1", "side": "top", "x": 10.0, "y": 10.0, "width": 4.0, "height": 4.0},
+                {"ref": "U2", "comp_id": "id_u2", "side": "bottom", "x": 20.0, "y": 10.0, "width": 4.0, "height": 4.0},
+                {"ref": "SB1", "side": "top", "x": 40.0, "y": 10.0, "width": 2.0, "height": 2.0, "package": "SOLDER_BRIDGE"},
+                {"ref": "SHLD1", "side": "top", "x": 60.0, "y": 10.0, "width": 10.0, "height": 10.0, "enclosure": True},
+                {"ref": "R9", "side": "top", "x": 60.0, "y": 10.0, "width": 2.0, "height": 1.0},
+            ],
+            "pads": [
+                # Own pad inside U1 (matched by comp_id) -> exempt
+                {"id": "p_own", "net": "SIG1", "layer": "Top", "x": 10.0, "y": 10.0, "width": 0.5, "height": 0.5, "comp": "U1", "comp_id": "id_u1"},
+                # Foreign SMT pad inside U1 -> ERROR
+                {"id": "p_bad_smt", "net": "SIG2", "layer": "Top", "x": 11.0, "y": 10.0, "width": 0.6, "height": 0.6, "comp": "R1"},
+                # Foreign SMT pad 0.15mm from U1 -> WARN
+                {"id": "p_near_smt", "net": "SIG3", "layer": "Top", "x": 12.45, "y": 10.0, "width": 0.6, "height": 0.6, "comp": "R2"},
+                # Foreign TH pad hitting bottom-side U2 -> ERROR
+                {"id": "p_bad_th", "net": "PWR", "layer": "Multi", "x": 20.0, "y": 10.0, "width": 1.2, "height": 1.2, "drill": 0.7, "comp": "J1"},
+                # Solder-bridge pad -> exempt
+                {"id": "p_sb", "net": "GND", "layer": "Top", "x": 40.0, "y": 10.0, "width": 0.8, "height": 0.8, "comp": "SB1"},
+                # Pad of R9 inside enclosing shield SHLD1 -> exempt
+                {"id": "p_in_shld", "net": "RF", "layer": "Top", "x": 60.0, "y": 10.0, "width": 0.5, "height": 0.5, "comp": "R9"},
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("foreign_pad_in_body",)))
+        by_check = r["summary"]["by_check"]["foreign_pad_in_body"]
+        self.assertEqual(by_check["ERROR"], 2)
+        self.assertEqual(by_check["WARN"], 1)
+
+    def test_board_outline_overhang_components_pads_vias_tracks_cutouts(self):
+        board = {
+            "units": "mm",
+            "board_outline": [[0, 0], [50, 0], [50, 40], [0, 40]],
+            "cutouts": [[[20, 20], [26, 20], [26, 26], [20, 26]]],
+            "components": [
+                {"ref": "U1", "side": "top", "x": 49.5, "y": 10.0, "width": 4.0, "height": 4.0},  # overhang -> ERROR
+                {"ref": "U2", "side": "top", "x": 10.0, "y": 2.2, "width": 4.0, "height": 4.0},  # edge clr 0.2mm -> WARN
+                {"ref": "U3", "side": "top", "x": 23.0, "y": 23.0, "width": 2.0, "height": 2.0},  # in cutout -> ERROR
+            ],
+            "pads": [
+                {"id": "p_out", "net": "N1", "layer": "Top", "x": 50.5, "y": 5.0, "width": 1.0, "height": 1.0},
+                {"id": "p_cut", "net": "N2", "layer": "Top", "x": 23.0, "y": 23.0, "width": 1.0, "height": 1.0},
+                {"id": "p_edge", "net": "N3", "layer": "Top", "x": 5.0, "y": 0.6, "width": 0.6, "height": 0.6},  # 0.3mm -> WARN
+            ],
+            "vias": [
+                {"id": "v_out", "net": "N1", "x": -1.0, "y": 10.0, "diameter": 0.6, "hole": 0.3},
+                {"id": "v_cut", "net": "N2", "x": 23.0, "y": 23.0, "diameter": 0.6, "hole": 0.3},
+            ],
+            "tracks": [
+                {"id": "t_out", "net": "N1", "layer": "Top", "sx": 45.0, "sy": 10.0, "ex": 52.0, "ey": 10.0, "w": 0.2},
+                {"id": "t_cut", "net": "N2", "layer": "Top", "sx": 18.0, "sy": 23.0, "ex": 28.0, "ey": 23.0, "w": 0.2},
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("board_outline_overhang",)))
+        by_check = r["summary"]["by_check"]["board_outline_overhang"]
+        self.assertEqual(by_check["ERROR"], 8)
+        self.assertEqual(by_check["WARN"], 2)
+
+    def test_board_outline_overhang_exemptions_castellated_and_edge_connector(self):
+        board = {
+            "units": "mm",
+            "board_outline": [0, 0, 50, 40],
+            "components": [
+                {"ref": "J1", "side": "top", "x": 50.0, "y": 20.0, "width": 6.0, "height": 8.0, "package": "USB_C"},
+            ],
+            "pads": [
+                {"id": "p_cast", "net": "SIG", "layer": "Top", "x": 0.0, "y": 10.0, "width": 1.2, "height": 1.6, "castellated": True},
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("board_outline_overhang",)))
+        by_check = r["summary"]["by_check"]["board_outline_overhang"]
+        self.assertEqual(by_check["ERROR"], 0)
+        self.assertEqual(by_check["WARN"], 0)
+        self.assertEqual(by_check["INFO"], 1)
+
+    def test_connector_mating_access_buried_blocked_keepout_and_vertical_exempt(self):
+        board = {
+            "units": "mm",
+            "board_outline": [0, 0, 60, 40],
+            "components": [
+                # Buried USB-C connector (mating face 15mm from edge) -> WARN
+                {"ref": "J_USB1", "side": "top", "x": 20.0, "y": 20.0, "width": 8.0, "height": 6.0, "package": "USB_C", "mating_side": "left"},
+                # Edge-mounted HDMI with explicit mating_keepout intruded by C1 -> ERROR
+                {
+                    "ref": "J_HDMI",
+                    "side": "top",
+                    "x": 56.0,
+                    "y": 20.0,
+                    "width": 6.0,
+                    "height": 12.0,
+                    "package": "HDMI",
+                    "mating_side": "right",
+                    "mating_keepout": [[58.0, 14.0], [64.0, 14.0], [64.0, 26.0], [58.0, 26.0]],
+                },
+                {"ref": "C1", "side": "top", "x": 59.0, "y": 20.0, "width": 2.0, "height": 2.0},
+                # Vertical pin header buried deep inside board -> MUST NOT be flagged
+                {"ref": "J_HDR", "side": "top", "x": 30.0, "y": 20.0, "width": 2.5, "height": 10.0, "package": "PIN_HEADER_1x4"},
+                # Edge-mounted RJ45 with default corridor blocked by R1 -> WARN
+                {"ref": "J_ETH", "side": "top", "x": 30.0, "y": 5.0, "width": 10.0, "height": 4.0, "package": "RJ45", "mating_side": "bottom"},
+                {"ref": "R1", "side": "top", "x": 30.0, "y": 1.5, "width": 2.0, "height": 1.5},
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("connector_mating_access",)))
+        by_check = r["summary"]["by_check"]["connector_mating_access"]
+        self.assertEqual(by_check["ERROR"], 1)
+        self.assertEqual(by_check["WARN"], 2)
+
+    def test_th_opposite_side_clearance_error_warn_and_exempt(self):
+        board = {
+            "units": "mm",
+            "components": [
+                {"ref": "J1", "side": "top", "x": 10.0, "y": 10.0, "width": 8.0, "height": 4.0},
+                {"ref": "U_BOT_HIT", "side": "bottom", "x": 10.0, "y": 10.0, "width": 3.0, "height": 3.0},
+                {"ref": "U_BOT_NEAR", "side": "bottom", "x": 13.0, "y": 10.0, "width": 2.0, "height": 2.0},  # left edge 12.0, pad right 11.8 -> 0.2mm gap -> WARN
+            ],
+            "pads": [
+                # Own top comp J1 TH pad hitting bottom U_BOT_HIT -> ERROR, and 0.2mm from U_BOT_NEAR -> WARN
+                {"id": "p_th1", "net": "SIG", "layer": "Multi", "x": 11.0, "y": 10.0, "width": 1.6, "height": 1.6, "drill": 0.9, "comp": "J1"},
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("th_opposite_side_clearance",)))
+        by_check = r["summary"]["by_check"]["th_opposite_side_clearance"]
+        self.assertEqual(by_check["ERROR"], 1)
+        self.assertEqual(by_check["WARN"], 1)
+
+    def test_tall_component_rework_clearance_gated_and_flagged(self):
+        # 1. Without height_mm metadata -> skipped silently
+        board_no_h = {
+            "units": "mm",
+            "components": [
+                {"ref": "L1", "side": "top", "x": 10.0, "y": 10.0, "width": 4.0, "height": 4.0},
+                {"ref": "U1", "side": "top", "x": 14.5, "y": 10.0, "width": 4.0, "height": 4.0, "package": "QFN-32"},
+            ],
+        }
+        r0 = gc.run_audit(board_no_h, gc.CheckConfig(enabled_checks=("tall_component_rework_clearance",)))
+        self.assertEqual(r0["summary"]["by_check"]["tall_component_rework_clearance"]["WARN"], 0)
+
+        # 2. With height_mm >= 5.0 near QFN (gap 0.5mm < 1.0mm) -> WARN
+        board_h = {
+            "units": "mm",
+            "components": [
+                {"ref": "L1", "side": "top", "x": 10.0, "y": 10.0, "width": 4.0, "height": 4.0, "height_mm": 6.5},
+                {"ref": "U1", "side": "top", "x": 14.5, "y": 10.0, "width": 4.0, "height": 4.0, "package": "QFN-32", "height_mm": 0.9},
+            ],
+        }
+        r1 = gc.run_audit(board_h, gc.CheckConfig(enabled_checks=("tall_component_rework_clearance",)))
+        self.assertEqual(r1["summary"]["by_check"]["tall_component_rework_clearance"]["WARN"], 1)
+
+    def test_mounting_hole_rotated_component_obb(self):
+        # M3 head Ø=6.0mm (r=3.0mm) at (10,10).
+        # 10x1mm bar at (10, 14.5) rotated 0 deg: gap = 4.5 - 0.5 - 3.0 = 1.0mm (safe).
+        # Same bar rotated 90 deg: extends down to y = 14.5 - 5.0 = 9.5 -> overlaps head -> ERROR!
+        board = {
+            "units": "mm",
+            "mounting_holes": [{"id": "MH1", "x": 10.0, "y": 10.0, "drill_mm": 3.2, "screw_size": "M3"}],
+            "components": [
+                {"ref": "BAR1", "side": "top", "x": 10.0, "y": 14.5, "width": 10.0, "height": 1.0, "rotation": 90.0},
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("mounting_hole_screw_head_clearance",)))
+        self.assertEqual(r["summary"]["by_check"]["mounting_hole_screw_head_clearance"]["ERROR"], 1)
+
+    def test_mounting_hole_vias_and_grounding_ring_exemption(self):
+        board = {
+            "units": "mm",
+            "mounting_holes": [
+                {"id": "MH1", "x": 10.0, "y": 10.0, "drill_mm": 3.2, "pad_diameter_mm": 5.0, "screw_size": "M3", "net": "GND", "plated": True},
+            ],
+            "vias": [
+                # Foreign-net via under screw head -> ERROR
+                {"id": "v_sig", "net": "VCC", "x": 12.2, "y": 10.0, "diameter": 0.6, "hole": 0.3},
+                # Same-net GND stitching via inside plated grounding ring (dist 2.0 <= 2.5+1.0) -> exempt
+                {"id": "v_gnd_ring", "net": "GND", "x": 12.0, "y": 10.0, "diameter": 0.6, "hole": 0.3},
+                # Same-net non-tented via outside grounding ring? Use larger head or smaller pad_d
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("mounting_hole_screw_head_clearance",)))
+        by_check = r["summary"]["by_check"]["mounting_hole_screw_head_clearance"]
+        self.assertEqual(by_check["ERROR"], 1)
+        self.assertEqual(by_check["WARN"], 0)
+
+        # Now unplated hole with same-net non-tented via under head -> WARN
+        board2 = {
+            "units": "mm",
+            "mounting_holes": [
+                {"id": "MH2", "x": 10.0, "y": 10.0, "drill_mm": 3.2, "head_diameter_mm": 9.0, "screw_size": "M3", "net": "GND", "plated": False},
+            ],
+            "vias": [
+                {"id": "v_gnd_out", "net": "GND", "x": 13.8, "y": 10.0, "diameter": 0.6, "hole": 0.3, "tented": False},
+            ],
+        }
+        r2 = gc.run_audit(board2, gc.CheckConfig(enabled_checks=("mounting_hole_screw_head_clearance",)))
+        self.assertEqual(r2["summary"]["by_check"]["mounting_hole_screw_head_clearance"]["WARN"], 1)
+
+    def test_mounting_hole_foreign_net_pour_overlap(self):
+        board = {
+            "units": "mm",
+            "mounting_holes": [
+                {"id": "MH1", "x": 10.0, "y": 10.0, "drill_mm": 3.2, "screw_size": "M3", "net": "GND", "plated": True},
+            ],
+            "pours": [
+                # Same-net GND pour -> allowed
+                {"id": "p_gnd", "net": "GND", "layer": "Top", "bbox": [0, 0, 20, 20]},
+                # Foreign-net VCC pour overlapping screw head -> ERROR
+                {"id": "p_vcc", "net": "VCC", "layer": "Top", "bbox": [8, 8, 12, 12]},
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("mounting_hole_screw_head_clearance",)))
+        self.assertEqual(r["summary"]["by_check"]["mounting_hole_screw_head_clearance"]["ERROR"], 1)
+
+
 import math  # noqa: E402
 
 if __name__ == "__main__":

@@ -18,6 +18,14 @@ from .checks_diff_pair import (
     check_diff_pairs,
 )
 from .checks_mechanical import check_mounting_hole_screw_head_clearance
+from .checks_placement import (
+    check_board_outline_overhang,
+    check_component_body_collision,
+    check_connector_mating_access,
+    check_foreign_pad_in_body,
+    check_tall_component_rework_clearance,
+    check_th_opposite_side_clearance,
+)
 from .checks_topology import (
     check_bad_angles,
     check_closed_loops,
@@ -43,7 +51,7 @@ from .checks_via_special import (
 from .checks_width import check_trace_width_uniformity
 from .models import ALL_CHECKS, CHECK_GROUPS, CheckConfig, FAB_PRESETS, Finding, MIL_TO_MM, Pad, Segment, Via
 from .nets import _apply_manifest_exemptions, _apply_manifest_to_config, load_rules_manifest
-from .parsing import _parse_via_count_limits_json, parse_board, parse_pours
+from .parsing import _parse_via_count_limits_json, parse_board, parse_board_geometry, parse_components, parse_pours
 
 
 def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[str, Any]:
@@ -51,6 +59,8 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
     segments, vias, pads, diff_pairs, units = parse_board(raw, cfg)
     scale = MIL_TO_MM if units == "mil" else 1.0
     pours = parse_pours(raw, scale=scale)
+    components = parse_components(raw, scale=scale)
+    board_geom = parse_board_geometry(raw, scale=scale)
 
     # Merge JSON via_count_limits (CLI overrides take precedence over JSON)
     json_limits = _parse_via_count_limits_json(raw)
@@ -162,9 +172,21 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
     mounting_hole_count = 0
     if "mounting_hole_screw_head_clearance" in enabled:
         mh_findings, mounting_hole_count = check_mounting_hole_screw_head_clearance(
-            raw, segments, scale, cfg
+            raw, segments, scale, cfg, vias=vias, pours=pours
         )
         findings.extend(mh_findings)
+    if "component_body_collision" in enabled:
+        findings.extend(check_component_body_collision(components, pads, cfg))
+    if "foreign_pad_in_body" in enabled:
+        findings.extend(check_foreign_pad_in_body(components, pads, cfg))
+    if "board_outline_overhang" in enabled:
+        findings.extend(check_board_outline_overhang(components, pads, segments, vias, board_geom, cfg))
+    if "connector_mating_access" in enabled:
+        findings.extend(check_connector_mating_access(components, board_geom, cfg))
+    if "th_opposite_side_clearance" in enabled:
+        findings.extend(check_th_opposite_side_clearance(components, pads, cfg))
+    if "tall_component_rework_clearance" in enabled:
+        findings.extend(check_tall_component_rework_clearance(components, pads, cfg))
     if "dangling_trace_stub" in enabled:
         findings.extend(
             check_dangling_trace_stub(
@@ -198,6 +220,7 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
             "nets": len(segments_by_net),
             "pours": len(pours),
             "mounting_holes": mounting_hole_count,
+            "components": len(components),
         },
         "summary": {
             "totals": totals,
@@ -320,6 +343,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--screw-include-washer", action="store_true", help="Use ISO 7089 / DIN 125 flat-washer outer diameter instead of bare pan-head diameter")
     p.add_argument("--screw-head-scale", type=float, default=1.9, help="Fallback screw-head-to-drill diameter ratio for non-standard hole sizes (default 1.9)")
     p.add_argument("--mounting-hole-min-drill-mm", type=float, default=1.80, help="Min drill diameter in mm to auto-detect unlabelled mounting holes from pads/holes (default 1.80 mm)")
+    p.add_argument("--min-body-gap-mm", type=float, default=0.30, help="Min component body/courtyard gap before WARN (default 0.30 mm)")
+    p.add_argument("--edge-clearance-mm", type=float, default=0.50, help="Min SMT component/pad clearance from board edge before WARN (default 0.50 mm)")
+    p.add_argument("--conn-edge-max-mm", type=float, default=3.0, help="Max distance from side-entry connector mating face to board edge before WARN (default 3.0 mm)")
+    p.add_argument("--rework-gap-mm", type=float, default=1.0, help="Min clearance from tall components (>=5 mm) to fine-pitch/BGA/QFN ICs before WARN (default 1.0 mm)")
     p.add_argument("--dangling-stub-hs-error-mm", type=float, default=0.25, help="Max dangling trace stub length on high-speed/clock/diff/RF nets before ERROR (default 0.25 mm)")
     p.add_argument("--dangling-stub-normal-error-mm", type=float, default=1.5, help="Max dangling trace stub length on normal signal/power nets before ERROR (default 1.5 mm; shorter stubs report WARN)")
     p.add_argument("--dangling-stub-exempt-nets", default="", help="Comma-separated net glob patterns exempt from dangling_trace_stub check (e.g. open RF tuning stubs)")
@@ -570,6 +597,10 @@ def main(argv: list[str] | None = None) -> int:
         screw_include_washer=args.screw_include_washer,
         screw_head_scale=args.screw_head_scale,
         mounting_hole_min_drill_mm=args.mounting_hole_min_drill_mm,
+        min_body_gap_mm=args.min_body_gap_mm,
+        edge_clearance_mm=args.edge_clearance_mm,
+        conn_edge_max_mm=args.conn_edge_max_mm,
+        rework_gap_mm=args.rework_gap_mm,
         dangling_stub_hs_error_mm=args.dangling_stub_hs_error_mm,
         dangling_stub_normal_error_mm=args.dangling_stub_normal_error_mm,
         dangling_stub_exempt_patterns=[

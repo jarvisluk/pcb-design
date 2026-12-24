@@ -9,7 +9,7 @@ from typing import Any
 from _pcb_common import first_present as _first_present
 from _pcb_common import to_float as _to_float
 
-from .models import CheckConfig, DiffPair, MIL_TO_MM, Pad, Pour, Segment, Via
+from .models import BoardGeometry, CheckConfig, Component, DiffPair, MIL_TO_MM, Pad, Pour, Segment, Via
 
 
 _LAYER_ALIASES: dict[str, str] = {
@@ -178,6 +178,8 @@ def parse_board(
             span = "->".join(str(x) for x in layers_field)
         else:
             span = str(v.get("viaType") or "through")
+        raw_tented = _first_present(v, ("tented", "is_tented", "isTented"))
+        tented: bool | None = raw_tented if isinstance(raw_tented, bool) else None
         vias.append(
             Via(
                 via_id=str(v.get("id") or f"via_{idx}"),
@@ -187,6 +189,7 @@ def parse_board(
                 diameter=d,
                 hole=hole,
                 layer_span=span,
+                tented=tented,
             )
         )
 
@@ -214,6 +217,8 @@ def parse_board(
             has_paste = False
         raw_is_tp = _first_present(p, ("is_test_pad", "isTestPad", "test_pad", "testPad"))
         is_test_pad = bool(raw_is_tp) if isinstance(raw_is_tp, bool) else False
+        comp_id = str(_first_present(p, ("comp_id", "compId", "component_id", "componentId"), "") or "").strip()
+        castellated = bool(_first_present(p, ("castellated", "is_castellated", "isCastellated"), False))
         pads.append(
             Pad(
                 pad_id=str(p.get("id") or f"pad_{idx}"),
@@ -230,6 +235,8 @@ def parse_board(
                 shape=shape,
                 has_paste=has_paste,
                 is_test_pad=is_test_pad,
+                comp_id=comp_id,
+                castellated=castellated,
             )
         )
 
@@ -366,3 +373,241 @@ def _parse_via_count_limits_json(raw: dict[str, Any]) -> list[tuple[str, int]]:
         if limit >= 0:
             out.append((str(pat).strip(), limit))
     return out
+
+
+def _norm_comp_side(layer: Any) -> str:
+    s = str(layer or "top").strip().lower()
+    if s in ("1", "top", "toplayer", "top_layer", "f.cu", "f_cu", "gtl", "l1", "layer1"):
+        return "top"
+    if s in ("2", "bottom", "bottomlayer", "bottom_layer", "b.cu", "b_cu", "gbl", "l2", "layer2"):
+        return "bottom"
+    if s in ("12", "multi", "multilayer", "all", "through", "*.cu", "both"):
+        return "both"
+    return "top"
+
+
+def _parse_box_to_obb(
+    raw_box: Any, scale: float, default_rot: float = 0.0
+) -> tuple[float, float, float, float, float] | None:
+    if raw_box is None:
+        return None
+    if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+        x0, y0, x1, y1 = (_to_float(v) * scale for v in raw_box)
+        w = abs(x1 - x0)
+        h = abs(y1 - y0)
+        if w > 0 and h > 0:
+            return (0.5 * (x0 + x1), 0.5 * (y0 + y1), w, h, default_rot)
+    if isinstance(raw_box, dict):
+        if "width" in raw_box or "w" in raw_box:
+            cx = _to_float(_first_present(raw_box, ("x", "cx", "centerX")), 0.0) * scale
+            cy = _to_float(_first_present(raw_box, ("y", "cy", "centerY")), 0.0) * scale
+            w = _to_float(_first_present(raw_box, ("width", "w")), 0.0) * scale
+            h = _to_float(_first_present(raw_box, ("height", "h")), 0.0) * scale
+            rot = _to_float(_first_present(raw_box, ("rotation", "angle", "rot")), default_rot)
+            if w > 0 and h > 0:
+                return (cx, cy, w, h, rot)
+        bbox = _parse_pour_bbox(raw_box, scale)
+        if bbox is not None:
+            x0, y0, x1, y1 = bbox
+            w = abs(x1 - x0)
+            h = abs(y1 - y0)
+            rot = _to_float(_first_present(raw_box, ("rotation", "angle", "rot")), default_rot)
+            if w > 0 and h > 0:
+                return (0.5 * (x0 + x1), 0.5 * (y0 + y1), w, h, rot)
+    return None
+
+
+def parse_components(raw: dict[str, Any], scale: float = 1.0) -> list[Component]:
+    """Parse EDA-agnostic component placement records from a PCB JSON snapshot."""
+    raw_comps = raw.get("components")
+    if raw_comps is None:
+        raw_comps = raw.get("footprints") or []
+    if isinstance(raw_comps, dict) and isinstance(raw_comps.get("result"), list):
+        raw_comps = raw_comps["result"]
+    if not isinstance(raw_comps, list):
+        return []
+
+    out: list[Component] = []
+    for idx, c in enumerate(raw_comps):
+        if not isinstance(c, dict):
+            continue
+        ref = str(c.get("ref") or c.get("designator") or c.get("id") or f"comp_{idx}").strip()
+        comp_id = str(_first_present(c, ("comp_id", "compId", "id"), "") or "").strip()
+        side = _norm_comp_side(_first_present(c, ("side", "layer"), "top"))
+        rot = _to_float(_first_present(c, ("rotation", "angle", "rot")), 0.0)
+
+        # Fallback center + width/height
+        explicit_box: tuple[float, float, float, float, float] | None = None
+        if c.get("width") is not None and c.get("height") is not None:
+            cx = _to_float(_first_present(c, ("x", "centerX", "cx"))) * scale
+            cy = _to_float(_first_present(c, ("y", "centerY", "cy"))) * scale
+            cw = _to_float(_first_present(c, ("width", "w"))) * scale
+            ch = _to_float(_first_present(c, ("height", "h"))) * scale
+            if cw > 0 and ch > 0:
+                explicit_box = (cx, cy, cw, ch, rot)
+
+        cty_raw = _first_present(c, ("courtyard", "courtyard_bbox", "courtyardBbox"))
+        body_raw = _first_present(c, ("body_bbox", "bodyBbox", "body"))
+        bbox_raw = c.get("bbox")
+
+        cty_parsed = _parse_box_to_obb(cty_raw, scale, rot)
+        body_parsed = _parse_box_to_obb(body_raw, scale, rot)
+        bbox_parsed = _parse_box_to_obb(bbox_raw, scale, rot)
+
+        # Primary box preference: courtyard -> body_bbox -> bbox -> explicit x/y/w/h
+        courtyard_box = cty_parsed or body_parsed or bbox_parsed or explicit_box
+        body_box = body_parsed or bbox_parsed or cty_parsed or explicit_box
+        primary = courtyard_box or body_box
+        if primary is None:
+            continue
+
+        cx, cy, cw, ch, _ = primary
+        raw_src = str(_first_present(c, ("bbox_source", "bboxSource"), "") or "").strip().lower()
+        if not raw_src:
+            if cty_parsed is not None:
+                raw_src = "courtyard"
+            elif body_parsed is not None:
+                raw_src = "body_bbox"
+            elif bbox_parsed is not None:
+                raw_src = "bbox"
+            else:
+                raw_src = "explicit"
+
+        raw_h = _first_present(c, ("height_mm", "heightMm", "height_3d", "height3d"))
+        height_mm = _to_float(raw_h, 0.0) if raw_h is not None else None
+
+        allow_raw = _first_present(c, ("allow_overlap_with", "allowOverlapWith"), ())
+        if isinstance(allow_raw, str):
+            allow_tuple = tuple(x.strip() for x in allow_raw.split(",") if x.strip())
+        elif isinstance(allow_raw, (list, tuple)):
+            allow_tuple = tuple(str(x).strip() for x in allow_raw if str(x).strip())
+        else:
+            allow_tuple = ()
+
+        mating_side = str(_first_present(c, ("mating_side", "matingSide"), "") or "").strip().lower()
+        raw_mk = _first_present(c, ("mating_keepout", "matingKeepout"))
+        mating_keepout: tuple[tuple[float, float], ...] | None = None
+        if isinstance(raw_mk, list):
+            mating_keepout = _parse_pour_polygon(raw_mk, scale)
+        elif isinstance(raw_mk, dict):
+            mating_keepout = _parse_pour_polygon(_first_present(raw_mk, ("polygon", "points")), scale)
+            if mating_keepout is None:
+                mk_box = _parse_pour_bbox(raw_mk.get("bbox", raw_mk), scale)
+                if mk_box is not None:
+                    x0, y0, x1, y1 = mk_box
+                    mating_keepout = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
+
+        out.append(
+            Component(
+                ref=ref,
+                comp_id=comp_id,
+                side=side,
+                x=cx,
+                y=cy,
+                width=cw,
+                height=ch,
+                rotation=rot,
+                bbox_source=raw_src,
+                body_box=body_box,
+                courtyard_box=courtyard_box,
+                package=str(_first_present(c, ("package", "footprint"), "") or "").strip(),
+                comp_type=str(_first_present(c, ("type", "kind", "category"), "") or "").strip(),
+                height_mm=height_mm,
+                edge_overhang=bool(_first_present(c, ("edge_overhang", "edgeOverhang"), False)),
+                enclosure=bool(_first_present(c, ("enclosure", "is_enclosure", "isEnclosure"), False)),
+                allow_overlap_with=allow_tuple,
+                mating_side=mating_side,
+                mating_keepout=mating_keepout,
+                edge_mount=bool(_first_present(c, ("edge_mount", "edgeMount"), False)),
+            )
+        )
+    return out
+
+
+def _bbox_to_rect_poly(bbox: tuple[float, float, float, float]) -> tuple[tuple[float, float], ...]:
+    x0, y0, x1, y1 = bbox
+    return ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
+
+
+def parse_board_geometry(raw: dict[str, Any], scale: float = 1.0) -> BoardGeometry:
+    """Parse board outline polygon/bbox and internal cutouts/slots."""
+    outline_raw = _first_present(raw, ("board_outline", "boardOutline", "outline"))
+    outline_poly: tuple[tuple[float, float], ...] | None = None
+    outline_bbox: tuple[float, float, float, float] | None = None
+
+    if isinstance(outline_raw, list):
+        if len(outline_raw) == 4 and all(isinstance(v, (int, float)) for v in outline_raw):
+            outline_bbox = _parse_pour_bbox(outline_raw, scale)
+            if outline_bbox is not None:
+                outline_poly = _bbox_to_rect_poly(outline_bbox)
+        else:
+            outline_poly = _parse_pour_polygon(outline_raw, scale)
+            if outline_poly is not None:
+                xs = [pt[0] for pt in outline_poly]
+                ys = [pt[1] for pt in outline_poly]
+                outline_bbox = (min(xs), min(ys), max(xs), max(ys))
+    elif isinstance(outline_raw, dict):
+        outline_poly = _parse_pour_polygon(_first_present(outline_raw, ("polygon", "points", "outline")), scale)
+        outline_bbox = _parse_pour_bbox(outline_raw.get("bbox", outline_raw), scale)
+        if outline_poly is None and outline_bbox is not None:
+            outline_poly = _bbox_to_rect_poly(outline_bbox)
+        elif outline_poly is not None and outline_bbox is None:
+            xs = [pt[0] for pt in outline_poly]
+            ys = [pt[1] for pt in outline_poly]
+            outline_bbox = (min(xs), min(ys), max(xs), max(ys))
+
+    cutouts: list[tuple[tuple[float, float], ...]] = []
+    for key in ("cutouts", "slots", "board_cutouts", "boardCutouts", "internal_cutouts"):
+        arr = raw.get(key)
+        if isinstance(arr, dict) and isinstance(arr.get("result"), list):
+            arr = arr["result"]
+        if not isinstance(arr, list):
+            continue
+        for item in arr:
+            if isinstance(item, list):
+                if len(item) == 4 and all(isinstance(v, (int, float)) for v in item):
+                    bb = _parse_pour_bbox(item, scale)
+                    if bb is not None:
+                        cutouts.append(_bbox_to_rect_poly(bb))
+                else:
+                    poly = _parse_pour_polygon(item, scale)
+                    if poly is not None:
+                        cutouts.append(poly)
+            elif isinstance(item, dict):
+                poly = _parse_pour_polygon(_first_present(item, ("polygon", "points", "outline")), scale)
+                if poly is not None:
+                    cutouts.append(poly)
+                    continue
+                if item.get("bbox") is not None:
+                    bb = _parse_pour_bbox(item["bbox"], scale)
+                    if bb is not None:
+                        cutouts.append(_bbox_to_rect_poly(bb))
+                        continue
+                if item.get("width") is not None and item.get("height") is not None:
+                    cx = _to_float(_first_present(item, ("x", "cx", "centerX"))) * scale
+                    cy = _to_float(_first_present(item, ("y", "cy", "centerY"))) * scale
+                    hw = _to_float(_first_present(item, ("width", "w"))) * scale * 0.5
+                    hh = _to_float(_first_present(item, ("height", "h"))) * scale * 0.5
+                    if hw > 0 and hh > 0:
+                        cutouts.append(((cx - hw, cy - hh), (cx + hw, cy - hh), (cx + hw, cy + hh), (cx - hw, cy + hh)))
+                        continue
+                dia = _first_present(item, ("diameter", "d"))
+                rad = _first_present(item, ("radius", "r"))
+                r_mm = (_to_float(dia, 0.0) * 0.5 if dia is not None else _to_float(rad, 0.0)) * scale
+                if r_mm > 0:
+                    cx = _to_float(_first_present(item, ("x", "cx", "centerX"))) * scale
+                    cy = _to_float(_first_present(item, ("y", "cy", "centerY"))) * scale
+                    pts = tuple(
+                        (
+                            cx + r_mm * math.cos(2.0 * math.pi * k / 16.0),
+                            cy + r_mm * math.sin(2.0 * math.pi * k / 16.0),
+                        )
+                        for k in range(16)
+                    )
+                    cutouts.append(pts)
+
+    return BoardGeometry(
+        outline_polygon=outline_poly,
+        outline_bbox=outline_bbox,
+        cutouts=tuple(cutouts),
+    )

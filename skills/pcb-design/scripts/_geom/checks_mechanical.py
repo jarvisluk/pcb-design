@@ -7,8 +7,15 @@ import re
 from collections import defaultdict
 from typing import Any
 
-from .geometry import _circle_to_pad_edge_dist, _circle_to_rect_edge_dist, _pad_aabb_half_extents, _point_to_seg_dist, _round_pt
-from .models import CheckConfig, EPS, Finding, MountingHole, Pad, Segment
+from .geometry import (
+    _circle_overlaps_pour,
+    _circle_to_pad_edge_dist,
+    _circle_to_rect_edge_dist,
+    _pad_aabb_half_extents,
+    _point_to_seg_dist,
+    _round_pt,
+)
+from .models import CheckConfig, EPS, Finding, MountingHole, Pad, Pour, Segment, Via
 from .parsing import _extract_pad_dims, _first_present, _norm_layer, _to_float
 
 
@@ -301,8 +308,10 @@ def check_mounting_hole_screw_head_clearance(
     segments: list[Segment],
     scale: float,
     config: CheckConfig,
+    vias: list[Via] | None = None,
+    pours: list[Pour] | None = None,
 ) -> tuple[list[Finding], int]:
-    """Check clearance from tightened screw head / washer envelope to pads, outer traces & bodies."""
+    """Check clearance from tightened screw head / washer envelope to pads, outer traces, vias, pours & bodies."""
     mounting_holes = parse_mounting_holes(raw, scale, config)
     if not mounting_holes:
         return [], 0
@@ -312,27 +321,28 @@ def check_mounting_hole_screw_head_clearance(
     pad_clr = config.screw_head_pad_clearance_mm
     trace_clr = config.screw_head_trace_clearance_mm
 
-    # Optional component courtyards / bodies
+    # Optional component courtyards / bodies (with rotation)
     raw_comps = raw.get("components") or raw.get("footprints") or []
     if isinstance(raw_comps, dict) and isinstance(raw_comps.get("result"), list):
         raw_comps = raw_comps["result"]
-    comp_boxes: list[tuple[str, str, float, float, float, float]] = []
+    comp_boxes: list[tuple[str, str, float, float, float, float, float]] = []
     for idx, c in enumerate(raw_comps if isinstance(raw_comps, list) else []):
         if not isinstance(c, dict):
             continue
         ref = str(c.get("ref") or c.get("designator") or c.get("id") or f"comp_{idx}").strip()
         side = _outer_layer_side(_norm_layer(c.get("layer") or c.get("side") or "Top"))
+        rot = _to_float(_first_present(c, ("rotation", "angle", "rot")), 0.0)
         bbox = c.get("bbox") or c.get("courtyard")
         if isinstance(bbox, list) and len(bbox) == 4:
             x0, y0, x1, y1 = [_to_float(v) * scale for v in bbox]
-            comp_boxes.append((ref, side, 0.5 * (x0 + x1), 0.5 * (y0 + y1), abs(x1 - x0), abs(y1 - y0)))
+            comp_boxes.append((ref, side, 0.5 * (x0 + x1), 0.5 * (y0 + y1), abs(x1 - x0), abs(y1 - y0), rot))
         elif c.get("width") is not None and c.get("height") is not None:
             cx = _to_float(_first_present(c, ("x", "centerX", "cx"))) * scale
             cy = _to_float(_first_present(c, ("y", "centerY", "cy"))) * scale
             cw = _to_float(_first_present(c, ("width", "w"))) * scale
             ch = _to_float(_first_present(c, ("height", "h"))) * scale
             if cw > 0 and ch > 0:
-                comp_boxes.append((ref, side, cx, cy, cw, ch))
+                comp_boxes.append((ref, side, cx, cy, cw, ch, rot))
 
     for mh in mounting_holes:
         head_r = mh.head_diameter_mm * 0.5
@@ -469,15 +479,101 @@ def check_mounting_hole_screw_head_clearance(
                 )
             )
 
-        # 3. Check optional component bodies/courtyards on active side(s)
-        for ref, c_side, cx, cy, cw, ch in comp_boxes:
+        # 3. Check vias under screw head / washer on active side(s)
+        ground_ring_r = max(mh.pad_diameter_mm * 0.5, mh.drill_mm * 0.5) + 1.0
+        for v in vias or ():
+            c_dist = math.hypot(v.x - mh.x, v.y - mh.y)
+            if c_dist < 0.25:
+                continue
+            edge_gap = c_dist - v.diameter * 0.5 - head_r
+            if edge_gap > EPS:
+                continue
+            same_net = bool(mh.net and v.net and mh.net == v.net)
+            if same_net:
+                # Exempt same-net GND stitching vias inside an intentional plated grounding ring
+                if mh.plated and c_dist <= ground_ring_r:
+                    continue
+                if v.tented is True:
+                    continue
+                sev = "WARN"
+                kind = "screw_head_same_net_via_under_head"
+                msg = (
+                    f"Same-net non-tented via {v.via_id} (net {v.net}) sits under "
+                    f"{mh.screw_size} mounting hole {mh.hole_id} screw head outside grounding ring "
+                    f"(head Ø={mh.head_diameter_mm:.2f} mm, clearance={edge_gap:.3f} mm)"
+                )
+            else:
+                sev = "ERROR"
+                kind = "screw_head_via_under_head"
+                msg = (
+                    f"Foreign-net via {v.via_id} (net {v.net or 'UNASSIGNED'}) sits under "
+                    f"{mh.screw_size} mounting hole {mh.hole_id} screw head "
+                    f"(head Ø={mh.head_diameter_mm:.2f} mm, clearance={edge_gap:.3f} mm <= 0; "
+                    f"screw head may crush/short via)"
+                )
+            findings.append(
+                Finding(
+                    check="mounting_hole_screw_head_clearance",
+                    severity=sev,
+                    net=v.net or mh.net or "MECHANICAL",
+                    layer=v.layer_span,
+                    message=msg,
+                    coords_mm=[_round_pt(mh.x, mh.y), _round_pt(v.x, v.y)],
+                    details={
+                        "kind": kind,
+                        "mounting_hole_id": mh.hole_id,
+                        "screw_size": mh.screw_size,
+                        "head_diameter_mm": round(mh.head_diameter_mm, 3),
+                        "via_id": v.via_id,
+                        "via_net": v.net,
+                        "hole_net": mh.net,
+                        "clearance_to_head_mm": round(edge_gap, 4),
+                    },
+                )
+            )
+
+        # 4. Check foreign-net copper pours overlapping screw head / washer zone
+        for pr in pours or ():
+            p_side = _outer_layer_side(pr.layer)
+            if p_side not in active_sides:
+                continue
+            if mh.net and pr.net and mh.net == pr.net:
+                continue
+            if not _circle_overlaps_pour(mh.x, mh.y, head_r, pr):
+                continue
+            findings.append(
+                Finding(
+                    check="mounting_hole_screw_head_clearance",
+                    severity="ERROR",
+                    net=pr.net or mh.net or "MECHANICAL",
+                    layer=pr.layer,
+                    message=(
+                        f"Copper pour {pr.pour_id} (net {pr.net or 'UNASSIGNED'}, {pr.layer}) overlaps "
+                        f"{mh.screw_size} mounting hole {mh.hole_id} screw head zone "
+                        f"(head Ø={mh.head_diameter_mm:.2f} mm; pull pour back from screw head)"
+                    ),
+                    coords_mm=[_round_pt(mh.x, mh.y)],
+                    details={
+                        "kind": "screw_head_pour_overlap",
+                        "mounting_hole_id": mh.hole_id,
+                        "screw_size": mh.screw_size,
+                        "head_diameter_mm": round(mh.head_diameter_mm, 3),
+                        "pour_id": pr.pour_id,
+                        "pour_net": pr.net,
+                        "hole_net": mh.net,
+                    },
+                )
+            )
+
+        # 5. Check optional component bodies/courtyards on active side(s) (with rotation)
+        for ref, c_side, cx, cy, cw, ch, c_rot in comp_boxes:
             if mh.comp and ref == mh.comp:
                 continue
             if _MOUNTING_HOLE_REF_RE.search(ref) and math.hypot(cx - mh.x, cy - mh.y) < 0.5:
                 continue
             if c_side not in active_sides and c_side != "both":
                 continue
-            edge_gap = _circle_to_rect_edge_dist(mh.x, mh.y, head_r, cx, cy, cw, ch)
+            edge_gap = _circle_to_rect_edge_dist(mh.x, mh.y, head_r, cx, cy, cw, ch, rotation=c_rot)
             if edge_gap >= pad_clr - EPS:
                 continue
             sev = "ERROR" if edge_gap <= EPS else "WARN"

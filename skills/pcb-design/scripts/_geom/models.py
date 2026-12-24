@@ -38,6 +38,12 @@ ALL_CHECKS = (
     "mounting_hole_screw_head_clearance",
     "dangling_trace_stub",
     "same_net_trace_in_pour",
+    "component_body_collision",
+    "foreign_pad_in_body",
+    "board_outline_overhang",
+    "connector_mating_access",
+    "th_opposite_side_clearance",
+    "tall_component_rework_clearance",
 )
 
 
@@ -76,7 +82,23 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "mounting_hole_screw_head_clearance",
         "dangling_trace_stub",
     ),
-    "mechanical": ("mounting_hole_screw_head_clearance",),
+    "mechanical": (
+        "mounting_hole_screw_head_clearance",
+        "component_body_collision",
+        "foreign_pad_in_body",
+        "board_outline_overhang",
+        "connector_mating_access",
+        "th_opposite_side_clearance",
+        "tall_component_rework_clearance",
+    ),
+    "placement": (
+        "component_body_collision",
+        "foreign_pad_in_body",
+        "board_outline_overhang",
+        "connector_mating_access",
+        "th_opposite_side_clearance",
+        "tall_component_rework_clearance",
+    ),
     "geometry": (
         "closed_loop",
         "bad_angle",
@@ -265,6 +287,7 @@ class Via:
     diameter: float
     hole: float
     layer_span: str = "through"
+    tented: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -283,6 +306,8 @@ class Pad:
     shape: str = ""
     has_paste: bool | None = None
     is_test_pad: bool = False
+    comp_id: str = ""
+    castellated: bool = False
 
 
 @dataclass(frozen=True)
@@ -318,6 +343,37 @@ class MountingHole:
     sides: str = "both"  # "both", "top", "bottom"
     comp: str = ""
     source: str = "explicit"  # "explicit", "hole_array", "auto_pad"
+
+
+@dataclass(frozen=True)
+class Component:
+    ref: str
+    comp_id: str = ""
+    side: str = "top"  # "top", "bottom", "both"
+    x: float = 0.0
+    y: float = 0.0
+    width: float = 0.0
+    height: float = 0.0
+    rotation: float = 0.0
+    bbox_source: str = ""
+    body_box: tuple[float, float, float, float, float] | None = None
+    courtyard_box: tuple[float, float, float, float, float] | None = None
+    package: str = ""
+    comp_type: str = ""
+    height_mm: float | None = None
+    edge_overhang: bool = False
+    enclosure: bool = False
+    allow_overlap_with: tuple[str, ...] = ()
+    mating_side: str = ""
+    mating_keepout: tuple[tuple[float, float], ...] | None = None
+    edge_mount: bool = False
+
+
+@dataclass(frozen=True)
+class BoardGeometry:
+    outline_polygon: tuple[tuple[float, float], ...] | None = None
+    outline_bbox: tuple[float, float, float, float] | None = None
+    cutouts: tuple[tuple[tuple[float, float], ...], ...] = ()
 
 
 @dataclass
@@ -407,6 +463,10 @@ class CheckConfig:
     screw_include_washer: bool = False
     screw_head_scale: float = 1.9
     mounting_hole_min_drill_mm: float = 1.80
+    min_body_gap_mm: float = 0.30
+    edge_clearance_mm: float = 0.50
+    conn_edge_max_mm: float = 3.0
+    rework_gap_mm: float = 1.0
     dangling_stub_hs_error_mm: float = 0.25
     dangling_stub_normal_error_mm: float = 1.5
     dangling_stub_min_warn_mm: float = 0.05
