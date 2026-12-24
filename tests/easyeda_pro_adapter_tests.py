@@ -446,6 +446,238 @@ class EasyEdaProAdapterTests(unittest.TestCase):
             self.assertEqual(loaded_sch["pcb_components"][0]["ref"], "U1")
             self.assertEqual(loaded_sch["pcb_pads"][0]["num"], "1")
 
+    def test_assembly_courtyard_mechanical_layers_and_silk_owner(self) -> None:
+        raw = {
+            "lines": [
+                # Silkscreen line with owner
+                {"id": "SL1", "layer": 3, "sx": 0, "sy": 0, "ex": 100, "ey": 0, "w": 6, "comp": "U1"},
+                # TopAssembly (9)
+                {"id": "A1", "layer": 9, "sx": 0, "sy": 0, "ex": 200, "ey": 100, "w": 4, "comp": "U1"},
+                # BottomAssembly (10)
+                {"id": "A2", "layer": 10, "sx": 10, "sy": 10, "ex": 110, "ey": 60, "w": 4, "comp": "U2"},
+                # Document (13) marked courtyard
+                {"id": "C1", "layer": 13, "sx": -20, "sy": -20, "ex": 220, "ey": 120, "w": 4, "comp": "U1", "kind": "courtyard"},
+                # Mechanical (14) non-courtyard
+                {"id": "M1", "layer": 14, "sx": 0, "sy": 0, "ex": 500, "ey": 0, "w": 4},
+                # Net-less copper line still discarded
+                {"id": "DROP", "layer": 1, "net": "", "sx": 0, "sy": 0, "ex": 50, "ey": 50, "w": 6},
+            ],
+            "polygons": [
+                {
+                    "id": "PG1",
+                    "layer": 9,
+                    "comp": "U3",
+                    "polygon": [[0, 0], [100, 0], [100, 100], [0, 100]],
+                }
+            ],
+            "components": [
+                {"ref": "U1", "layer": 1, "x": 100, "y": 50},
+                {"ref": "U2", "layer": 2, "x": 60, "y": 35},
+                {"ref": "U3", "layer": 1, "x": 50, "y": 50},
+            ],
+        }
+        out = normalize_pcb_payload(raw, units="mil")
+        self.assertEqual(len(out["tracks"]), 0)
+        self.assertEqual(out["silk_lines"][0]["comp"], "U1")
+        self.assertEqual(len(out["courtyard_lines"]), 1)
+        self.assertEqual(out["courtyard_lines"][0]["layer"], "Document")
+        self.assertEqual(out["courtyard_lines"][0]["comp"], "U1")
+        # 1 TopAssembly + 1 BottomAssembly + 1 Mechanical + 4 polygon edges
+        self.assertEqual(len(out["assembly_lines"]), 7)
+        u1, u2, u3 = out["components"]
+        self.assertEqual(u1["bbox_source"], "courtyard")
+        self.assertEqual(u1["courtyard"], [-20.0, -20.0, 220.0, 120.0])
+        self.assertEqual(u1["body_bbox"], [0.0, 0.0, 200.0, 100.0])
+        self.assertEqual(u1["bbox"], [-20.0, -20.0, 220.0, 120.0])
+        self.assertEqual(u2["bbox_source"], "assembly")
+        self.assertEqual(u2["body_bbox"], [10.0, 10.0, 110.0, 60.0])
+        self.assertEqual(u3["bbox_source"], "assembly")
+        self.assertEqual(u3["body_bbox"], [0.0, 0.0, 100.0, 100.0])
+
+    def test_component_enrichment_and_rotated_pad_bbox(self) -> None:
+        raw = {
+            "components": [
+                {
+                    "id": "cmp_1",
+                    "ref": "U1",
+                    "value": "MCU",
+                    "layer": 1,
+                    "x": 0,
+                    "y": 0,
+                    "rotation": 45,
+                    "footprint": "QFN-32",
+                    "type": "IC",
+                    "part_number": "STM32F4",
+                    "flipped": True,
+                    "height_mm": 0.9,
+                },
+                {
+                    "ref": "R1",
+                    "value": "10k",
+                    "layer": 1,
+                    "x": 500,
+                    "y": 0,
+                    "rotation": 0,
+                    "package": "0603",
+                    "model3d": {"height_mm": 0.45},
+                },
+                {
+                    "ref": "C1",
+                    "value": "100nF",
+                    "layer": 1,
+                    "x": 1000,
+                    "y": 0,
+                    "width": 100,
+                    "height": 50,
+                    "rotation": 90,
+                },
+            ],
+            "pads": [
+                # 100x20 pad rotated 90 deg -> x extent = 10, y extent = 50
+                {"id": "P1", "comp": "U1", "num": "1", "layer": 1, "x": 0, "y": 0, "pad": ["RECT", 100, 20], "rotation": 90},
+                # 100x20 pad rotated 45 deg -> half extent = 0.5*(100+20)*sqrt(2)/2 = 42.4264
+                {"id": "P2", "comp": "R1", "num": "1", "layer": 1, "x": 500, "y": 0, "pad": ["RECT", 100, 20], "rotation": 45},
+                # Round 40x40 pad rotated 45 deg -> half extent stays 20.0
+                {"id": "P3", "comp": "R1", "num": "2", "layer": 1, "x": 500, "y": 0, "pad": ["ROUND", 40, 40], "rotation": 45},
+            ],
+        }
+        out = normalize_pcb_payload(raw, units="mil")
+        u1, r1, c1 = out["components"]
+        self.assertEqual(u1["id"], "cmp_1")
+        self.assertEqual(u1["package"], "QFN-32")
+        self.assertEqual(u1["type"], "IC")
+        self.assertEqual(u1["mpn"], "STM32F4")
+        self.assertTrue(u1["mirror"])
+        self.assertAlmostEqual(u1["height_mm"], 0.9)
+        self.assertEqual(u1["bbox_source"], "pad_bounds")
+        self.assertEqual(u1["pad_bbox"], [-10.0, -50.0, 10.0, 50.0])
+        self.assertEqual(u1["bbox"], [-10.0, -50.0, 10.0, 50.0])
+
+        self.assertEqual(r1["package"], "0603")
+        self.assertAlmostEqual(r1["height_mm"], 0.45)
+        self.assertAlmostEqual(r1["pad_bbox"][0], 500.0 - 42.4264, places=3)
+        self.assertAlmostEqual(r1["pad_bbox"][2], 500.0 + 42.4264, places=3)
+
+        # Explicit width=100, height=50 rotated 90 deg -> body_bbox [-25, -50, +25, +50] around (1000, 0)
+        self.assertEqual(c1["bbox_source"], "assembly")
+        self.assertEqual(c1["body_bbox"], [975.0, -50.0, 1025.0, 50.0])
+
+    def test_board_outline_polygon_stitching_and_cutouts(self) -> None:
+        raw = {
+            "lines": [
+                # Outer 100x50 mm rectangle in unordered segments (in mil: 1000x500 for simplicity with units=mil)
+                {"id": "O1", "layer": 11, "sx": 0, "sy": 0, "ex": 1000, "ey": 0},
+                {"id": "O2", "layer": 11, "sx": 1000, "sy": 500, "ex": 0, "ey": 500},
+                {"id": "O3", "layer": 11, "sx": 1000, "sy": 0, "ex": 1000, "ey": 500},
+                {"id": "O4", "layer": 11, "sx": 0, "sy": 500, "ex": 0, "ey": 0},
+                # Inner cutout 200x100
+                {"id": "K1", "layer": 11, "sx": 200, "sy": 100, "ex": 400, "ey": 100},
+                {"id": "K2", "layer": 11, "sx": 400, "sy": 100, "ex": 400, "ey": 200},
+                {"id": "K3", "layer": 11, "sx": 400, "sy": 200, "ex": 200, "ey": 200},
+                {"id": "K4", "layer": 11, "sx": 200, "sy": 200, "ex": 200, "ey": 100},
+            ]
+        }
+        out = normalize_pcb_payload(raw, units="mil")
+        self.assertEqual(out["board_outline"]["bbox"], [0.0, 0.0, 1000.0, 500.0])
+        self.assertEqual(len(out["board_outline"]["polygon"]), 4)
+        self.assertEqual(len(out["cutouts"]), 1)
+        self.assertEqual(out["cutouts"][0]["bbox"], [200.0, 100.0, 400.0, 200.0])
+        self.assertEqual(len(out["cutouts"][0]["polygon"]), 4)
+
+    def test_via_tented_and_layer_span_fields(self) -> None:
+        raw = {
+            "vias": [
+                {
+                    "id": "V1",
+                    "net": "GND",
+                    "x": 0,
+                    "y": 0,
+                    "d": 20,
+                    "hole": 10,
+                    "tented": True,
+                    "startLayer": 1,
+                    "endLayer": 15,
+                    "viaType": "blind",
+                },
+                {
+                    "id": "V2",
+                    "net": "VCC",
+                    "x": 100,
+                    "y": 0,
+                    "d": 20,
+                    "hole": 10,
+                    "solderMaskTented": "open",
+                    "fromLayer": 1,
+                    "toLayer": 2,
+                },
+                {
+                    "id": "V3",
+                    "net": "SIG",
+                    "x": 200,
+                    "y": 0,
+                    "d": 20,
+                    "hole": 10,
+                },
+            ]
+        }
+        out = normalize_pcb_payload(raw, units="mil")
+        v1, v2, v3 = out["vias"]
+        self.assertTrue(v1["tented"])
+        self.assertEqual(v1["startLayer"], "Top")
+        self.assertEqual(v1["endLayer"], "In1.Cu")
+        self.assertEqual(v1["layer_span"], "blind")
+
+        self.assertFalse(v2["tented"])
+        self.assertEqual(v2["startLayer"], "Top")
+        self.assertEqual(v2["endLayer"], "Bottom")
+
+        self.assertNotIn("tented", v3)
+        self.assertNotIn("startLayer", v3)
+        self.assertNotIn("endLayer", v3)
+
+    def test_mounting_hole_threshold_1_5mm(self) -> None:
+        # 1.6 mm ~ 63.0 mil (should be detected); 1.4 mm ~ 55.1 mil (should NOT)
+        raw = {
+            "pads": [
+                {"id": "MH_16", "net": "", "layer": 12, "x": 0, "y": 0, "hole": ["ROUND", 63]},
+                {"id": "MH_14", "net": "", "layer": 12, "x": 200, "y": 0, "hole": ["ROUND", 55]},
+            ]
+        }
+        out = normalize_pcb_payload(raw, units="mm")
+        self.assertEqual([mh["id"] for mh in out["mounting_holes"]], ["MH_16"])
+
+    def test_normalize_sch_payload_enriched_pcb_components(self) -> None:
+        raw_pcb = {
+            "components": [
+                {
+                    "ref": "U1",
+                    "value": "IC",
+                    "layer": 1,
+                    "x": 100,
+                    "y": 200,
+                    "rotation": 90,
+                    "package": "SOIC-8",
+                    "courtyard": [50, 150, 150, 250],
+                }
+            ],
+            "pads": [
+                {"id": "P1", "comp": "U1", "num": "1", "net": "VCC", "layer": 1, "x": 100, "y": 200, "pad": ["RECT", 40, 20]}
+            ],
+        }
+        raw_sch = {
+            "sch_components": [{"ref": "U1", "value": "IC"}],
+            "sch_pins": [{"comp": "U1", "num": "1", "net": "VCC"}],
+            "sch_wires": [],
+        }
+        norm_pcb = normalize_pcb_payload(raw_pcb, units="mil")
+        norm_sch = normalize_sch_payload(raw_sch, normalized_pcb=norm_pcb)
+        comp = norm_sch["pcb_components"][0]
+        self.assertEqual(comp["ref"], "U1")
+        self.assertEqual(comp["rotation"], 90.0)
+        self.assertEqual(comp["package"], "SOIC-8")
+        self.assertEqual(comp["courtyard"], [50.0, 150.0, 150.0, 250.0])
+        self.assertEqual(comp["bbox"], [50.0, 150.0, 150.0, 250.0])
+
 
 if __name__ == "__main__":
     unittest.main()

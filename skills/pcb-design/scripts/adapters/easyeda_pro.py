@@ -191,14 +191,231 @@ def _resolve_layer_count(
     return max(2, len(copper_layers))
 
 
+def _parse_bool_flag(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("true", "1", "yes", "tented", "covered", "plugged", "both", "top", "bottom"):
+            return True
+        if s in ("false", "0", "no", "none", "open", "untented", "exposed"):
+            return False
+    return None
+
+
+def _extract_tented(raw_via: dict[str, Any]) -> bool | None:
+    for key in ("tented", "isTented", "is_tented", "solderMaskTented", "solder_mask_tented", "covered", "plugged"):
+        if key in raw_via and raw_via[key] is not None:
+            parsed = _parse_bool_flag(raw_via[key])
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _rotated_pad_half_extents(w: float, h: float, rotation_deg: float, shape: str = "") -> tuple[float, float]:
+    if shape in ("round", "circle") and abs(w - h) <= 1e-6:
+        r = 0.5 * w
+        return r, r
+    rad = math.radians(rotation_deg)
+    c = abs(math.cos(rad))
+    s = abs(math.sin(rad))
+    return 0.5 * (w * c + h * s), 0.5 * (w * s + h * c)
+
+
+def _update_bounds(bounds: dict[str, list[float]], key: str, x0: float, y0: float, x1: float, y1: float) -> None:
+    b = bounds.get(key)
+    if b is None:
+        bounds[key] = [x0, y0, x1, y1]
+    else:
+        b[0] = min(b[0], x0)
+        b[1] = min(b[1], y0)
+        b[2] = max(b[2], x1)
+        b[3] = max(b[3], y1)
+
+
+def _bbox_from_points(pts: list[list[float]]) -> list[float]:
+    return [
+        round(min(p[0] for p in pts), 4),
+        round(min(p[1] for p in pts), 4),
+        round(max(p[0] for p in pts), 4),
+        round(max(p[1] for p in pts), 4),
+    ]
+
+
+def _polygon_area(pts: list[list[float]]) -> float:
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    area2 = 0.0
+    for i in range(n):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % n]
+        area2 += x1 * y2 - x2 * y1
+    return 0.5 * area2
+
+
+def _stitch_outline_loops(
+    segments: list[tuple[tuple[float, float], tuple[float, float]]],
+    tol: float,
+) -> list[list[list[float]]]:
+    """Stitch unordered outline segments into closed polygon loops sorted by |area| desc."""
+    nodes: list[list[float]] = []
+
+    def _node_id(pt: tuple[float, float]) -> int:
+        px, py = pt
+        for idx, (nx, ny) in enumerate(nodes):
+            if math.hypot(px - nx, py - ny) <= tol:
+                return idx
+        nodes.append([round(px, 4), round(py, 4)])
+        return len(nodes) - 1
+
+    edges: list[tuple[int, int]] = []
+    adj: dict[int, list[int]] = {}
+    for p0, p1 in segments:
+        if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) <= tol * 0.1:
+            continue
+        u = _node_id(p0)
+        v = _node_id(p1)
+        if u == v:
+            continue
+        eid = len(edges)
+        edges.append((u, v))
+        adj.setdefault(u, []).append(eid)
+        adj.setdefault(v, []).append(eid)
+
+    used: set[int] = set()
+    loops: list[list[list[float]]] = []
+
+    for start_eid, (su, sv) in enumerate(edges):
+        if start_eid in used:
+            continue
+        path_nodes = [su]
+        used.add(start_eid)
+        curr = sv
+        closed = False
+        while True:
+            path_nodes.append(curr)
+            if curr == su:
+                closed = True
+                break
+            next_eid = None
+            for cand in adj.get(curr, ()):
+                if cand not in used:
+                    next_eid = cand
+                    break
+            if next_eid is None:
+                break
+            used.add(next_eid)
+            eu, ev = edges[next_eid]
+            curr = ev if eu == curr else eu
+        if closed and len(path_nodes) >= 4:
+            poly = [nodes[nid] for nid in path_nodes[:-1]]
+            if abs(_polygon_area(poly)) > 1e-6:
+                loops.append(poly)
+
+    loops.sort(key=lambda poly: abs(_polygon_area(poly)), reverse=True)
+    return loops
+
+
+def _extract_height_mm(raw_comp: dict[str, Any], units: str) -> float | None:
+    for key in ("height_mm", "heightMm", "height3d_mm"):
+        if raw_comp.get(key) is not None:
+            val = _to_float(raw_comp.get(key), -1.0)
+            if val >= 0.0:
+                return round(val, 4)
+    for key in ("height3D", "height_3d", "zHeight", "modelHeight"):
+        if raw_comp.get(key) is not None:
+            val = _to_float(raw_comp.get(key), -1.0)
+            if val >= 0.0:
+                return round(val * (MIL_TO_MM if units == "mil" else 1.0), 4)
+    model3d = raw_comp.get("model3d")
+    if isinstance(model3d, dict):
+        for key in ("height_mm", "heightMm", "height"):
+            if model3d.get(key) is not None:
+                val = _to_float(model3d.get(key), -1.0)
+                if val >= 0.0:
+                    return round(val, 4)
+    attrs = raw_comp.get("attributes")
+    if isinstance(attrs, dict):
+        for key in ("height_mm", "heightMm", "Height_mm"):
+            if attrs.get(key) is not None:
+                val = _to_float(attrs.get(key), -1.0)
+                if val >= 0.0:
+                    return round(val, 4)
+    return None
+
+
+def _scale_bbox4(raw_bbox: Any, units: str) -> list[float] | None:
+    if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+        xs = [_scale_val(_to_float(raw_bbox[0]), units), _scale_val(_to_float(raw_bbox[2]), units)]
+        ys = [_scale_val(_to_float(raw_bbox[1]), units), _scale_val(_to_float(raw_bbox[3]), units)]
+        return [min(xs), min(ys), max(xs), max(ys)]
+    return None
+
+
 def normalize_pcb_payload(raw: dict[str, Any], units: str = "mm") -> dict[str, Any]:
     raw = _unwrap_envelope(raw)
     tracks: list[dict[str, Any]] = []
     silk_lines: list[dict[str, Any]] = []
+    assembly_lines: list[dict[str, Any]] = []
+    courtyard_lines: list[dict[str, Any]] = []
     outline_pts: list[list[float]] = []
+    outline_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    comp_assembly_bounds: dict[str, list[float]] = {}
+    comp_courtyard_bounds: dict[str, list[float]] = {}
+
+    def _record_non_copper_line(ln: dict[str, Any], layer_name: str, sx: float, sy: float, ex: float, ey: float, w: float, comp: str) -> None:
+        kind = str(ln.get("kind") or ln.get("type") or ln.get("role") or "").strip().lower()
+        is_courtyard = "courtyard" in kind or "courtyard" in layer_name.lower() or bool(ln.get("isCourtyard"))
+        entry: dict[str, Any] = {
+            "id": str(ln.get("id") or ""),
+            "layer": layer_name,
+            "sx": sx,
+            "sy": sy,
+            "ex": ex,
+            "ey": ey,
+            "width": w,
+            "comp": comp,
+        }
+        if is_courtyard:
+            courtyard_lines.append(entry)
+            if comp:
+                _update_bounds(comp_courtyard_bounds, comp, min(sx, ex), min(sy, ey), max(sx, ex), max(sy, ey))
+        else:
+            assembly_lines.append(entry)
+            if comp:
+                _update_bounds(comp_assembly_bounds, comp, min(sx, ex), min(sy, ey), max(sx, ex), max(sy, ey))
+
+    non_copper_layers = ("TopAssembly", "BottomAssembly", "Document", "Mechanical")
 
     for ln in raw.get("lines") or raw.get("tracks") or []:
         layer_name = canonical_layer(ln.get("layer"))
+        comp = str(ln.get("comp") or ln.get("component") or ln.get("parent") or "").strip()
+        poly_raw = ln.get("polygon") or ln.get("points")
+        if isinstance(poly_raw, list) and len(poly_raw) >= 2:
+            w = _scale_val(_to_float(ln.get("w", ln.get("lineWidth", ln.get("width")))), units)
+            pts = [
+                [_scale_val(_to_float(pt[0]), units), _scale_val(_to_float(pt[1]), units)]
+                for pt in poly_raw
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2
+            ]
+            for i in range(len(pts)):
+                sx, sy = pts[i]
+                ex, ey = pts[(i + 1) % len(pts)]
+                if i == len(pts) - 1 and (sx, sy) == (ex, ey):
+                    continue
+                if layer_name == "BoardOutLine":
+                    outline_pts.append([sx, sy])
+                    outline_pts.append([ex, ey])
+                    outline_segs.append(((sx, sy), (ex, ey)))
+                elif layer_name in ("TopSilkLayer", "BottomSilkLayer"):
+                    silk_lines.append({"id": str(ln.get("id") or ""), "layer": layer_name, "sx": sx, "sy": sy, "ex": ex, "ey": ey, "width": w, "comp": comp})
+                elif layer_name in non_copper_layers or "courtyard" in layer_name.lower():
+                    _record_non_copper_line(ln, layer_name, sx, sy, ex, ey, w, comp)
+            continue
+
         sx = _scale_val(_to_float(ln.get("sx", ln.get("startX", ln.get("x1")))), units)
         sy = _scale_val(_to_float(ln.get("sy", ln.get("startY", ln.get("y1")))), units)
         ex = _scale_val(_to_float(ln.get("ex", ln.get("endX", ln.get("x2")))), units)
@@ -206,28 +423,97 @@ def normalize_pcb_payload(raw: dict[str, Any], units: str = "mm") -> dict[str, A
         w = _scale_val(_to_float(ln.get("w", ln.get("lineWidth", ln.get("width")))), units)
 
         if layer_name in ("TopSilkLayer", "BottomSilkLayer"):
-            silk_lines.append({"id": str(ln.get("id") or ""), "layer": layer_name, "sx": sx, "sy": sy, "ex": ex, "ey": ey, "width": w})
+            silk_lines.append({"id": str(ln.get("id") or ""), "layer": layer_name, "sx": sx, "sy": sy, "ex": ex, "ey": ey, "width": w, "comp": comp})
         elif layer_name == "BoardOutLine":
             outline_pts.append([sx, sy])
             outline_pts.append([ex, ey])
+            outline_segs.append(((sx, sy), (ex, ey)))
+        elif layer_name in non_copper_layers or "courtyard" in layer_name.lower():
+            _record_non_copper_line(ln, layer_name, sx, sy, ex, ey, w, comp)
         else:
             net = str(ln.get("net") or "").strip()
             if net:
                 tracks.append({"id": str(ln.get("id") or ""), "net": net, "layer": layer_name, "sx": sx, "sy": sy, "ex": ex, "ey": ey, "w": w})
 
-    vias = [
-        {
+    for pg in raw.get("polygons") or []:
+        if not isinstance(pg, dict):
+            continue
+        layer_name = canonical_layer(pg.get("layer"))
+        comp = str(pg.get("comp") or pg.get("component") or pg.get("parent") or "").strip()
+        w = _scale_val(_to_float(pg.get("w", pg.get("lineWidth", pg.get("width")))), units)
+        pts = [
+            [_scale_val(_to_float(pt[0]), units), _scale_val(_to_float(pt[1]), units)]
+            for pt in (pg.get("polygon") or pg.get("points") or [])
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2
+        ]
+        if len(pts) < 2:
+            continue
+        for i in range(len(pts)):
+            sx, sy = pts[i]
+            ex, ey = pts[(i + 1) % len(pts)]
+            if i == len(pts) - 1 and len(pts) < 3:
+                continue
+            if layer_name == "BoardOutLine":
+                outline_pts.append([sx, sy])
+                outline_pts.append([ex, ey])
+                outline_segs.append(((sx, sy), (ex, ey)))
+            elif layer_name in ("TopSilkLayer", "BottomSilkLayer"):
+                silk_lines.append({"id": str(pg.get("id") or ""), "layer": layer_name, "sx": sx, "sy": sy, "ex": ex, "ey": ey, "width": w, "comp": comp})
+            elif layer_name in non_copper_layers or "courtyard" in layer_name.lower():
+                _record_non_copper_line(pg, layer_name, sx, sy, ex, ey, w, comp)
+
+    for ln in raw.get("assembly_lines") or []:
+        if not isinstance(ln, dict):
+            continue
+        layer_name = canonical_layer(ln.get("layer") or "TopAssembly")
+        comp = str(ln.get("comp") or ln.get("component") or ln.get("parent") or "").strip()
+        sx = _scale_val(_to_float(ln.get("sx", ln.get("startX", ln.get("x1")))), units)
+        sy = _scale_val(_to_float(ln.get("sy", ln.get("startY", ln.get("y1")))), units)
+        ex = _scale_val(_to_float(ln.get("ex", ln.get("endX", ln.get("x2")))), units)
+        ey = _scale_val(_to_float(ln.get("ey", ln.get("endY", ln.get("y2")))), units)
+        w = _scale_val(_to_float(ln.get("w", ln.get("lineWidth", ln.get("width")))), units)
+        assembly_lines.append({"id": str(ln.get("id") or ""), "layer": layer_name, "sx": sx, "sy": sy, "ex": ex, "ey": ey, "width": w, "comp": comp})
+        if comp:
+            _update_bounds(comp_assembly_bounds, comp, min(sx, ex), min(sy, ey), max(sx, ex), max(sy, ey))
+
+    for ln in raw.get("courtyard_lines") or []:
+        if not isinstance(ln, dict):
+            continue
+        layer_name = canonical_layer(ln.get("layer") or "Mechanical")
+        comp = str(ln.get("comp") or ln.get("component") or ln.get("parent") or "").strip()
+        sx = _scale_val(_to_float(ln.get("sx", ln.get("startX", ln.get("x1")))), units)
+        sy = _scale_val(_to_float(ln.get("sy", ln.get("startY", ln.get("y1")))), units)
+        ex = _scale_val(_to_float(ln.get("ex", ln.get("endX", ln.get("x2")))), units)
+        ey = _scale_val(_to_float(ln.get("ey", ln.get("endY", ln.get("y2")))), units)
+        w = _scale_val(_to_float(ln.get("w", ln.get("lineWidth", ln.get("width")))), units)
+        courtyard_lines.append({"id": str(ln.get("id") or ""), "layer": layer_name, "sx": sx, "sy": sy, "ex": ex, "ey": ey, "width": w, "comp": comp})
+        if comp:
+            _update_bounds(comp_courtyard_bounds, comp, min(sx, ex), min(sy, ey), max(sx, ex), max(sy, ey))
+
+    vias: list[dict[str, Any]] = []
+    for v in raw.get("vias") or []:
+        net = str(v.get("net") or "").strip()
+        if not net:
+            continue
+        via_out: dict[str, Any] = {
             "id": str(v.get("id") or ""),
-            "net": str(v.get("net") or "").strip(),
+            "net": net,
             "x": _scale_val(_to_float(v.get("x")), units),
             "y": _scale_val(_to_float(v.get("y")), units),
             "d": _scale_val(_to_float(v.get("d", v.get("diameter"))), units),
             "hole": _scale_val(_to_float(v.get("hole", v.get("holeDiameter"))), units),
             "layer_span": str(v.get("viaType") or "through"),
         }
-        for v in (raw.get("vias") or [])
-        if str(v.get("net") or "").strip()
-    ]
+        tented = _extract_tented(v)
+        if tented is not None:
+            via_out["tented"] = tented
+        start_l = v.get("startLayer", v.get("start_layer", v.get("fromLayer")))
+        if start_l is not None and str(start_l).strip() != "":
+            via_out["startLayer"] = canonical_layer(start_l)
+        end_l = v.get("endLayer", v.get("end_layer", v.get("toLayer")))
+        if end_l is not None and str(end_l).strip() != "":
+            via_out["endLayer"] = canonical_layer(end_l)
+        vias.append(via_out)
 
     pads: list[dict[str, Any]] = []
     mounting_holes: list[dict[str, Any]] = []
@@ -237,18 +523,11 @@ def normalize_pcb_payload(raw: dict[str, Any], units: str = "mm") -> dict[str, A
         pad = _parse_easyeda_pad(raw_p, units)
         pads.append(pad)
         hole_mm = pad["hole"] * (MIL_TO_MM if units == "mil" else 1.0)
-        if hole_mm >= 2.0 and (not pad["net"] or pad["net"].upper() in ("GND", "SHIELD", "CHASSIS")):
+        if hole_mm >= 1.50 and (not pad["net"] or pad["net"].upper() in ("GND", "SHIELD", "CHASSIS")):
             mounting_holes.append({"id": pad["id"], "x": pad["x"], "y": pad["y"], "drill": pad["hole"], "net": pad["net"]})
         if pad["comp"]:
-            hx, hy = pad["w"] * 0.5, pad["h"] * 0.5
-            b = comp_pad_bounds.get(pad["comp"])
-            if b is None:
-                comp_pad_bounds[pad["comp"]] = [pad["x"] - hx, pad["y"] - hy, pad["x"] + hx, pad["y"] + hy]
-            else:
-                b[0] = min(b[0], pad["x"] - hx)
-                b[1] = min(b[1], pad["y"] - hy)
-                b[2] = max(b[2], pad["x"] + hx)
-                b[3] = max(b[3], pad["y"] + hy)
+            hx, hy = _rotated_pad_half_extents(pad["w"], pad["h"], pad["rotation"], pad.get("shape", ""))
+            _update_bounds(comp_pad_bounds, pad["comp"], pad["x"] - hx, pad["y"] - hy, pad["x"] + hx, pad["y"] + hy)
 
     pours: list[dict[str, Any]] = []
     for pr in raw.get("pours") or []:
@@ -263,16 +542,76 @@ def normalize_pcb_payload(raw: dict[str, Any], units: str = "mm") -> dict[str, A
     components: list[dict[str, Any]] = []
     for c in raw.get("components") or []:
         ref = str(c.get("ref") or "").strip()
+        comp_id = str(c.get("id") or c.get("primitiveId") or "").strip()
+        rot = round(_to_float(c.get("rotation"), 0.0) % 360.0, 2)
+        cx = _scale_val(_to_float(c.get("x")), units)
+        cy = _scale_val(_to_float(c.get("y")), units)
         item: dict[str, Any] = {
             "ref": ref,
             "value": str(c.get("value") or "").strip(),
             "layer": canonical_layer(c.get("layer")),
-            "x": _scale_val(_to_float(c.get("x")), units),
-            "y": _scale_val(_to_float(c.get("y")), units),
-            "rotation": round(_to_float(c.get("rotation"), 0.0) % 360.0, 2),
+            "x": cx,
+            "y": cy,
+            "rotation": rot,
         }
-        if ref in comp_pad_bounds:
-            item["bbox"] = [round(v, 4) for v in comp_pad_bounds[ref]]
+        if comp_id:
+            item["id"] = comp_id
+        pkg = str(c.get("package") or c.get("footprint") or c.get("footprintName") or "").strip()
+        if pkg:
+            item["package"] = pkg
+        ctype = str(c.get("type") or c.get("kind") or c.get("category") or "").strip()
+        if ctype:
+            item["type"] = ctype
+        mpn = str(c.get("mpn") or c.get("part_number") or c.get("partNumber") or c.get("manufacturerPart") or "").strip()
+        if mpn:
+            item["mpn"] = mpn
+        for mkey in ("mirror", "mirrored", "flipped", "isMirror", "isFlipped"):
+            if mkey in c and c[mkey] is not None:
+                parsed_mirror = _parse_bool_flag(c[mkey])
+                if parsed_mirror is not None:
+                    item["mirror"] = parsed_mirror
+                    break
+        height_mm = _extract_height_mm(c, units)
+        if height_mm is not None:
+            item["height_mm"] = height_mm
+
+        pad_bbox_raw = comp_pad_bounds.get(ref) or (comp_pad_bounds.get(comp_id) if comp_id else None)
+        pad_bbox = [round(v, 4) for v in pad_bbox_raw] if pad_bbox_raw else None
+        if pad_bbox is not None:
+            item["pad_bbox"] = pad_bbox
+
+        courtyard_bbox = _scale_bbox4(c.get("courtyard"), units)
+        if courtyard_bbox is None:
+            ct_raw = comp_courtyard_bounds.get(ref) or (comp_courtyard_bounds.get(comp_id) if comp_id else None)
+            if ct_raw is not None:
+                courtyard_bbox = [round(v, 4) for v in ct_raw]
+        if courtyard_bbox is not None:
+            item["courtyard"] = courtyard_bbox
+
+        body_bbox = _scale_bbox4(c.get("body_bbox"), units)
+        if body_bbox is None:
+            asm_raw = comp_assembly_bounds.get(ref) or (comp_assembly_bounds.get(comp_id) if comp_id else None)
+            if asm_raw is not None:
+                body_bbox = [round(v, 4) for v in asm_raw]
+        if body_bbox is None and c.get("width") is not None and c.get("height") is not None:
+            cw = _scale_val(_to_float(c.get("width")), units)
+            ch = _scale_val(_to_float(c.get("height")), units)
+            if cw > 0 and ch > 0:
+                hx, hy = _rotated_pad_half_extents(cw, ch, rot)
+                body_bbox = [round(cx - hx, 4), round(cy - hy, 4), round(cx + hx, 4), round(cy + hy, 4)]
+        if body_bbox is not None:
+            item["body_bbox"] = body_bbox
+
+        if courtyard_bbox is not None:
+            item["bbox"] = courtyard_bbox
+            item["bbox_source"] = "courtyard"
+        elif body_bbox is not None:
+            item["bbox"] = body_bbox
+            item["bbox_source"] = "assembly"
+        elif pad_bbox is not None:
+            item["bbox"] = pad_bbox
+            item["bbox_source"] = "pad_bounds"
+
         components.append(item)
 
     silk_texts: list[dict[str, Any]] = []
@@ -336,7 +675,36 @@ def normalize_pcb_payload(raw: dict[str, Any], units: str = "mm") -> dict[str, A
             entry["spacing"] = _scale_val(_to_float(raw_s, 0.0), units)
         diff_pairs.append(entry)
 
-    board_outline = {"bbox": [min(p[0] for p in outline_pts), min(p[1] for p in outline_pts), max(p[0] for p in outline_pts), max(p[1] for p in outline_pts)]} if outline_pts else None
+    stitch_tol = 0.05 if units == "mm" else 2.0
+    outline_loops = _stitch_outline_loops(outline_segs, tol=stitch_tol) if outline_segs else []
+    cutouts: list[dict[str, Any]] = []
+    if outline_loops:
+        outer_poly = outline_loops[0]
+        board_outline: dict[str, Any] | None = {
+            "polygon": outer_poly,
+            "bbox": _bbox_from_points(outer_poly),
+        }
+        for inner_poly in outline_loops[1:]:
+            cutouts.append({
+                "polygon": inner_poly,
+                "bbox": _bbox_from_points(inner_poly),
+            })
+    elif outline_pts:
+        board_outline = {"bbox": _bbox_from_points(outline_pts)}
+    else:
+        board_outline = None
+
+    for key in ("cutouts", "slots"):
+        for co in raw.get(key) or []:
+            if not isinstance(co, dict):
+                continue
+            pts = [
+                [_scale_val(_to_float(pt[0]), units), _scale_val(_to_float(pt[1]), units)]
+                for pt in (co.get("polygon") or co.get("points") or [])
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2
+            ]
+            if len(pts) >= 3:
+                cutouts.append({"polygon": pts, "bbox": _bbox_from_points(pts)})
 
     result: dict[str, Any] = {
         "units": units,
@@ -349,8 +717,11 @@ def normalize_pcb_payload(raw: dict[str, Any], units: str = "mm") -> dict[str, A
         "components": components,
         "silk_texts": silk_texts,
         "silk_lines": silk_lines,
+        "assembly_lines": assembly_lines,
+        "courtyard_lines": courtyard_lines,
         "mounting_holes": mounting_holes,
         "board_outline": board_outline,
+        "cutouts": cutouts,
     }
     layer_count = _resolve_layer_count(raw, tracks, pads, pours)
     if layer_count is not None:
@@ -376,7 +747,21 @@ def normalize_sch_payload(raw_sch: dict[str, Any], normalized_pcb: dict[str, Any
         "netlist": netlist,
     }
     if normalized_pcb:
-        result["pcb_components"] = [{"ref": c["ref"], "x": c["x"], "y": c["y"], "layer": c["layer"]} for c in normalized_pcb.get("components") or [] if c.get("ref")]
+        pcb_comps: list[dict[str, Any]] = []
+        for c in normalized_pcb.get("components") or []:
+            if not c.get("ref"):
+                continue
+            entry: dict[str, Any] = {
+                "ref": c["ref"],
+                "x": c["x"],
+                "y": c["y"],
+                "layer": c["layer"],
+            }
+            for key in ("rotation", "bbox", "courtyard", "package"):
+                if key in c and c[key] is not None and c[key] != "":
+                    entry[key] = c[key]
+            pcb_comps.append(entry)
+        result["pcb_components"] = pcb_comps
         result["pcb_pads"] = [{"comp": p["comp"], "num": p["num"], "net": p["net"], "x": p["x"], "y": p["y"], "layer": p["layer"]} for p in normalized_pcb.get("pads") or [] if p.get("comp")]
     return result
 
