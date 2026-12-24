@@ -161,6 +161,11 @@ def inter_net_crosstalk_spacing(
                     grid[(gx, gy)].append(idx)
 
         seen_pairs: Set[Tuple[int, int]] = set()
+        # Accumulate violating parallel overlaps per (net_pair, rule_name) so
+        # chained short collinear segments cannot bypass min_parallel_len_mm.
+        # Entry: list of (t_lo, t_hi, ux, uy, origin_x, origin_y, gap, req_gap, d_cc, w_max, severity, mid)
+        accum: Dict[Tuple[Tuple[str, str], str], List[Tuple[float, float, float, float, float, float, float, float, float, float, str, Tuple[float, float]]]] = defaultdict(list)
+
         for bucket in grid.values():
             n_b = len(bucket)
             if n_b < 2:
@@ -189,7 +194,7 @@ def inter_net_crosstalk_spacing(
                     if overlap is None:
                         continue
                     l_par, d_cc, mid = overlap
-                    if l_par < cfg.min_parallel_len_mm:
+                    if l_par <= 1e-6:
                         continue
 
                     # _P2Pad-fanout exclusion zone around same-net pads
@@ -237,33 +242,102 @@ def inter_net_crosstalk_spacing(
                         continue
 
                     nets_sorted = tuple(sorted((s1.net, s2.net)))
-                    findings.append(
-                        _P2Finding(
-                            check="inter_net_crosstalk_spacing",
-                            severity=severity,
-                            message=(
-                                f"{nets_sorted[0]} vs {nets_sorted[1]} on {layer}: "
-                                f"gap {gap:.3f} mm < {req_gap:.3f} mm ({rule_name}) "
-                                f"over {l_par:.2f} mm parallel run"
-                            ),
-                            nets=nets_sorted,
-                            layer=layer,
-                            coord_mm=mid,
-                            metrics={
-                                "rule": rule_name,
-                                "gap_mm": round(gap, 4),
-                                "required_gap_mm": round(req_gap, 4),
-                                "center_to_center_mm": round(d_cc, 4),
-                                "parallel_len_mm": round(l_par, 4),
-                                "w_max_mm": round(w_max, 4),
-                            },
-                            recommendation=(
-                                f"Increase edge-to-edge clearance between {nets_sorted[0]} and "
-                                f"{nets_sorted[1]} to >= {req_gap:.3f} mm or reduce parallel overlap "
-                                f"below {cfg.min_parallel_len_mm:.1f} mm."
-                            ),
+                    # Canonicalize direction of s1 into half-plane for interval merging
+                    dx1, dy1 = s1.x2 - s1.x1, s1.y2 - s1.y1
+                    l1 = math.hypot(dx1, dy1)
+                    ux, uy = dx1 / l1, dy1 / l1
+                    if ux < -1e-9 or (abs(ux) <= 1e-9 and uy < 0.0):
+                        ux, uy = -ux, -uy
+                    t_mid = mid[0] * ux + mid[1] * uy
+                    accum[(nets_sorted, rule_name)].append(
+                        (
+                            t_mid - 0.5 * l_par,
+                            t_mid + 0.5 * l_par,
+                            ux,
+                            uy,
+                            mid[0],
+                            mid[1],
+                            gap,
+                            req_gap,
+                            d_cc,
+                            w_max,
+                            severity,
+                            mid,
                         )
                     )
+
+        for (nets_sorted, rule_name), entries in sorted(accum.items()):
+            # Cluster entries with compatible direction (within angle_tol_deg) and
+            # merge overlapping/contiguous 1D intervals along their run axis.
+            used = [False] * len(entries)
+            for idx_e, seed in enumerate(entries):
+                if used[idx_e]:
+                    continue
+                used[idx_e] = True
+                ux0, uy0 = seed[2], seed[3]
+                cluster = [seed]
+                for idx_f in range(idx_e + 1, len(entries)):
+                    if used[idx_f]:
+                        continue
+                    cand = entries[idx_f]
+                    cos_a = max(0.0, min(1.0, abs(ux0 * cand[2] + uy0 * cand[3])))
+                    if math.degrees(math.acos(cos_a)) <= cfg.parallel_angle_deg:
+                        used[idx_f] = True
+                        cluster.append(cand)
+
+                # Merge 1D intervals along (ux0, uy0)
+                intervals: List[Tuple[float, float]] = []
+                for e in cluster:
+                    half = 0.5 * (e[1] - e[0])
+                    t_c = e[4] * ux0 + e[5] * uy0
+                    intervals.append((t_c - half, t_c + half))
+                intervals.sort()
+                merged_len = 0.0
+                cur_lo, cur_hi = intervals[0]
+                for lo, hi in intervals[1:]:
+                    if lo <= cur_hi + 0.05:
+                        cur_hi = max(cur_hi, hi)
+                    else:
+                        merged_len += cur_hi - cur_lo
+                        cur_lo, cur_hi = lo, hi
+                merged_len += cur_hi - cur_lo
+
+                if merged_len < cfg.min_parallel_len_mm:
+                    continue
+
+                # Pick worst (smallest gap, highest severity) entry for reporting
+                worst = min(cluster, key=lambda e: (SEVERITY_RANK.get(e[10], 9), e[6]))
+                gap, req_gap, d_cc, w_max, severity, mid = (
+                    worst[6], worst[7], worst[8], worst[9], worst[10], worst[11]
+                )
+                findings.append(
+                    _P2Finding(
+                        check="inter_net_crosstalk_spacing",
+                        severity=severity,
+                        message=(
+                            f"{nets_sorted[0]} vs {nets_sorted[1]} on {layer}: "
+                            f"gap {gap:.3f} mm < {req_gap:.3f} mm ({rule_name}) "
+                            f"over {merged_len:.2f} mm parallel run"
+                        ),
+                        nets=nets_sorted,
+                        layer=layer,
+                        coord_mm=mid,
+                        metrics={
+                            "rule": rule_name,
+                            "gap_mm": round(gap, 4),
+                            "required_gap_mm": round(req_gap, 4),
+                            "center_to_center_mm": round(d_cc, 4),
+                            "parallel_len_mm": round(merged_len, 4),
+                            "segment_pair_count": len(cluster),
+                            "w_max_mm": round(w_max, 4),
+                        },
+                        recommendation=(
+                            f"Increase edge-to-edge clearance between {nets_sorted[0]} and "
+                            f"{nets_sorted[1]} to >= {req_gap:.3f} mm or reduce parallel overlap "
+                            f"below {cfg.min_parallel_len_mm:.1f} mm."
+                        ),
+                    )
+                )
 
     findings.sort(
         key=lambda f: (
@@ -397,9 +471,10 @@ def via_stub_length(
                     if p.on_layer(ly):
                         connected.add(ly)
 
-        if len(connected) < 2:
+        if not connected:
             continue
 
+        is_single_layer_via = len(connected) == 1
         z_min = min(layer_z[ly] for ly in connected)
         z_max = max(layer_z[ly] for ly in connected)
         stub_top = max(0.0, z_min - z_top)
@@ -422,6 +497,7 @@ def via_stub_length(
                     f"_P2Via on {via.net} at ({via.x:.2f}, {via.y:.2f}) has "
                     f"{stub_len_mm:.3f} mm ({stub_len_mil:.1f} mil) {stub_side} stub "
                     f"(f_res ~ {f_res_ghz:.2f} GHz, connected {sorted(connected)})"
+                    + (" [single-layer via]" if is_single_layer_via else "")
                 ),
                 nets=(via.net,),
                 layer=f"{top_layer}-{bottom_layer}",
@@ -433,6 +509,7 @@ def via_stub_length(
                     "er_eff": round(er_eff, 3),
                     "connected_layers": sorted(connected),
                     "stub_side": stub_side,
+                    "single_layer_via": is_single_layer_via,
                 },
                 recommendation=(
                     "Recommend back-drilling, switching to a blind/buried via, or "
@@ -581,25 +658,33 @@ def _project_point_to_polyline_cumlen(
     py: float,
     verts: Sequence[Tuple[float, float]],
     cum_lens: Sequence[float],
+    min_s: float = 0.0,
 ) -> float:
-    """Return cumulative arc length at the closest point on the polyline to (px, py)."""
+    """Return cumulative arc length >= min_s at the closest point on the polyline to (px, py)."""
     best_d2 = float("inf")
-    best_s = 0.0
+    best_s = max(0.0, min_s)
     for i in range(len(verts) - 1):
+        s0, s1 = cum_lens[i], cum_lens[i + 1]
+        if s1 < min_s - 1e-9:
+            continue
         x1, y1 = verts[i]
         x2, y2 = verts[i + 1]
         dx, dy = x2 - x1, y2 - y1
         l2 = dx * dx + dy * dy
+        ds = s1 - s0
+        t_min = 0.0
+        if s0 < min_s and ds > 1e-9:
+            t_min = max(0.0, min(1.0, (min_s - s0) / ds))
         if l2 <= 1e-12:
-            t = 0.0
+            t = t_min
         else:
-            t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+            t = max(t_min, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
         cx = x1 + t * dx
         cy = y1 + t * dy
         d2 = (px - cx) ** 2 + (py - cy) ** 2
         if d2 < best_d2:
             best_d2 = d2
-            best_s = cum_lens[i] + t * (cum_lens[i + 1] - cum_lens[i])
+            best_s = s0 + t * ds
     return best_s
 
 
@@ -666,8 +751,10 @@ def diff_pair_local_skew(
         worst_coord: Tuple[float, float] = (verts_p[0][0], verts_p[0][1])
         worst_s_p = 0.0
 
+        last_s_n = 0.0
         for x, y, s_p in samples_p:
-            s_n = _project_point_to_polyline_cumlen(x, y, verts_n, cum_n)
+            s_n = _project_point_to_polyline_cumlen(x, y, verts_n, cum_n, min_s=last_s_n)
+            last_s_n = s_n
             local_skew = abs(s_p - s_n)
             if local_skew > max_local_skew:
                 max_local_skew = local_skew

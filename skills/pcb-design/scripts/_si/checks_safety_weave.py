@@ -5,15 +5,19 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
+import heapq
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .geometry import (
     bbox_to_polygon,
     point_in_polygon,
+    point_in_pour,
     point_to_point_distance,
     point_to_polygon_edge_distance,
     point_to_segment_distance,
     segment_intersects_polygon,
+    segment_to_polygon_distance,
+    segment_to_polygon_edge_distance,
     segments_intersect,
 )
 from .models import (
@@ -165,31 +169,154 @@ def _check_esd_tvs_path_via_and_stub(
                             )
                         )
 
-            # (b) Check for long dead-end T-stub to TVS pad (instead of flow-through)
+            # (b) Check for dead-end T-stub (including multi-segment stubs) and detours
             if net_tracks:
                 snap = 0.15
-                touching = [
-                    tr
-                    for tr in net_tracks
-                    if tr.layer == tp.layer
-                    and (
-                        point_to_point_distance((tr.sx, tr.sy), tp.center) <= max(snap, tp.width * 0.6)
-                        or point_to_point_distance((tr.ex, tr.ey), tp.center) <= max(snap, tp.width * 0.6)
-                    )
+                pad_tol = max(snap, tp.width * 0.6)
+                layer_tracks = [tr for tr in net_tracks if tr.layer == tp.layer]
+
+                # Build snapped graph for this layer, splitting segments where another segment endpoint touches interior
+                nodes: List[Point] = []
+
+                def _get_node(pt: Point) -> int:
+                    for idx_n, npt in enumerate(nodes):
+                        if point_to_point_distance(pt, npt) <= snap:
+                            return idx_n
+                    nodes.append(pt)
+                    return len(nodes) - 1
+
+                raw_pts: List[Point] = []
+                for tr in layer_tracks:
+                    raw_pts.append((tr.sx, tr.sy))
+                    raw_pts.append((tr.ex, tr.ey))
+                for p in net_pads:
+                    if p.layer == tp.layer:
+                        raw_pts.append(p.center)
+
+                adj: Dict[int, List[Tuple[int, float]]] = defaultdict(list)
+
+                def _add_edge(u: int, v: int, w: float) -> None:
+                    if u == v or w <= 1e-9:
+                        return
+                    if not any(nb == v for nb, _ in adj[u]):
+                        adj[u].append((v, w))
+                        adj[v].append((u, w))
+
+                for tr in layer_tracks:
+                    a, b = (tr.sx, tr.sy), (tr.ex, tr.ey)
+                    seg_len = tr.length
+                    if seg_len <= 1e-9:
+                        continue
+                    dx, dy = b[0] - a[0], b[1] - a[1]
+                    # Find all points touching the segment (endpoints + tee junctions + pads)
+                    splits: List[Tuple[float, Point]] = [(0.0, a), (1.0, b)]
+                    for pt in raw_pts:
+                        d_pt = point_to_segment_distance(pt, a, b)
+                        if d_pt <= max(snap, tr.width * 0.6):
+                            t = max(0.0, min(1.0, ((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dy) / (seg_len * seg_len)))
+                            if 1e-4 < t < 1.0 - 1e-4:
+                                splits.append((t, (a[0] + t * dx, a[1] + t * dy)))
+                    splits.sort(key=lambda s: s[0])
+                    dedup: List[Tuple[float, int]] = []
+                    for t, sp in splits:
+                        nid = _get_node(sp)
+                        if not dedup or dedup[-1][1] != nid:
+                            dedup.append((t, nid))
+                    for k_i in range(len(dedup) - 1):
+                        u_n, v_n = dedup[k_i][1], dedup[k_i + 1][1]
+                        _add_edge(u_n, v_n, point_to_point_distance(nodes[u_n], nodes[v_n]))
+
+                # Locate TVS pad node(s)
+                tvs_nodes = [
+                    idx_n for idx_n, npt in enumerate(nodes)
+                    if point_to_point_distance(npt, tp.center) <= pad_tol
                 ]
-                # Flow-through has >= 2 tracks meeting at the TVS pad (or pad sits mid-segment)
-                mid_pass = any(
-                    tr.layer == tp.layer
-                    and point_to_segment_distance(tp.center, (tr.sx, tr.sy), (tr.ex, tr.ey)) <= max(snap, tp.width * 0.5)
-                    and point_to_point_distance((tr.sx, tr.sy), tp.center) > max(snap, tp.width * 0.6)
-                    and point_to_point_distance((tr.ex, tr.ey), tp.center) > max(snap, tp.width * 0.6)
-                    for tr in net_tracks
-                )
-                if len(touching) == 1 and not mid_pass:
-                    stub_tr = touching[0]
-                    stub_len = stub_tr.length
-                    if stub_len > cfg.tvs_stub_warn_mm:
-                        sev = "ERROR" if stub_len > cfg.tvs_stub_error_mm else "WARN"
+                conn_nodes = [
+                    idx_n for idx_n, npt in enumerate(nodes)
+                    if point_to_point_distance(npt, cp.center) <= max(snap, cp.width * 0.6)
+                ]
+
+                # Detect multi-segment dead-end T-stub starting from TVS pad
+                mid_pass = any(len(adj.get(tn, ())) >= 2 for tn in tvs_nodes)
+                if not mid_pass:
+                    for tn in tvs_nodes:
+                        if len(adj.get(tn, ())) != 1:
+                            continue
+                        cur = tn
+                        prev = -1
+                        total_stub = 0.0
+                        seg_count = 0
+                        visited_stub: Set[int] = {cur}
+                        while True:
+                            nbs = [(nb, w) for nb, w in adj.get(cur, ()) if nb != prev]
+                            if not nbs:
+                                break
+                            nxt, w = nbs[0]
+                            total_stub += w
+                            seg_count += 1
+                            if nxt in visited_stub:
+                                break
+                            visited_stub.add(nxt)
+                            # Stop at a T-junction (degree >= 3) or non-TVS pad
+                            if len(adj.get(nxt, ())) >= 3:
+                                break
+                            if any(
+                                p.comp != tp.comp and point_to_point_distance(nodes[nxt], p.center) <= max(snap, p.width * 0.6)
+                                for p in net_pads
+                                if p.layer == tp.layer
+                            ):
+                                break
+                            prev, cur = cur, nxt
+                        if total_stub > cfg.tvs_stub_warn_mm:
+                            sev = "ERROR" if total_stub > cfg.tvs_stub_error_mm else "WARN"
+                            findings.append(
+                                Finding(
+                                    check="esd_tvs_path_via_and_stub",
+                                    severity=sev,
+                                    net=net,
+                                    layer=tp.layer,
+                                    message=(
+                                        f"ESD/TVS {tp.comp} on net {net} is fed by a {total_stub:.2f} mm "
+                                        f"({seg_count}-segment) T-stub (> {cfg.tvs_stub_warn_mm:.2f} mm; "
+                                        f"route flow-through directly across TVS pad)"
+                                    ),
+                                    coords_mm=[[round(tp.x, 4), round(tp.y, 4)]],
+                                    details={
+                                        "subcheck": "tvs_stub_too_long",
+                                        "tvs_ref": tp.comp,
+                                        "stub_length_mm": round(total_stub, 3),
+                                        "stub_segments": seg_count,
+                                        "threshold_mm": cfg.tvs_stub_warn_mm,
+                                    },
+                                )
+                            )
+                        break
+
+                # Detect routed detour between connector pad and TVS pad (shortest path >> straight-line)
+                if conn_nodes and tvs_nodes:
+                    tvs_set = set(tvs_nodes)
+                    dist_map: Dict[int, float] = {cn: 0.0 for cn in conn_nodes}
+                    pq: List[Tuple[float, int]] = [(0.0, cn) for cn in conn_nodes]
+                    routed_len: Optional[float] = None
+                    while pq:
+                        d_cur, u = heapq.heappop(pq)
+                        if u in tvs_set:
+                            routed_len = d_cur
+                            break
+                        if d_cur > dist_map.get(u, math.inf) + 1e-9:
+                            continue
+                        for nb, w in adj.get(u, ()):
+                            nd = d_cur + w
+                            if nd < dist_map.get(nb, math.inf):
+                                dist_map[nb] = nd
+                                heapq.heappush(pq, (nd, nb))
+                    if (
+                        routed_len is not None
+                        and routed_len > max(dist_ct * 1.5, dist_ct + 2.0)
+                        and (routed_len - dist_ct) > cfg.tvs_stub_warn_mm
+                    ):
+                        extra = routed_len - dist_ct
+                        sev = "ERROR" if extra > cfg.tvs_stub_error_mm else "WARN"
                         findings.append(
                             Finding(
                                 check="esd_tvs_path_via_and_stub",
@@ -197,19 +324,171 @@ def _check_esd_tvs_path_via_and_stub(
                                 net=net,
                                 layer=tp.layer,
                                 message=(
-                                    f"ESD/TVS {tp.comp} on net {net} is fed by a {stub_len:.2f} mm T-stub "
-                                    f"(> {cfg.tvs_stub_warn_mm:.2f} mm; route flow-through directly across TVS pad)"
+                                    f"Routed path from connector {cp.comp} to ESD/TVS {tp.comp} on {net} "
+                                    f"detours to {routed_len:.2f} mm vs {dist_ct:.2f} mm direct "
+                                    f"(+{extra:.2f} mm excess inductance)"
                                 ),
                                 coords_mm=[[round(tp.x, 4), round(tp.y, 4)]],
                                 details={
-                                    "subcheck": "tvs_stub_too_long",
+                                    "subcheck": "tvs_path_detour",
+                                    "connector_ref": cp.comp,
                                     "tvs_ref": tp.comp,
-                                    "stub_length_mm": round(stub_len, 3),
-                                    "threshold_mm": cfg.tvs_stub_warn_mm,
+                                    "direct_distance_mm": round(dist_ct, 3),
+                                    "routed_distance_mm": round(routed_len, 3),
+                                    "excess_length_mm": round(extra, 3),
                                 },
                             )
                         )
     return findings
+
+
+def _pad_polygon(pad: Pad) -> Polygon:
+    hw = max(0.0, pad.width * 0.5)
+    hh = max(0.0, pad.height * 0.5)
+    return bbox_to_polygon([pad.x - hw, pad.y - hh, pad.x + hw, pad.y + hh])
+
+
+def _polygons_intersect(p1: Polygon, p2: Polygon) -> bool:
+    if not p1 or not p2:
+        return False
+    if any(point_in_polygon(pt, p2) for pt in p1):
+        return True
+    if any(point_in_polygon(pt, p1) for pt in p2):
+        return True
+    n1 = len(p1)
+    for i in range(n1):
+        if segment_intersects_polygon(p1[i], p1[(i + 1) % n1], p2):
+            return True
+    return False
+
+
+def _seg_to_seg_dist(a1: Point, a2: Point, b1: Point, b2: Point) -> float:
+    if segments_intersect(a1, a2, b1, b2):
+        return 0.0
+    return min(
+        point_to_segment_distance(a1, b1, b2),
+        point_to_segment_distance(a2, b1, b2),
+        point_to_segment_distance(b1, a1, a2),
+        point_to_segment_distance(b2, a1, a2),
+    )
+
+
+def _poly_to_poly_dist(p1: Polygon, p2: Polygon) -> float:
+    if _polygons_intersect(p1, p2):
+        return 0.0
+    min_d = math.inf
+    n1 = len(p1)
+    for i in range(n1):
+        d = segment_to_polygon_edge_distance(p1[i], p1[(i + 1) % n1], p2)
+        if d < min_d:
+            min_d = d
+    return min_d
+
+
+def _via_spans_layer(via: Via, layer: str, board: BoardData) -> bool:
+    if not via.start_layer or not via.end_layer:
+        return True
+    by_name = board.layer_by_name()
+    s_lyr = by_name.get(canonical_layer_name(via.start_layer))
+    e_lyr = by_name.get(canonical_layer_name(via.end_layer))
+    t_lyr = by_name.get(canonical_layer_name(layer))
+    if s_lyr is None or e_lyr is None or t_lyr is None:
+        return True
+    lo, hi = sorted((s_lyr.index, e_lyr.index))
+    return lo <= t_lyr.index <= hi
+
+
+def _prim_clearance(prim_a: Tuple[str, str, Any, Point], prim_b: Tuple[str, str, Any, Point]) -> float:
+    ka, _ida, ga, _ca = prim_a
+    kb, _idb, gb, _cb = prim_b
+
+    # Canonical ordering by kind: track < pad < via < pour
+    order = {"track": 0, "pad": 1, "via": 2, "pour": 3}
+    if order[ka] > order[kb]:
+        return _prim_clearance(prim_b, prim_a)
+
+    if ka == "track" and kb == "track":
+        ta, tb = ga, gb
+        d_cc = _seg_to_seg_dist((ta.sx, ta.sy), (ta.ex, ta.ey), (tb.sx, tb.sy), (tb.ex, tb.ey))
+        return max(0.0, d_cc - 0.5 * (ta.width + tb.width))
+
+    if ka == "track" and kb == "pad":
+        ta, poly = ga, gb
+        d = segment_to_polygon_distance((ta.sx, ta.sy), (ta.ex, ta.ey), poly)
+        return max(0.0, d - 0.5 * ta.width)
+
+    if ka == "track" and kb == "via":
+        ta, v = ga, gb
+        d = point_to_segment_distance(v.center, (ta.sx, ta.sy), (ta.ex, ta.ey))
+        return max(0.0, d - 0.5 * ta.width - 0.5 * v.diameter)
+
+    if ka == "track" and kb == "pour":
+        ta, pr = ga, gb
+        best = math.inf
+        a, b = (ta.sx, ta.sy), (ta.ex, ta.ey)
+        for ring in pr.polygons:
+            if segment_intersects_polygon(a, b, ring):
+                if not pr.voids:
+                    return 0.0
+                # Check if segment midpoint is strictly inside a void
+                mid = ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5)
+                if point_in_pour(mid, pr) or point_in_pour(a, pr) or point_in_pour(b, pr):
+                    return 0.0
+                for void in pr.voids:
+                    best = min(best, segment_to_polygon_edge_distance(a, b, void))
+            else:
+                best = min(best, segment_to_polygon_edge_distance(a, b, ring))
+        return max(0.0, best - 0.5 * ta.width)
+
+    if ka == "pad" and kb == "pad":
+        return _poly_to_poly_dist(ga, gb)
+
+    if ka == "pad" and kb == "via":
+        poly, v = ga, gb
+        if point_in_polygon(v.center, poly):
+            return 0.0
+        return max(0.0, point_to_polygon_edge_distance(v.center, poly) - 0.5 * v.diameter)
+
+    if ka == "pad" and kb == "pour":
+        poly, pr = ga, gb
+        best = math.inf
+        for ring in pr.polygons:
+            if _polygons_intersect(poly, ring):
+                if not pr.voids:
+                    return 0.0
+                if any(point_in_pour(pt, pr) for pt in poly):
+                    return 0.0
+                for void in pr.voids:
+                    for i in range(len(poly)):
+                        best = min(best, segment_to_polygon_edge_distance(poly[i], poly[(i + 1) % len(poly)], void))
+            else:
+                best = min(best, _poly_to_poly_dist(poly, ring))
+        return max(0.0, best)
+
+    if ka == "via" and kb == "via":
+        va, vb = ga, gb
+        return max(0.0, point_to_point_distance(va.center, vb.center) - 0.5 * (va.diameter + vb.diameter))
+
+    if ka == "via" and kb == "pour":
+        v, pr = ga, gb
+        best = math.inf
+        if point_in_pour(v.center, pr):
+            return 0.0
+        for ring in pr.polygons:
+            best = min(best, point_to_polygon_edge_distance(v.center, ring))
+        for void in pr.voids:
+            best = min(best, point_to_polygon_edge_distance(v.center, void))
+        return max(0.0, best - 0.5 * v.diameter)
+
+    if ka == "pour" and kb == "pour":
+        pra, prb = ga, gb
+        best = math.inf
+        for ra in pra.polygons:
+            for rb in prb.polygons:
+                best = min(best, _poly_to_poly_dist(ra, rb))
+        return max(0.0, best)
+
+    return math.inf
 
 
 def _check_isolation_barrier_and_hv_clearance(
@@ -307,31 +586,40 @@ def _check_isolation_barrier_and_hv_clearance(
                     )
                 )
 
-        # Check non-owner pads intruding into barrier
+        # Check non-owner pads intruding into barrier (full copper boundary, not center only)
         for pad in board.pads:
             if pad.comp and pad.comp in owner_refs:
                 continue
-            if not _layer_in_scope(pad.layer):
+            if not pad.is_through_hole and not _layer_in_scope(pad.layer):
                 continue
-            if point_in_polygon(pad.center, poly):
+            pad_poly = _pad_polygon(pad)
+            if _polygons_intersect(pad_poly, poly):
                 findings.append(
                     Finding(
                         check="isolation_barrier_and_hv_clearance",
                         severity="ERROR",
                         net=pad.net,
-                        layer=pad.layer,
-                        message=f"Pad {pad.id} ({pad.comp}/{pad.net}) intrudes into isolation barrier {bid}",
+                        layer="ALL" if pad.is_through_hole else pad.layer,
+                        message=f"Pad {pad.id} ({pad.comp}/{pad.net}) copper boundary intrudes into isolation barrier {bid}",
                         coords_mm=[[round(pad.x, 4), round(pad.y, 4)]],
                         details={"subcheck": "isolation_barrier_pad", "barrier_id": bid, "pad_id": pad.id},
                     )
                 )
 
-    # Check explicit HV clearance rules
+    # Check explicit HV clearance rules across all copper primitives (track, pad, via, pour)
     raw_hv = raw.get("hv_rules") or []
     if isinstance(raw_hv, list) and raw_hv:
-        tracks_by_layer: Dict[str, List[Track]] = defaultdict(list)
+        all_layers: Set[str] = set()
         for tr in board.tracks:
-            tracks_by_layer[tr.layer].append(tr)
+            all_layers.add(tr.layer)
+        for pad in board.pads:
+            all_layers.add(pad.layer)
+        for pr in board.pours:
+            all_layers.add(pr.layer)
+        for lyr in board.stackup:
+            all_layers.add(lyr.name)
+        if not all_layers and board.vias:
+            all_layers.add("Top")
 
         for r_idx, rule in enumerate(raw_hv):
             if not isinstance(rule, dict):
@@ -341,28 +629,57 @@ def _check_isolation_barrier_and_hv_clearance(
             min_clr = float(rule.get("min_clearance_mm") or 0.0)
             if not net_a or not net_b or min_clr <= 0:
                 continue
-            for lyr, l_tracks in sorted(tracks_by_layer.items()):
-                ta_list = [t for t in l_tracks if t.net == net_a]
-                tb_list = [t for t in l_tracks if t.net == net_b]
-                if not ta_list or not tb_list:
+            for lyr in sorted(all_layers):
+                prims_a: List[Tuple[str, str, Any, Point]] = []
+                prims_b: List[Tuple[str, str, Any, Point]] = []
+
+                for tr in board.tracks:
+                    if tr.layer != lyr:
+                        continue
+                    mid = ((tr.sx + tr.ex) * 0.5, (tr.sy + tr.ey) * 0.5)
+                    if tr.net == net_a:
+                        prims_a.append(("track", tr.id, tr, mid))
+                    elif tr.net == net_b:
+                        prims_b.append(("track", tr.id, tr, mid))
+
+                for pad in board.pads:
+                    if not pad.is_through_hole and pad.layer != lyr:
+                        continue
+                    if pad.net == net_a:
+                        prims_a.append(("pad", pad.id, _pad_polygon(pad), pad.center))
+                    elif pad.net == net_b:
+                        prims_b.append(("pad", pad.id, _pad_polygon(pad), pad.center))
+
+                for v in board.vias:
+                    if not _via_spans_layer(v, lyr, board):
+                        continue
+                    if v.net == net_a:
+                        prims_a.append(("via", v.id, v, v.center))
+                    elif v.net == net_b:
+                        prims_b.append(("via", v.id, v, v.center))
+
+                for pr in board.pours:
+                    if pr.layer != lyr or not pr.polygons:
+                        continue
+                    c_pt = pr.polygons[0][0]
+                    if pr.net == net_a:
+                        prims_a.append(("pour", pr.id, pr, c_pt))
+                    elif pr.net == net_b:
+                        prims_b.append(("pour", pr.id, pr, c_pt))
+
+                if not prims_a or not prims_b:
                     continue
+
                 worst_gap: Optional[float] = None
                 worst_pt: Optional[Point] = None
-                for ta in ta_list:
-                    for tb in tb_list:
-                        if segments_intersect((ta.sx, ta.sy), (ta.ex, ta.ey), (tb.sx, tb.sy), (tb.ex, tb.ey)):
-                            d_cc = 0.0
-                        else:
-                            d_cc = min(
-                                point_to_segment_distance((ta.sx, ta.sy), (tb.sx, tb.sy), (tb.ex, tb.ey)),
-                                point_to_segment_distance((ta.ex, ta.ey), (tb.sx, tb.sy), (tb.ex, tb.ey)),
-                                point_to_segment_distance((tb.sx, tb.sy), (ta.sx, ta.sy), (ta.ex, ta.ey)),
-                                point_to_segment_distance((tb.ex, tb.ey), (ta.sx, ta.sy), (ta.ex, ta.ey)),
-                            )
-                        gap = max(0.0, d_cc - 0.5 * (ta.width + tb.width))
+                worst_pair: Tuple[str, str] = ("", "")
+                for pa in prims_a:
+                    for pb in prims_b:
+                        gap = _prim_clearance(pa, pb)
                         if worst_gap is None or gap < worst_gap:
                             worst_gap = gap
-                            worst_pt = ((ta.sx + ta.ex) * 0.5, (ta.sy + ta.ey) * 0.5)
+                            worst_pt = pa[3]
+                            worst_pair = (f"{pa[0]}:{pa[1]}", f"{pb[0]}:{pb[1]}")
                 if worst_gap is not None and worst_gap + 1e-6 < min_clr:
                     findings.append(
                         Finding(
@@ -371,14 +688,16 @@ def _check_isolation_barrier_and_hv_clearance(
                             net=f"{net_a},{net_b}",
                             layer=lyr,
                             message=(
-                                f"HV clearance between {net_a} and {net_b} on {lyr} is {worst_gap:.3f} mm "
-                                f"(< required {min_clr:.3f} mm)"
+                                f"HV clearance between {net_a} ({worst_pair[0]}) and {net_b} ({worst_pair[1]}) "
+                                f"on {lyr} is {worst_gap:.3f} mm (< required {min_clr:.3f} mm)"
                             ),
                             coords_mm=[[round(worst_pt[0], 4), round(worst_pt[1], 4)]] if worst_pt else [],
                             details={
                                 "subcheck": "hv_clearance",
                                 "net_a": net_a,
                                 "net_b": net_b,
+                                "primitive_a": worst_pair[0],
+                                "primitive_b": worst_pair[1],
                                 "measured_gap_mm": round(worst_gap, 4),
                                 "min_clearance_mm": min_clr,
                             },
@@ -501,45 +820,65 @@ def _extract_panel_rotation_deg(raw: Dict[str, Any]) -> float:
 
 
 def _layer_has_spread_glass(raw: Dict[str, Any], layers_used: Set[str]) -> Optional[str]:
-    """Return matched spread/tight glass style string if all used layers are covered."""
+    """Return matched spread/tight glass style string if all used layers are covered.
+
+    Per-layer weave overrides in ``stackup`` take precedence over board-level
+    ``glass_style`` so a board-level spread-glass setting never blanket-exempts
+    a layer with an explicit non-spread glass style.
+    """
+    board_style: Optional[str] = None
     for container in (raw, raw.get("fabrication"), raw.get("board")):
         if isinstance(container, dict):
             for k in ("glass_style", "glassStyle", "weave_style", "weave"):
                 val = container.get(k)
-                if val and _SPREAD_GLASS_RE.search(str(val)):
-                    return str(val)
+                if val:
+                    board_style = str(val)
+                    break
+        if board_style is not None:
+            break
+
     raw_stackup = raw.get("stackup")
-    if not isinstance(raw_stackup, list) or not raw_stackup:
-        return None
-
-    # Build per-layer glass style map (including adjacent dielectric entries in stackup)
     layer_styles: Dict[str, str] = {}
-    for idx, entry in enumerate(raw_stackup):
-        if not isinstance(entry, dict):
-            continue
-        style_val = ""
-        for k in ("glass_style", "glassStyle", "weave_style", "weave", "prepreg_glass", "core_glass"):
-            if entry.get(k):
-                style_val = str(entry[k])
-                break
-        if not style_val:
-            continue
-        name = canonical_layer_name(str(entry.get("name") or entry.get("layer") or ""))
-        if name:
-            layer_styles[name] = style_val
-        # Also propagate from adjacent dielectric/plane layer to neighboring signal layers
-        for nb_idx in (idx - 1, idx + 1):
-            if 0 <= nb_idx < len(raw_stackup) and isinstance(raw_stackup[nb_idx], dict):
-                nb_name = canonical_layer_name(str(raw_stackup[nb_idx].get("name") or raw_stackup[nb_idx].get("layer") or ""))
-                if nb_name and nb_name not in layer_styles:
-                    layer_styles[nb_name] = style_val
+    if isinstance(raw_stackup, list) and raw_stackup:
+        total_layers = len(raw_stackup)
+        explicit_styles: List[Tuple[int, str]] = []
+        for idx, entry in enumerate(raw_stackup):
+            if not isinstance(entry, dict):
+                continue
+            style_val = ""
+            for k in ("glass_style", "glassStyle", "weave_style", "weave", "prepreg_glass", "core_glass"):
+                if entry.get(k):
+                    style_val = str(entry[k])
+                    break
+            if not style_val:
+                continue
+            explicit_styles.append((idx, style_val))
+            name = canonical_layer_name(str(entry.get("name") or entry.get("layer") or ""), total_layers=total_layers)
+            if name:
+                layer_styles[name] = style_val
 
-    if not layers_used or not layer_styles:
+        # Propagate from adjacent dielectric/plane layers only when neighbor lacks explicit override
+        for idx, style_val in explicit_styles:
+            for nb_idx in (idx - 1, idx + 1):
+                if 0 <= nb_idx < len(raw_stackup) and isinstance(raw_stackup[nb_idx], dict):
+                    nb_name = canonical_layer_name(
+                        str(raw_stackup[nb_idx].get("name") or raw_stackup[nb_idx].get("layer") or ""),
+                        total_layers=total_layers,
+                    )
+                    if nb_name and nb_name not in layer_styles:
+                        layer_styles[nb_name] = style_val
+
+    if not layers_used:
         return None
     matched_styles: List[str] = []
     for lyr in layers_used:
         canon = canonical_layer_name(lyr)
-        st = layer_styles.get(canon, "")
+        if canon in layer_styles:
+            st = layer_styles[canon]
+        elif board_style is not None:
+            st = board_style
+        else:
+            return None
         if not (st and _SPREAD_GLASS_RE.search(st)):
             return None
         matched_styles.append(st)

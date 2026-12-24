@@ -80,7 +80,13 @@ def adjacent_reference_layers(
                 break
             idx += direction
 
-    candidates.sort(key=lambda pair: (pair[1] if pair[1] is not None else math.inf, pair[0].index))
+    candidates.sort(
+        key=lambda pair: (
+            pair[1] if pair[1] is not None else math.inf,
+            abs(pair[0].index - sig.index),
+            pair[0].index,
+        )
+    )
     return candidates
 
 
@@ -901,7 +907,14 @@ def check_antipad_slot_crossing(
         adj = adjacent_reference_layers(track.layer, board)
         if not adj:
             continue
-        ref_layer = adj[0][0]
+        # Prefer the closest adjacent layer that has pours; fall back to closest reference layer
+        ref_layer: Optional[StackupLayer] = None
+        for lyr, _h in adj:
+            if _pours_on_layer(board, lyr.name):
+                ref_layer = lyr
+                break
+        if ref_layer is None:
+            ref_layer = adj[0][0]
         tracks_by_ref_layer.setdefault(ref_layer.name, []).append(track)
 
     by_name = board.layer_by_name()

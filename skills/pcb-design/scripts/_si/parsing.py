@@ -50,40 +50,45 @@ def _as_polygon(raw: Any, scale: float) -> Polygon:
 
 
 def _detect_unit_scale(raw: Dict[str, Any]) -> Tuple[str, float]:
-    units_raw = str(raw.get("units", "auto")).strip().lower()
-    if units_raw == "mm":
+    units_raw = str(raw.get("units", raw.get("unit", "auto"))).strip().lower()
+    if units_raw in ("mm", "millimeter", "millimeters"):
         return ("mm", 1.0)
-    if units_raw == "mil":
+    if units_raw in ("mil", "mils"):
         return ("mil", MIL_TO_MM)
+    if units_raw in ("in", "inch", "inches"):
+        return ("in", 25.4)
 
     # Auto-detect: if max absolute coordinate > 1000, assume mil
     max_coord = 0.0
 
     def _scan_num(v: Any) -> None:
         nonlocal max_coord
-        if isinstance(v, (int, float)) and math.isfinite(v):
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
             max_coord = max(max_coord, abs(float(v)))
+
+    def _scan_point(p: Any) -> None:
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            _scan_num(p[0])
+            _scan_num(p[1])
+        elif isinstance(p, dict):
+            _scan_num(p.get("x"))
+            _scan_num(p.get("y"))
 
     for key in ("tracks", "lines"):
         for item in raw.get(key) or []:
+            if not isinstance(item, dict):
+                continue
             for k in ("sx", "sy", "ex", "ey", "x1", "y1", "x2", "y2"):
                 _scan_num(item.get(k))
             for k in ("start", "end"):
-                p = item.get(k)
-                if isinstance(p, (list, tuple)) and len(p) >= 2:
-                    _scan_num(p[0])
-                    _scan_num(p[1])
-                elif isinstance(p, dict):
-                    _scan_num(p.get("x"))
-                    _scan_num(p.get("y"))
+                _scan_point(item.get(k))
 
-    for item in raw.get("vias") or []:
-        _scan_num(item.get("x"))
-        _scan_num(item.get("y"))
-
-    for item in raw.get("pads") or []:
-        _scan_num(item.get("x"))
-        _scan_num(item.get("y"))
+    for key in ("vias", "pads", "components", "footprints"):
+        for item in raw.get(key) or []:
+            if not isinstance(item, dict):
+                continue
+            _scan_num(item.get("x"))
+            _scan_num(item.get("y"))
 
     bo = raw.get("board_outline")
     if isinstance(bo, dict) and "bbox" in bo:
@@ -94,24 +99,83 @@ def _detect_unit_scale(raw: Dict[str, Any]) -> Tuple[str, float]:
             _scan_num(v)
     elif isinstance(bo, list):
         for p in bo:
-            if isinstance(p, (list, tuple)) and len(p) >= 2:
-                _scan_num(p[0])
-                _scan_num(p[1])
+            _scan_point(p)
 
     for key in ("pours", "planes"):
         for item in raw.get(key) or []:
+            if not isinstance(item, dict):
+                continue
             if "bbox" in item and isinstance(item["bbox"], (list, tuple)):
                 for v in item["bbox"]:
                     _scan_num(v)
             if "polygon" in item and isinstance(item["polygon"], list):
                 for p in item["polygon"]:
-                    if isinstance(p, (list, tuple)) and len(p) >= 2:
-                        _scan_num(p[0])
-                        _scan_num(p[1])
+                    _scan_point(p)
+            if "polygons" in item and isinstance(item["polygons"], list):
+                for ring in item["polygons"]:
+                    if isinstance(ring, list):
+                        for p in ring:
+                            _scan_point(p)
+            for void_key in ("voids", "holes"):
+                for raw_void in item.get(void_key) or []:
+                    if isinstance(raw_void, dict) and "bbox" in raw_void:
+                        for v in raw_void["bbox"]:
+                            _scan_num(v)
+                    elif isinstance(raw_void, list) and len(raw_void) == 4 and all(isinstance(v, (int, float)) for v in raw_void):
+                        for v in raw_void:
+                            _scan_num(v)
+                    elif isinstance(raw_void, list):
+                        for p in raw_void:
+                            _scan_point(p)
+
+    for key in ("cutouts", "slots"):
+        for item in raw.get(key) or []:
+            if isinstance(item, dict):
+                if "bbox" in item and isinstance(item["bbox"], (list, tuple)):
+                    for v in item["bbox"]:
+                        _scan_num(v)
+                elif "polygon" in item and isinstance(item["polygon"], list):
+                    for p in item["polygon"]:
+                        _scan_point(p)
+            elif isinstance(item, list) and len(item) == 4 and all(isinstance(v, (int, float)) for v in item):
+                for v in item:
+                    _scan_num(v)
+            elif isinstance(item, list):
+                for p in item:
+                    _scan_point(p)
 
     if max_coord > 1000.0:
         return ("auto->mil", MIL_TO_MM)
     return ("auto->mm", 1.0)
+
+
+def _estimate_copper_layer_count(raw: Dict[str, Any]) -> Optional[int]:
+    raw_stackup = raw.get("stackup")
+    if isinstance(raw_stackup, list) and raw_stackup:
+        return len(raw_stackup)
+    seen: Set[str] = set()
+    for key in ("tracks", "lines", "pads", "pours", "planes", "components", "footprints", "cutouts", "slots"):
+        for item in raw.get(key) or []:
+            if isinstance(item, dict) and item.get("layer"):
+                seen.add(str(item["layer"]).strip().lower())
+    for item in raw.get("vias") or []:
+        if not isinstance(item, dict):
+            continue
+        for k in ("start_layer", "end_layer"):
+            if item.get(k):
+                seen.add(str(item[k]).strip().lower())
+    if not seen:
+        return None
+    inner_tokens = (
+        "in1", "in1.cu", "inner1", "in2", "in2.cu", "inner2",
+        "in3", "in3.cu", "inner3", "in4", "in4.cu", "inner4",
+        "l3", "layer3", "l4", "layer4", "l5", "layer5", "l6", "layer6",
+    )
+    if any(s in inner_tokens for s in seen):
+        return None
+    if len(seen) <= 2:
+        return len(seen)
+    return None
 
 
 def _infer_stackup(raw: Dict[str, Any], pours: Sequence[Pour], tracks: Sequence[Track]) -> List[StackupLayer]:
@@ -151,7 +215,7 @@ def _infer_stackup(raw: Dict[str, Any], pours: Sequence[Pour], tracks: Sequence[
                     below_list[idx] = diff
 
         for idx, item in enumerate(raw_list):
-            name = canonical_layer_name(item.get("name", f"L{idx + 1}"))
+            name = canonical_layer_name(item.get("name", f"L{idx + 1}"), total_layers=n)
             ltype = str(item.get("type", "signal")).strip().lower()
             if ltype not in ("signal", "plane", "mixed"):
                 ltype = "plane" if ("plane" in ltype or "gnd" in ltype or "pwr" in ltype) else "signal"
@@ -197,6 +261,7 @@ def _infer_stackup(raw: Dict[str, Any], pours: Sequence[Pour], tracks: Sequence[
 
 def parse_board(raw: Dict[str, Any]) -> BoardData:
     units_input, scale = _detect_unit_scale(raw)
+    total_layers = _estimate_copper_layer_count(raw)
 
     # Tracks / lines
     tracks: List[Track] = []
@@ -222,7 +287,7 @@ def parse_board(raw: Dict[str, Any]) -> BoardData:
             Track(
                 id=str(item.get("id", f"T{idx}")),
                 net=str(item.get("net", "")),
-                layer=canonical_layer_name(str(item.get("layer", "Top"))),
+                layer=canonical_layer_name(str(item.get("layer", "Top")), total_layers=total_layers),
                 sx=sx,
                 sy=sy,
                 ex=ex,
@@ -267,8 +332,8 @@ def parse_board(raw: Dict[str, Any]) -> BoardData:
                 diameter=d_mm,
                 drill=hole_mm,
                 antipad_mm=antipad_mm,
-                start_layer=canonical_layer_name(start_l) if start_l else None,
-                end_layer=canonical_layer_name(end_l) if end_l else None,
+                start_layer=canonical_layer_name(start_l, total_layers=total_layers) if start_l else None,
+                end_layer=canonical_layer_name(end_l, total_layers=total_layers) if end_l else None,
             )
         )
 
@@ -289,7 +354,7 @@ def parse_board(raw: Dict[str, Any]) -> BoardData:
             Pad(
                 id=str(item.get("id", f"P{idx}")),
                 net=str(item.get("net", "")),
-                layer=canonical_layer_name(str(item.get("layer", "Top"))),
+                layer=canonical_layer_name(str(item.get("layer", "Top")), total_layers=total_layers),
                 x=float(item.get("x", 0.0)) * scale,
                 y=float(item.get("y", 0.0)) * scale,
                 width=float(w_raw) * scale,
@@ -303,8 +368,22 @@ def parse_board(raw: Dict[str, Any]) -> BoardData:
     diff_pairs: List[DiffPair] = []
     raw_dps = list(raw.get("diffPairs") or []) + list(raw.get("diff_pairs") or [])
     for idx, item in enumerate(raw_dps):
-        pos = item.get("pos") or item.get("pos_net") or ""
-        neg = item.get("neg") or item.get("neg_net") or ""
+        pos = (
+            item.get("pos")
+            or item.get("pos_net")
+            or item.get("posNet")
+            or item.get("positiveNet")
+            or item.get("p")
+            or ""
+        )
+        neg = (
+            item.get("neg")
+            or item.get("neg_net")
+            or item.get("negNet")
+            or item.get("negativeNet")
+            or item.get("n")
+            or ""
+        )
         diff_pairs.append(
             DiffPair(
                 name=str(item.get("name", f"DP{idx}")),
@@ -343,7 +422,7 @@ def parse_board(raw: Dict[str, Any]) -> BoardData:
                 Pour(
                     id=str(item.get("id", f"POUR{idx}")),
                     net=str(item.get("net", "")),
-                    layer=canonical_layer_name(str(item.get("layer", "In1.Cu"))),
+                    layer=canonical_layer_name(str(item.get("layer", "In1.Cu")), total_layers=total_layers),
                     polygons=polys,
                     voids=voids,
                 )
@@ -369,7 +448,7 @@ def parse_board(raw: Dict[str, Any]) -> BoardData:
     for idx, item in enumerate(raw_cutouts):
         layer_opt: Optional[str] = None
         if isinstance(item, dict):
-            layer_opt = canonical_layer_name(item["layer"]) if item.get("layer") else None
+            layer_opt = canonical_layer_name(item["layer"], total_layers=total_layers) if item.get("layer") else None
             if "bbox" in item:
                 poly = bbox_to_polygon([float(v) * scale for v in item["bbox"]])
             else:
@@ -407,7 +486,7 @@ def parse_board(raw: Dict[str, Any]) -> BoardData:
                 ref=ref,
                 x=float(item.get("x", 0.0)) * scale,
                 y=float(item.get("y", 0.0)) * scale,
-                layer=canonical_layer_name(str(item.get("layer", "Top"))),
+                layer=canonical_layer_name(str(item.get("layer", "Top")), total_layers=total_layers),
                 comp_type=str(item["type"]) if item.get("type") else None,
                 value=str(item["value"]) if item.get("value") else None,
                 nets=tuple(sorted(nets_set)),
@@ -476,8 +555,22 @@ def _P2load_board_from_dict(data: Dict[str, Any]) -> _P2BoardData:
     ]
     diff_pairs = [
         _P2DiffPair(
-            pos_net=str(dp["pos_net"]),
-            neg_net=str(dp["neg_net"]),
+            pos_net=str(
+                dp.get("pos_net")
+                or dp.get("pos")
+                or dp.get("posNet")
+                or dp.get("positiveNet")
+                or dp.get("p")
+                or ""
+            ),
+            neg_net=str(
+                dp.get("neg_net")
+                or dp.get("neg")
+                or dp.get("negNet")
+                or dp.get("negativeNet")
+                or dp.get("n")
+                or ""
+            ),
             name=str(dp.get("name", "")),
             interface=str(dp.get("interface", "")),
         )
