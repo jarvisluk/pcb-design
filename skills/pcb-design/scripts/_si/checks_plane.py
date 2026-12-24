@@ -1013,16 +1013,218 @@ def check_antipad_slot_crossing(
     return findings
 
 
+def _segment_to_segment_distance(a1: Point, a2: Point, b1: Point, b2: Point) -> float:
+    if segments_intersect(a1, a2, b1, b2):
+        return 0.0
+    return min(
+        point_to_segment_distance(a1, b1, b2),
+        point_to_segment_distance(a2, b1, b2),
+        point_to_segment_distance(b1, a1, a2),
+        point_to_segment_distance(b2, a1, a2),
+    )
+
+
+def check_via_antipad_grazing(
+    board: BoardData,
+    config: _P1Config = _P1Config(),
+) -> List[_P1Finding]:
+    """Detect HS/diff-pair traces grazing foreign non-GND signal via antipads.
+
+    Complements antipad_slot_crossing (which targets >= 3 inline vias) by flagging:
+      1. Merged 2-via peanut antipad grazing: pairs of foreign non-GND vias within
+         <= merged_antipad_pair_max_mm (default 1.05 mm) where a trace passes within
+         < merged_antipad_graze_mm (default 0.65 mm) -> WARN (kind="merged_2via_antipad").
+      2. Single foreign signal via antipad grazing: trace passes within
+         < antipad_graze_mm (default 0.48 mm) of a foreign non-GND via center:
+         < antipad_graze_error_mm (default 0.35 mm) -> ERROR, else WARN
+         (kind="single_via_antipad").
+    """
+    diff_nets = board.diff_net_set()
+    dp_members: Dict[str, Set[str]] = {}
+    for dp in board.diff_pairs:
+        group = {n.strip().upper() for n in (dp.pos_net, dp.neg_net) if n}
+        for n in group:
+            dp_members.setdefault(n, set()).update(group)
+
+    def _exempt_nets(net: str) -> Set[str]:
+        up = net.strip().upper()
+        out = {up}
+        if up in dp_members:
+            out.update(dp_members[up])
+        return out
+
+    # Pre-filter candidate non-GND vias
+    non_gnd_vias = [v for v in sorted(board.vias, key=lambda v: v.id) if not is_ground_net(v.net)]
+    if not non_gnd_vias:
+        return []
+
+    # Precompute close 2-via pairs (merged peanut antipads)
+    pair_max = config.merged_antipad_pair_max_mm
+    close_pairs: List[Tuple[Via, Via, float]] = []
+    for i in range(len(non_gnd_vias)):
+        va = non_gnd_vias[i]
+        for j in range(i + 1, len(non_gnd_vias)):
+            vb = non_gnd_vias[j]
+            d_pair = point_to_point_distance(va.center, vb.center)
+            if d_pair <= pair_max + EPS:
+                close_pairs.append((va, vb, d_pair))
+
+    graze_warn = config.antipad_graze_mm
+    graze_err = config.antipad_graze_error_mm
+    merged_warn = config.merged_antipad_graze_mm
+
+    best_single: Dict[Tuple[str, str], Tuple[float, Track, Via, Optional[str], str]] = {}
+    best_merged: Dict[Tuple[str, Tuple[str, str]], Tuple[float, Track, Via, Via, float, Optional[str], str]] = {}
+
+    for track in sorted(board.tracks, key=lambda t: (t.net, t.layer, t.id)):
+        tier = classify_net_speed_tier(
+            track.net,
+            net_speed_tiers=board.net_speed_tiers,
+            diff_nets=diff_nets,
+        )
+        if tier != NetSpeedTier.HIGH_SPEED:
+            continue
+
+        exempt = _exempt_nets(track.net)
+        adj = adjacent_reference_layers(track.layer, board)
+        ref_layer_name: Optional[str] = None
+        if adj:
+            for lyr, _h in adj:
+                if _pours_on_layer(board, lyr.name):
+                    ref_layer_name = lyr.name
+                    break
+            if ref_layer_name is None:
+                ref_layer_name = adj[0][0].name
+
+        tx_min = min(track.sx, track.ex)
+        tx_max = max(track.sx, track.ex)
+        ty_min = min(track.sy, track.ey)
+        ty_max = max(track.sy, track.ey)
+        net_key = track.net.strip().upper()
+
+        # 1. Single foreign non-GND signal via grazing
+        for via in non_gnd_vias:
+            if via.net.strip().upper() in exempt:
+                continue
+            if (
+                via.x < tx_min - graze_warn
+                or via.x > tx_max + graze_warn
+                or via.y < ty_min - graze_warn
+                or via.y > ty_max + graze_warn
+            ):
+                continue
+            if ref_layer_name is not None and not _via_passes_through_layer(via, ref_layer_name, board):
+                continue
+            d = point_to_segment_distance(via.center, track.start, track.end)
+            if d < graze_warn - EPS:
+                key = (net_key, via.id)
+                prev = best_single.get(key)
+                if prev is None or d < prev[0]:
+                    best_single[key] = (d, track, via, ref_layer_name, tier.value)
+
+        # 2. Merged 2-via peanut antipad grazing
+        for va, vb, pair_d in close_pairs:
+            if va.net.strip().upper() in exempt or vb.net.strip().upper() in exempt:
+                continue
+            if (
+                max(va.x, vb.x) < tx_min - merged_warn
+                or min(va.x, vb.x) > tx_max + merged_warn
+                or max(va.y, vb.y) < ty_min - merged_warn
+                or min(va.y, vb.y) > ty_max + merged_warn
+            ):
+                continue
+            if ref_layer_name is not None and not (
+                _via_passes_through_layer(va, ref_layer_name, board)
+                and _via_passes_through_layer(vb, ref_layer_name, board)
+            ):
+                continue
+            d = _segment_to_segment_distance(track.start, track.end, va.center, vb.center)
+            if d < merged_warn - EPS:
+                pair_ids = (va.id, vb.id) if va.id <= vb.id else (vb.id, va.id)
+                key = (net_key, pair_ids)
+                prev = best_merged.get(key)
+                if prev is None or d < prev[0]:
+                    best_merged[key] = (d, track, va, vb, pair_d, ref_layer_name, tier.value)
+
+    findings: List[_P1Finding] = []
+
+    for (_net_key, _pair_ids), (d, track, va, vb, pair_d, ref_layer_name, tier_val) in sorted(
+        best_merged.items(), key=lambda kv: (kv[1][0], kv[0][0], kv[0][1])
+    ):
+        mid: Point = ((va.x + vb.x) * 0.5, (va.y + vb.y) * 0.5)
+        layer_info = f" on {ref_layer_name}" if ref_layer_name else ""
+        findings.append(
+            _P1Finding(
+                rule="via_antipad_grazing",
+                severity="WARN",
+                net=track.net,
+                layer=track.layer,
+                location=mid,
+                message=(
+                    f"Track {track.id} ({track.net}) passes {d:.3f} mm from merged 2-via "
+                    f"antipad slot ({va.id} [{va.net}], {vb.id} [{vb.net}], spacing {pair_d:.3f} mm)"
+                    f"{layer_info} (threshold {merged_warn:.2f} mm)"
+                ),
+                details={
+                    "kind": "merged_2via_antipad",
+                    "track_id": track.id,
+                    "ref_layer": ref_layer_name,
+                    "via_ids": [va.id, vb.id],
+                    "via_nets": [va.net, vb.net],
+                    "via_pair_spacing_mm": round(pair_d, 4),
+                    "distance_mm": round(d, 4),
+                    "threshold_mm": round(merged_warn, 4),
+                    "speed_tier": tier_val,
+                },
+            )
+        )
+
+    for (_net_key, _via_id), (d, track, via, ref_layer_name, tier_val) in sorted(
+        best_single.items(), key=lambda kv: (kv[1][0], kv[0][0], kv[0][1])
+    ):
+        severity = "ERROR" if d < graze_err - EPS else "WARN"
+        thresh = graze_err if severity == "ERROR" else graze_warn
+        layer_info = f" on {ref_layer_name}" if ref_layer_name else ""
+        findings.append(
+            _P1Finding(
+                rule="via_antipad_grazing",
+                severity=severity,
+                net=track.net,
+                layer=track.layer,
+                location=via.center,
+                message=(
+                    f"Track {track.id} ({track.net}) passes {d:.3f} mm from foreign signal via "
+                    f"{via.id} ({via.net}){layer_info} (threshold {thresh:.2f} mm)"
+                ),
+                details={
+                    "kind": "single_via_antipad",
+                    "track_id": track.id,
+                    "ref_layer": ref_layer_name,
+                    "via_id": via.id,
+                    "via_net": via.net,
+                    "distance_mm": round(d, 4),
+                    "threshold_mm": round(thresh, 4),
+                    "warn_threshold_mm": round(graze_warn, 4),
+                    "error_threshold_mm": round(graze_err, 4),
+                    "speed_tier": tier_val,
+                },
+            )
+        )
+
+    return findings
+
+
 def run_si_part1_checks(
     board: BoardData,
     config: _P1Config = _P1Config(),
 ) -> List[_P1Finding]:
-    """Run all four SI Part 1 checks and return deterministically sorted findings."""
+    """Run all five SI Part 1 checks and return deterministically sorted findings."""
     findings: List[_P1Finding] = []
     findings.extend(check_reference_plane_split_crossing(board, config))
     findings.extend(check_ref_plane_transition_return(board, config))
     findings.extend(check_plane_edge_clearance(board, config))
     findings.extend(check_antipad_slot_crossing(board, config))
+    findings.extend(check_via_antipad_grazing(board, config))
 
     sev_rank = {"ERROR": 0, "WARN": 1, "INFO": 2}
     findings.sort(

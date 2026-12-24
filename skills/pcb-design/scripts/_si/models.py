@@ -251,6 +251,10 @@ class _P1Config:
     antipad_trace_proximity_mm: float = 0.15
     antipad_cluster_warn_count: int = 3
     antipad_cluster_error_count: int = 4
+    antipad_graze_mm: float = 0.48
+    antipad_graze_error_mm: float = 0.35
+    merged_antipad_pair_max_mm: float = 1.05
+    merged_antipad_graze_mm: float = 0.65
     report_info: bool = False
     twenty_h_mult: float = 20.0
     twenty_h_max_inset_mm: float = 1.0
@@ -646,6 +650,7 @@ ALL_CHECKS: Tuple[str, ...] = (
     "ref_plane_transition_return",
     "plane_edge_clearance",
     "antipad_slot_crossing",
+    "via_antipad_grazing",
     "inter_net_crosstalk_spacing",
     "via_stub_length",
     "diff_pair_local_skew",
@@ -695,6 +700,10 @@ class SIConfig:
     antipad_trace_proximity_mm: float = 0.15
     antipad_cluster_warn_count: int = 3
     antipad_cluster_error_count: int = 4
+    antipad_graze_mm: float = 0.48
+    antipad_graze_error_mm: float = 0.35
+    merged_antipad_pair_max_mm: float = 1.05
+    merged_antipad_graze_mm: float = 0.65
     twenty_h_mult: float = 20.0
     twenty_h_max_inset_mm: float = 1.0
 

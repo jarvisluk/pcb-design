@@ -17,6 +17,7 @@ from .checks_plane import (
     check_plane_edge_clearance,
     check_ref_plane_transition_return,
     check_reference_plane_split_crossing,
+    check_via_antipad_grazing,
     run_si_part1_checks,
 )
 from .checks_safety_weave import (
@@ -53,6 +54,10 @@ def _to_p1_config(cfg: SIConfig) -> _P1Config:
         antipad_trace_proximity_mm=cfg.antipad_trace_proximity_mm,
         antipad_cluster_warn_count=cfg.antipad_cluster_warn_count,
         antipad_cluster_error_count=cfg.antipad_cluster_error_count,
+        antipad_graze_mm=cfg.antipad_graze_mm,
+        antipad_graze_error_mm=cfg.antipad_graze_error_mm,
+        merged_antipad_pair_max_mm=cfg.merged_antipad_pair_max_mm,
+        merged_antipad_graze_mm=cfg.merged_antipad_graze_mm,
         report_info=cfg.report_info,
         twenty_h_mult=cfg.twenty_h_mult,
         twenty_h_max_inset_mm=cfg.twenty_h_max_inset_mm,
@@ -155,6 +160,8 @@ def run_audit(raw: Dict[str, Any], config: Optional[SIConfig] = None) -> Dict[st
         findings.extend(_convert_p1_finding(f) for f in check_plane_edge_clearance(board1, p1_cfg))
     if "antipad_slot_crossing" in enabled:
         findings.extend(_convert_p1_finding(f) for f in check_antipad_slot_crossing(board1, p1_cfg))
+    if "via_antipad_grazing" in enabled:
+        findings.extend(_convert_p1_finding(f) for f in check_via_antipad_grazing(board1, p1_cfg))
 
     p2_checks = [c for c in ("inter_net_crosstalk_spacing", "via_stub_length", "diff_pair_local_skew") if c in enabled]
     if p2_checks:
@@ -288,7 +295,7 @@ def format_text_report(
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Zero-dependency, EDA-agnostic PCB SI & return-path audit gate (11 checks)."
+        description="Zero-dependency, EDA-agnostic PCB SI & return-path audit gate (12 checks)."
     )
     p.add_argument("input_json", help="Path to exported PCB geometry JSON file (or '-' for stdin).")
     p.add_argument("--json", action="store_true", help="Print full JSON report to stdout.")
@@ -301,6 +308,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--local-skew-max-mm", type=float, default=None, help="Override diff_pair_local_skew threshold (mm).")
     p.add_argument("--edge-clearance-mm", type=float, default=0.5, help="Minimum plane/board edge clearance floor (mm).")
     p.add_argument("--min-parallel-len-mm", type=float, default=3.0, help="Minimum parallel overlap length for crosstalk (mm).")
+    p.add_argument("--antipad-graze-mm", type=float, default=0.48, help="Single foreign signal via antipad grazing WARN threshold (mm).")
+    p.add_argument("--merged-antipad-graze-mm", type=float, default=0.65, help="Merged 2-via peanut antipad grazing WARN threshold (mm).")
     _audit_output.add_output_filter_args(p)
     return p
 
@@ -326,6 +335,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         local_skew_max_mm=args.local_skew_max_mm,
         edge_clearance_mm=args.edge_clearance_mm,
         min_parallel_len_mm=args.min_parallel_len_mm,
+        antipad_graze_mm=args.antipad_graze_mm,
+        merged_antipad_graze_mm=args.merged_antipad_graze_mm,
     )
     report = run_audit(raw, cfg)
     if args.out_json:

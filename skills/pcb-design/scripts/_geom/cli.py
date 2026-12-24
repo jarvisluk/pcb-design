@@ -15,7 +15,10 @@ import _audit_output
 from .checks_diff_pair import (
     check_diff_pair_length_limit,
     check_diff_pair_skew,
+    check_diff_pair_via_inline_orientation,
     check_diff_pairs,
+    check_high_speed_short_via_bridge,
+    check_meander_in_via_crossing_zone,
 )
 from .checks_mechanical import check_mounting_hole_screw_head_clearance
 from .checks_placement import (
@@ -199,6 +202,20 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
                 segments_by_net, pours, pads_by_net, vias_by_net, cfg
             )
         )
+    if "high_speed_short_via_bridge" in enabled:
+        findings.extend(
+            check_high_speed_short_via_bridge(segments_by_net, vias_by_net, diff_pairs, cfg)
+        )
+    if "diff_pair_via_inline_orientation" in enabled:
+        findings.extend(
+            check_diff_pair_via_inline_orientation(segments_by_net, vias_by_net, diff_pairs, cfg)
+        )
+    if "meander_in_via_crossing_zone" in enabled:
+        findings.extend(
+            check_meander_in_via_crossing_zone(
+                segments_by_net, pads_by_net, vias_by_net, diff_pairs, cfg
+            )
+        )
 
     findings = _apply_manifest_exemptions(findings, cfg)
 
@@ -325,6 +342,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--staircase-density-median-mm", type=float, default=0.635, help="Max median segment length for fragmented_chain density hit (default 0.635 mm / 25 mil)")
     p.add_argument("--diff-skew-max-mm", type=float, default=None, help="Override max diff-pair P/N length skew in mm")
     p.add_argument("--diff-length-max-mm", type=float, default=None, help="Override max diff-pair leg length in mm")
+    p.add_argument("--hs-bridge-max-len-mm", type=float, default=8.0, help="Max minor-layer bridge length for high_speed_short_via_bridge check (default 8.0 mm)")
+    p.add_argument("--inline-via-angle-deg", type=float, default=35.0, help="Min acute angle between inter-via vector and adjacent trace for diff_pair_via_inline_orientation (default 35.0 deg)")
+    p.add_argument("--meander-via-clearance-mm", type=float, default=0.70, help="Min clearance from diff-pair length-tuning meander to foreign non-GND signal via center (default 0.70 mm)")
     p.add_argument("--via-pad-clearance-mm", type=float, default=0.15, help="Min ordinary via copper-to-pad clearance in mm (default 0.15 mm)")
     p.add_argument("--min-via-drill-mm", type=float, default=0.15, help="Min via finished drill in mm (default 0.15 mm)")
     p.add_argument("--min-via-pad-mm", type=float, default=0.25, help="Min via outer pad diameter in mm (default 0.25 mm)")
@@ -582,6 +602,9 @@ def main(argv: list[str] | None = None) -> int:
         staircase_density_median_mm=args.staircase_density_median_mm,
         diff_skew_max_mm=args.diff_skew_max_mm,
         diff_length_max_mm=args.diff_length_max_mm,
+        hs_bridge_max_len_mm=args.hs_bridge_max_len_mm,
+        inline_via_angle_deg=args.inline_via_angle_deg,
+        meander_via_clearance_mm=args.meander_via_clearance_mm,
         via_pad_clearance_mm=args.via_pad_clearance_mm,
         min_via_drill_mm=args.min_via_drill_mm,
         min_via_pad_mm=args.min_via_pad_mm,

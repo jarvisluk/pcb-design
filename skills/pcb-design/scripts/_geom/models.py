@@ -44,6 +44,9 @@ ALL_CHECKS = (
     "connector_mating_access",
     "th_opposite_side_clearance",
     "tall_component_rework_clearance",
+    "high_speed_short_via_bridge",
+    "diff_pair_via_inline_orientation",
+    "meander_in_via_crossing_zone",
 )
 
 
@@ -63,6 +66,9 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "diff_pair_skew",
         "diff_pair_length_limit",
         "narrow_serpentine",
+        "high_speed_short_via_bridge",
+        "diff_pair_via_inline_orientation",
+        "meander_in_via_crossing_zone",
     ),
     "via": (
         "close_redundant_via",
@@ -73,6 +79,8 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "power_plane_via_transition",
         "via_pad_clearance",
         "via_dfm_limits",
+        "high_speed_short_via_bridge",
+        "diff_pair_via_inline_orientation",
     ),
     "dfm": (
         "via_dfm_limits",
@@ -448,6 +456,9 @@ class CheckConfig:
     staircase_density_median_mm: float = 0.635  # 25 mil
     diff_skew_max_mm: float | None = None
     diff_length_max_mm: float | None = None
+    hs_bridge_max_len_mm: float = 8.0
+    inline_via_angle_deg: float = 35.0
+    meander_via_clearance_mm: float = 0.70
     via_pad_clearance_mm: float = 0.15
     min_via_drill_mm: float = 0.15
     min_via_pad_mm: float = 0.25
