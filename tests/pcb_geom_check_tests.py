@@ -2898,6 +2898,26 @@ class PlacementAndMechanicalHardGateTests(unittest.TestCase):
         self.assertEqual(r["summary"]["by_check"]["agnd_pgnd_single_point_tie"]["WARN"], 1)
 
 
+    def test_thermal_pad_excludes_passive_capacitors_and_resistors(self):
+        board = {
+            "units": "mm",
+            "components": [
+                {"ref": "C4", "x": 10, "y": 10, "layer": "Top"},
+                {"ref": "R1", "x": 20, "y": 10, "layer": "Top"},
+                {"ref": "U1", "x": 30, "y": 10, "layer": "Top"},
+            ],
+            "pads": [
+                {"id": "c4_1", "comp": "C4", "num": "1", "net": "GND", "layer": "Top", "x": 9, "y": 10, "w": 1.6, "h": 1.8},
+                {"id": "r1_1", "comp": "R1", "num": "1", "net": "GND", "layer": "Top", "x": 19, "y": 10, "w": 1.6, "h": 1.8},
+                {"id": "u1_ep", "comp": "U1", "num": "EP", "net": "GND", "layer": "Top", "x": 30, "y": 10, "w": 3.0, "h": 3.0},
+            ],
+            "vias": [],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("thermal_via_array_density", "qfn_thermal_via_pitch_and_tenting")))
+        fs = r["findings"]
+        self.assertEqual(len(fs), 1)
+        self.assertIn("U1.EP", fs[0]["message"])
+
 import math  # noqa: E402
 
 

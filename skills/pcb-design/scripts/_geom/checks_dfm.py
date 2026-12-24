@@ -143,8 +143,12 @@ def _is_exposed_thermal_pad(
         return False
     if p.thermal is True:
         return True
-    if p.comp and _MECH_REF_RE.match(p.comp.strip()):
-        return False
+    if p.comp:
+        ref_s = p.comp.strip()
+        if _MECH_REF_RE.match(ref_s):
+            return False
+        if re.match(r"^(?:C|R|L|FB|F|D|LED|TVS|ESD|J|P|CN|CON|SW|BTN|Y|X|TP)\d+$", ref_s, re.IGNORECASE):
+            return False
     comp = comp_by_ref.get(p.comp)
     if comp is not None:
         if comp.comp_type and _MECH_TYPE_RE.search(comp.comp_type):

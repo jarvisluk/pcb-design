@@ -1388,8 +1388,64 @@ def normalize_sch_payload(
     raw_sch = _unwrap_envelope(raw_sch)
     manifest = _unwrap_envelope(rules_manifest) if isinstance(rules_manifest, dict) else {}
 
+    # Parse EasyEDA Pro v2.0.0 netlist (string or dict with components.*.pinInfoMap)
+    raw_nl = raw_sch.get("netlist")
+    if isinstance(raw_nl, str):
+        try:
+            raw_nl = json.loads(raw_nl)
+        except Exception:
+            raw_nl = None
+    des_pin_to_net: dict[tuple[str, str], str] = {}
+    netlist: dict[str, list[str]] = {}
+    netlist_seen: dict[str, set[str]] = {}
+
+    def _add_nl(net_name: str, token: str) -> None:
+        if not net_name or not token:
+            return
+        seen = netlist_seen.setdefault(net_name, set())
+        if token not in seen:
+            seen.add(token)
+            netlist.setdefault(net_name, []).append(token)
+
+    if isinstance(raw_nl, dict):
+        nl_comps = raw_nl.get("components")
+        if isinstance(nl_comps, dict):
+            for cinfo in nl_comps.values():
+                if not isinstance(cinfo, dict):
+                    continue
+                props = cinfo.get("props") if isinstance(cinfo.get("props"), dict) else {}
+                des = str(
+                    props.get("Designator") or props.get("designator")
+                    or cinfo.get("designator") or cinfo.get("ref") or ""
+                ).strip()
+                pmap = cinfo.get("pinInfoMap")
+                if des and isinstance(pmap, dict):
+                    for pnum, pinfo in pmap.items():
+                        if not isinstance(pinfo, dict):
+                            continue
+                        pnet = str(pinfo.get("net") or "").strip()
+                        pnum_s = str(pinfo.get("number") or pnum or "").strip()
+                        if pnet:
+                            des_pin_to_net[(des, pnum_s)] = pnet
+                            _add_nl(pnet, f"{des}.{pnum_s}" if pnum_s else des)
+        else:
+            # Flat {net_name: [...]} netlist dict
+            for net_name, members in raw_nl.items():
+                if not isinstance(members, list):
+                    continue
+                for m in members:
+                    if isinstance(m, str):
+                        _add_nl(str(net_name).strip(), m.strip())
+                    elif isinstance(m, dict):
+                        des = str(m.get("ref") or m.get("comp") or m.get("designator") or "").strip()
+                        pnum_s = str(m.get("pin") or m.get("num") or "").strip()
+                        if des:
+                            if pnum_s:
+                                des_pin_to_net[(des, pnum_s)] = str(net_name).strip()
+                            _add_nl(str(net_name).strip(), f"{des}.{pnum_s}" if pnum_s else des)
+
     sch_components: list[dict[str, Any]] = []
-    for raw_c in raw_sch.get("sch_components") or []:
+    for raw_c in raw_sch.get("sch_components") or raw_sch.get("components") or []:
         if not isinstance(raw_c, dict):
             continue
         c_out = dict(raw_c)
@@ -1397,11 +1453,18 @@ def normalize_sch_payload(
         sch_components.append(c_out)
 
     sch_pins: list[dict[str, Any]] = []
-    netlist: dict[str, list[str]] = {}
-    for raw_pin in raw_sch.get("sch_pins") or []:
+    for raw_pin in raw_sch.get("sch_pins") or raw_sch.get("pins") or []:
         if not isinstance(raw_pin, dict):
             continue
         pin_out = dict(raw_pin)
+        comp = str(pin_out.get("comp") or pin_out.get("designator") or pin_out.get("ref") or "").strip()
+        num = str(pin_out.get("num") or pin_out.get("pinNumber") or pin_out.get("pin") or pin_out.get("number") or "").strip()
+        if comp and not pin_out.get("comp"):
+            pin_out["comp"] = comp
+        if num and not pin_out.get("num"):
+            pin_out["num"] = num
+        if not str(pin_out.get("net") or "").strip() and (comp, num) in des_pin_to_net:
+            pin_out["net"] = des_pin_to_net[(comp, num)]
         pin_type = _normalize_pin_type(raw_pin)
         if pin_type is not None:
             pin_out["pin_type"] = pin_type
@@ -1414,10 +1477,8 @@ def normalize_sch_payload(
         sch_pins.append(pin_out)
 
         net = str(pin_out.get("net") or "").strip()
-        comp = str(pin_out.get("comp") or "").strip()
-        num = str(pin_out.get("num") or "").strip()
         if net and comp:
-            netlist.setdefault(net, []).append(f"{comp}.{num}" if num else comp)
+            _add_nl(net, f"{comp}.{num}" if num else comp)
 
     result: dict[str, Any] = {
         "source": {"eda": "easyeda-pro"},

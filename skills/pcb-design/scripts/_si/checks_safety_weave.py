@@ -133,6 +133,7 @@ def _check_esd_tvs_path_via_and_stub(
         net_vias = vias_by_net.get(net, [])
         net_tracks = tracks_by_net.get(net, [])
 
+        seen_via_between: Set[Tuple[str, str, str]] = set()
         # Pair each connector pad with its closest TVS pad on this net
         for cp in c_pads:
             tp = min(t_pads, key=lambda p: point_to_point_distance(cp.center, p.center))
@@ -148,6 +149,10 @@ def _check_esd_tvs_path_via_and_stub(
                 if 0.05 <= t_proj <= 0.95:
                     perp = point_to_segment_distance(v.center, cp.center, tp.center)
                     if perp <= max(1.5, dist_ct * 0.35):
+                        vkey = (v.id, cp.comp, tp.comp)
+                        if vkey in seen_via_between:
+                            continue
+                        seen_via_between.add(vkey)
                         findings.append(
                             Finding(
                                 check="esd_tvs_path_via_and_stub",
@@ -406,6 +411,7 @@ def _check_esd_tvs_path_via_and_stub(
     # (d) TVS GND pad return via count & conductive_epoxy VIP check
     is_multilayer = len(board.stackup) >= 2 or len(board.pours) > 0
     gnd_vias = [v for v in board.vias if is_ground_net(v.net)]
+    seen_tvs_gnd_missing: Set[str] = set()
     for tvs_ref in sorted(tvs_refs):
         tvs_gnd_pads = [p for p in board.pads if p.comp == tvs_ref and is_ground_net(p.net)]
         for gp in tvs_gnd_pads:
@@ -414,6 +420,9 @@ def _check_esd_tvs_path_via_and_stub(
                 if point_to_point_distance(gp.center, v.center) <= 2.0 + EPS
             ]
             if is_multilayer and len(near_vias) == 0:
+                if tvs_ref in seen_tvs_gnd_missing:
+                    continue
+                seen_tvs_gnd_missing.add(tvs_ref)
                 findings.append(
                     Finding(
                         check="esd_tvs_path_via_and_stub",

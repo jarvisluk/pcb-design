@@ -1050,5 +1050,36 @@ class PcbSiCheckTests(unittest.TestCase):
         self.assertEqual(kelv_f[0]["details"]["subcheck"], "kelvin_near_inductor")
 
 
+    def test_esd_tvs_dedup_multipin_connector_and_tvs_gnd(self):
+        board = {
+            "units": "mm",
+            "stackup": [
+                {"name": "Top", "type": "signal", "thickness_mm": 0.035},
+                {"name": "In1.Cu", "type": "plane", "net": "GND", "thickness_mm": 0.0175, "dielectric_mm": 0.2},
+            ],
+            "components": [
+                {"ref": "J1", "x": 0, "y": 0, "layer": "Top"},
+                {"ref": "ESD1", "x": 6, "y": 0, "layer": "Top"},
+            ],
+            "pads": [
+                # Dual USB-C DP pins A6 & B6 on same net
+                {"id": "j1_a6", "comp": "J1", "num": "A6", "net": "DN1_DP", "layer": "Top", "x": 0, "y": -0.25, "w": 0.4, "h": 0.8},
+                {"id": "j1_b6", "comp": "J1", "num": "B6", "net": "DN1_DP", "layer": "Top", "x": 0, "y": 0.25, "w": 0.4, "h": 0.8},
+                {"id": "esd1_1", "comp": "ESD1", "num": "1", "net": "DN1_DP", "layer": "Top", "x": 6, "y": 0, "w": 0.4, "h": 0.4},
+                # Dual GND pins on TVS array with 0 nearby GND vias
+                {"id": "esd1_3", "comp": "ESD1", "num": "3", "net": "GND", "layer": "Top", "x": 6, "y": -1.0, "w": 0.4, "h": 0.4},
+                {"id": "esd1_8", "comp": "ESD1", "num": "8", "net": "GND", "layer": "Top", "x": 6, "y": 1.0, "w": 0.4, "h": 0.4},
+            ],
+            "vias": [
+                {"id": "v_mid", "net": "DN1_DP", "x": 3.0, "y": 0.0, "d": 0.45, "hole": 0.2},
+            ],
+            "tracks": [],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("esd_tvs_path_via_and_stub",)))
+        vbt = [f for f in r["findings"] if f["details"].get("subcheck") == "via_between_connector_and_tvs"]
+        gnd_m = [f for f in r["findings"] if f["details"].get("subcheck") == "tvs_gnd_via_missing"]
+        self.assertEqual(len(vbt), 1)
+        self.assertEqual(len(gnd_m), 1)
+
 if __name__ == "__main__":
     unittest.main()

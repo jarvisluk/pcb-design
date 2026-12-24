@@ -1097,5 +1097,43 @@ class EasyEdaProAdapterTests(unittest.TestCase):
             self.assertEqual(loaded_sch["i2c_internal_pullup_nets"], ["I2C_INT"])
 
 
+    def test_normalize_sch_v2_pininfomap_netlist_string(self):
+        v2_nl = json.dumps({
+            "version": "2.0.0",
+            "components": {
+                "gge1": {
+                    "props": {"Designator": "U1"},
+                    "pinInfoMap": {
+                        "1": {"number": "1", "net": "+3V3"},
+                        "2": {"number": "2", "net": "GND"},
+                    },
+                },
+                "gge2": {
+                    "props": {"Designator": "C1"},
+                    "pinInfoMap": {
+                        "1": {"number": "1", "net": "+3V3"},
+                        "2": {"number": "2", "net": "GND"},
+                    },
+                },
+            },
+        })
+        raw = {
+            "components": [{"designator": "U1"}, {"designator": "C1"}],
+            "pins": [
+                {"designator": "U1", "pinNumber": "1", "pinType": "power_in"},
+                {"designator": "U1", "pinNumber": "2", "pinType": "power_in"},
+                {"designator": "C1", "pinNumber": "1", "pinType": "passive"},
+            ],
+            "netlist": v2_nl,
+        }
+        out = normalize_sch_payload(raw)
+        self.assertEqual(len(out["sch_components"]), 2)
+        self.assertEqual(len(out["sch_pins"]), 3)
+        self.assertEqual(out["sch_pins"][0]["net"], "+3V3")
+        self.assertEqual(out["sch_pins"][0]["comp"], "U1")
+        self.assertIn("U1.1", out["netlist"]["+3V3"])
+        self.assertIn("C1.1", out["netlist"]["+3V3"])
+        self.assertIn("U1.2", out["netlist"]["GND"])
+
 if __name__ == "__main__":
     unittest.main()

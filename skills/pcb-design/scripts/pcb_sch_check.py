@@ -620,12 +620,22 @@ def _is_exempt_net_pair(n1: str, n2: str) -> bool:
         return True
     u1, u2 = n1.strip().upper(), n2.strip().upper()
     if len(u1) == len(u2):
-        diffs = [(c1, c2) for c1, c2 in zip(u1, u2) if c1 != c2]
+        diffs = [(idx, c1, c2) for idx, (c1, c2) in enumerate(zip(u1, u2)) if c1 != c2]
         if len(diffs) == 1:
-            c1, c2 = diffs[0]
+            idx, c1, c2 = diffs[0]
             if c1.isdigit() and c2.isdigit():
                 return True
             if {c1, c2} in ({"P", "N"}, {"P", "M"}, {"+", "-"}):
+                return True
+            # Complementary RX/TX signal pairs (e.g. DN1_RX1P vs DN1_TX1P, SSRX vs SSTX)
+            if {c1, c2} == {"R", "T"} and idx + 1 < len(u1) and u1[idx + 1] == "X":
+                return True
+            # Complementary anode/cathode token pairs (e.g. DN1_LED_A vs DN1_LED_K)
+            if (
+                {c1, c2} == {"A", "K"}
+                and (idx == 0 or u1[idx - 1] in "_-.")
+                and (idx == len(u1) - 1 or u1[idx + 1] in "_-.")
+            ):
                 return True
     return False
 

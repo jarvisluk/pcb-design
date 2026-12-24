@@ -798,5 +798,23 @@ class PcbSchCheckTests(unittest.TestCase):
             self.assertEqual(report["summary"]["by_check"]["sch_erc_floating_and_single_pin"]["ERROR"], 1)
 
 
+    def test_net_typo_whitelist_rx_tx_and_anode_cathode(self):
+        design = {
+            "sch_components": [{"ref": "U1", "value": "HUB"}],
+            "sch_pins": [],
+            "netlist": {
+                "DN1_RX1P": ["U1.1", "J1.A11"],
+                "DN1_TX1P": ["U1.2", "J1.A2"],
+                "DN1_LED_A": ["D1.1", "R1.2"],
+                "DN1_LED_K": ["D1.2", "Q1.3"],
+                "VBUS_SENSE": ["U1.3", "R2.1"],
+                "VBUS_SENSA": ["U1.4", "R3.1"],
+            },
+        }
+        report = sc.run_audit(design, sc.CheckConfig(enabled_checks=("sch_power_rail_conflict_and_net_typo",)))
+        typos = [f for f in report["findings"] if f["details"].get("kind") == "net_name_typo"]
+        self.assertEqual(len(typos), 1)
+        self.assertIn("VBUS_SENSA", typos[0]["message"])
+
 if __name__ == "__main__":
     unittest.main()
