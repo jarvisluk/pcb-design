@@ -17,6 +17,16 @@
   [stackup-planning.md](stackup-planning.md) before applying these local
   electrical and assembly priorities.
 - Mechanical constraints override cosmetic alignment.
+- **Align component orientation to pin-to-pin signal flow before routing**:
+  Whenever two devices share multi-pin or 1-to-1 connections (such as a USB-C
+  receptacle to an ESD array, MUX, PD controller, or Hub IC; an MCU to memory,
+  sensors, or interface headers; or a PMIC to its inductor and load rails),
+  inspect the exact pinout order first and rotate (`0°/90°/180°/270°`) or
+  reposition each IC and passive so corresponding pins face each other in
+  direct, parallel ratsnest/flylines. Resolve pin-order inversions and bus
+  crossovers at the placement stage (including opposite-side mirroring when
+  appropriate) instead of routing detours or extra layer-swapping vias around a
+  misoriented chip.
 - Place by mechanical and electrical function, not package identity. Do not
   attract otherwise unrelated parts because they share a footprint. After
   ordinary passives are already co-located by a functional block, package
