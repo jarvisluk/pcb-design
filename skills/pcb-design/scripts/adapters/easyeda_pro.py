@@ -18,11 +18,34 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
 MIL_TO_MM = 0.0254
+MM_TO_MIL = 1.0 / MIL_TO_MM
+DEFAULT_BRIDGE_PORTS: tuple[int, ...] = tuple(range(49620, 49630))
+
+_MODEL3D_H_RE = re.compile(r"(?:^|[_-])H(\d+(?:\.\d+)?)\b", re.IGNORECASE)
+_PKG_LW_RE = re.compile(r"(?:^|[_-])L(\d+(?:\.\d+)?)[_-]W(\d+(?:\.\d+)?)\b", re.IGNORECASE)
+_IMPERIAL_BODY_MM: dict[str, tuple[float, float]] = {
+    "0201": (0.60, 0.30),
+    "0402": (1.00, 0.50),
+    "0603": (1.60, 0.80),
+    "0805": (2.00, 1.25),
+    "1206": (3.20, 1.60),
+    "1210": (3.20, 2.50),
+    "1812": (4.50, 3.20),
+    "2010": (5.00, 2.50),
+    "2512": (6.30, 3.20),
+}
+_IMPERIAL_PKG_RE = re.compile(
+    r"^(?:R|C|L|LED|FB|D|F|RN|CN)[_-]?(0201|0402|0603|0805|1206|1210|1812|2010|2512)(?:$|[_-])",
+    re.IGNORECASE,
+)
 
 EASYEDA_LAYER_MAP: dict[int, str] = {
     1: "Top",
@@ -351,7 +374,114 @@ def _extract_height_mm(raw_comp: dict[str, Any], units: str) -> float | None:
                 val = _to_float(attrs.get(key), -1.0)
                 if val >= 0.0:
                     return round(val, 4)
+    for key in ("model3d_name", "model3dTitle", "model3dName"):
+        val_s = str(raw_comp.get(key) or "").strip()
+        if val_s:
+            m = _MODEL3D_H_RE.search(val_s)
+            if m:
+                return round(float(m.group(1)), 4)
+    other = raw_comp.get("otherProperty") or raw_comp.get("other_property")
+    if isinstance(other, dict):
+        m3t = str(other.get("3D Model Title") or "").strip()
+        if m3t:
+            m = _MODEL3D_H_RE.search(m3t)
+            if m:
+                return round(float(m.group(1)), 4)
     return None
+
+
+def _bbox_union(a: list[float] | None, b: list[float] | None) -> list[float] | None:
+    if a is None:
+        return list(b) if b is not None else None
+    if b is None:
+        return list(a)
+    return [
+        round(min(a[0], b[0]), 4),
+        round(min(a[1], b[1]), 4),
+        round(max(a[2], b[2]), 4),
+        round(max(a[3], b[3]), 4),
+    ]
+
+
+def _parse_model3d_transform_bbox(
+    raw_comp: dict[str, Any],
+    cx: float,
+    cy: float,
+    rot_deg: float,
+    layer_name: str,
+    units: str,
+) -> list[float] | None:
+    """Derive board-space physical body bbox from EasyEDA Pro '3D Model Transform'.
+
+    Format (mil, deg): dimX, dimY, z, rotZ, rotX, rotY, offX, offY, offZ.
+    """
+    tr_raw = raw_comp.get("model3d_transform") or raw_comp.get("model3dTransform")
+    if not tr_raw:
+        other = raw_comp.get("otherProperty") or raw_comp.get("other_property")
+        if isinstance(other, dict):
+            tr_raw = other.get("3D Model Transform")
+    if not tr_raw:
+        return None
+    if isinstance(tr_raw, str):
+        parts = [p.strip() for p in tr_raw.split(",") if p.strip() != ""]
+        vals = [_to_float(p, float("nan")) for p in parts]
+    elif isinstance(tr_raw, (list, tuple)):
+        vals = [_to_float(p, float("nan")) for p in tr_raw]
+    else:
+        return None
+    if len(vals) < 2 or not (math.isfinite(vals[0]) and math.isfinite(vals[1])):
+        return None
+    dim_x_mil, dim_y_mil = abs(vals[0]), abs(vals[1])
+    if dim_x_mil <= 0.0 or dim_y_mil <= 0.0:
+        return None
+    rot_z = vals[3] if len(vals) > 3 and math.isfinite(vals[3]) else 0.0
+    off_x_mil = vals[6] if len(vals) > 6 and math.isfinite(vals[6]) else 0.0
+    off_y_mil = vals[7] if len(vals) > 7 and math.isfinite(vals[7]) else 0.0
+
+    # First apply 3D model's own Z-rotation in footprint-local coordinates
+    lhx, lhy = _rotated_pad_half_extents(dim_x_mil, dim_y_mil, rot_z)
+    local_w_mil, local_h_mil = 2.0 * lhx, 2.0 * lhy
+    # Then apply component placement rotation in board coordinates
+    hx_mil, hy_mil = _rotated_pad_half_extents(local_w_mil, local_h_mil, rot_deg)
+    hx = _scale_val(hx_mil, units)
+    hy = _scale_val(hy_mil, units)
+
+    # Rotate center offset by component rotation (mirror X on Bottom layer)
+    if layer_name == "Bottom":
+        off_x_mil = -off_x_mil
+    rad = math.radians(rot_deg)
+    dx_mil = off_x_mil * math.cos(rad) - off_y_mil * math.sin(rad)
+    dy_mil = off_x_mil * math.sin(rad) + off_y_mil * math.cos(rad)
+    bcx = cx + _scale_val(dx_mil, units)
+    bcy = cy + _scale_val(dy_mil, units)
+    return [round(bcx - hx, 4), round(bcy - hy, 4), round(bcx + hx, 4), round(bcy + hy, 4)]
+
+
+def _infer_package_body_bbox(
+    pkg: str,
+    cx: float,
+    cy: float,
+    rot_deg: float,
+    units: str,
+) -> list[float] | None:
+    """Fallback physical body bbox from standard footprint names (e.g., IND-SMD_L4.4-W4.2, C0603)."""
+    if not pkg:
+        return None
+    w_mm = h_mm = 0.0
+    m = _PKG_LW_RE.search(pkg)
+    if m:
+        w_mm = float(m.group(1))
+        h_mm = float(m.group(2))
+    else:
+        m_imp = _IMPERIAL_PKG_RE.match(pkg)
+        if m_imp:
+            w_mm, h_mm = _IMPERIAL_BODY_MM[m_imp.group(1)]
+    if w_mm <= 0.0 or h_mm <= 0.0:
+        return None
+    w_out = w_mm if units == "mm" else w_mm * MM_TO_MIL
+    h_out = h_mm if units == "mm" else h_mm * MM_TO_MIL
+    hx, hy = _rotated_pad_half_extents(w_out, h_out, rot_deg)
+    return [round(cx - hx, 4), round(cy - hy, 4), round(cx + hx, 4), round(cy + hy, 4)]
 
 
 def _scale_bbox4(raw_bbox: Any, units: str) -> list[float] | None:
@@ -875,6 +1005,7 @@ def normalize_pcb_payload(
     outline_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
     comp_assembly_bounds: dict[str, list[float]] = {}
     comp_courtyard_bounds: dict[str, list[float]] = {}
+    comp_silk_bounds: dict[str, list[float]] = {}
 
     def _record_non_copper_line(ln: dict[str, Any], layer_name: str, sx: float, sy: float, ex: float, ey: float, w: float, comp: str) -> None:
         kind = str(ln.get("kind") or ln.get("type") or ln.get("role") or "").strip().lower()
@@ -922,6 +1053,8 @@ def normalize_pcb_payload(
                     outline_segs.append(((sx, sy), (ex, ey)))
                 elif layer_name in ("TopSilkLayer", "BottomSilkLayer"):
                     silk_lines.append({"id": str(ln.get("id") or ""), "layer": layer_name, "sx": sx, "sy": sy, "ex": ex, "ey": ey, "width": w, "comp": comp})
+                    if comp:
+                        _update_bounds(comp_silk_bounds, comp, min(sx, ex), min(sy, ey), max(sx, ex), max(sy, ey))
                 elif layer_name in non_copper_layers or "courtyard" in layer_name.lower():
                     _record_non_copper_line(ln, layer_name, sx, sy, ex, ey, w, comp)
             continue
@@ -934,6 +1067,8 @@ def normalize_pcb_payload(
 
         if layer_name in ("TopSilkLayer", "BottomSilkLayer"):
             silk_lines.append({"id": str(ln.get("id") or ""), "layer": layer_name, "sx": sx, "sy": sy, "ex": ex, "ey": ey, "width": w, "comp": comp})
+            if comp:
+                _update_bounds(comp_silk_bounds, comp, min(sx, ex), min(sy, ey), max(sx, ex), max(sy, ey))
         elif layer_name == "BoardOutLine":
             outline_pts.append([sx, sy])
             outline_pts.append([ex, ey])
@@ -969,6 +1104,8 @@ def normalize_pcb_payload(
                 outline_segs.append(((sx, sy), (ex, ey)))
             elif layer_name in ("TopSilkLayer", "BottomSilkLayer"):
                 silk_lines.append({"id": str(pg.get("id") or ""), "layer": layer_name, "sx": sx, "sy": sy, "ex": ex, "ey": ey, "width": w, "comp": comp})
+                if comp:
+                    _update_bounds(comp_silk_bounds, comp, min(sx, ex), min(sy, ey), max(sx, ex), max(sy, ey))
             elif layer_name in non_copper_layers or "courtyard" in layer_name.lower():
                 _record_non_copper_line(pg, layer_name, sx, sy, ex, ey, w, comp)
 
@@ -1146,16 +1283,34 @@ def normalize_pcb_payload(
             item["courtyard"] = courtyard_bbox
 
         body_bbox = _scale_bbox4(c.get("body_bbox"), units)
+        body_source: str | None = "assembly" if body_bbox is not None else None
         if body_bbox is None:
             asm_raw = comp_assembly_bounds.get(ref) or (comp_assembly_bounds.get(comp_id) if comp_id else None)
             if asm_raw is not None:
                 body_bbox = [round(v, 4) for v in asm_raw]
+                body_source = "assembly"
         if body_bbox is None and c.get("width") is not None and c.get("height") is not None:
             cw = _scale_val(_to_float(c.get("width")), units)
             ch = _scale_val(_to_float(c.get("height")), units)
             if cw > 0 and ch > 0:
                 hx, hy = _rotated_pad_half_extents(cw, ch, rot)
                 body_bbox = [round(cx - hx, 4), round(cy - hy, 4), round(cx + hx, 4), round(cy + hy, 4)]
+                body_source = "assembly"
+        if body_bbox is None:
+            m3d_bbox = _parse_model3d_transform_bbox(c, cx, cy, rot, item["layer"], units)
+            if m3d_bbox is not None:
+                body_bbox = _bbox_union(m3d_bbox, pad_bbox)
+                body_source = "model3d_bounds"
+        if body_bbox is None:
+            silk_raw = comp_silk_bounds.get(ref) or (comp_silk_bounds.get(comp_id) if comp_id else None)
+            if silk_raw is not None:
+                body_bbox = _bbox_union([round(v, 4) for v in silk_raw], pad_bbox)
+                body_source = "silk_outline"
+        if body_bbox is None and pkg:
+            pkg_bbox = _infer_package_body_bbox(pkg, cx, cy, rot, units)
+            if pkg_bbox is not None:
+                body_bbox = _bbox_union(pkg_bbox, pad_bbox)
+                body_source = "package_inferred"
         if body_bbox is not None:
             item["body_bbox"] = body_bbox
 
@@ -1164,7 +1319,7 @@ def normalize_pcb_payload(
             item["bbox_source"] = "courtyard"
         elif body_bbox is not None:
             item["bbox"] = body_bbox
-            item["bbox_source"] = "assembly"
+            item["bbox_source"] = body_source or "assembly"
         elif pad_bbox is not None:
             item["bbox"] = pad_bbox
             item["bbox_source"] = "pad_bounds"
@@ -1529,6 +1684,344 @@ def normalize_sch_payload(
     return result
 
 
+def discover_bridge_url(ports: tuple[int, ...] = DEFAULT_BRIDGE_PORTS, timeout: float = 2.0) -> str:
+    """Scan local EasyEDA Pro Bridge HTTP ports (49620-49629) and return the first live base URL."""
+    for port in ports:
+        base = f"http://127.0.0.1:{port}"
+        for path in ("/eda-windows", "/health", "/windows"):
+            try:
+                with urllib.request.urlopen(f"{base}{path}", timeout=timeout) as resp:
+                    if resp.status == 200:
+                        return base
+            except Exception:
+                continue
+    raise RuntimeError(
+        f"No live EasyEDA Pro Bridge found on 127.0.0.1:{ports[0]}-{ports[-1]}. "
+        "Ensure EasyEDA Pro and its WebSocket Bridge extension are running."
+    )
+
+
+class EasyEDABridgeClient:
+    """Shared EasyEDA Pro local Bridge client for live PCB/DRC/Schematic export and automation."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        window_id: str | None = None,
+        project_uuid: str | None = None,
+        pcb_uuid: str | None = None,
+        timeout: float = 60.0,
+    ) -> None:
+        raw_url = (base_url or "").strip().rstrip("/")
+        if raw_url.endswith("/execute"):
+            raw_url = raw_url[:-len("/execute")]
+        self.base_url = raw_url or discover_bridge_url()
+        self.window_id = window_id
+        self.project_uuid = project_uuid
+        self.pcb_uuid = pcb_uuid
+        self.timeout = timeout
+
+    def list_windows(self) -> list[dict[str, Any]]:
+        last_err: Exception | None = None
+        data: Any = None
+        for path in ("/eda-windows", "/windows"):
+            try:
+                with urllib.request.urlopen(f"{self.base_url}{path}", timeout=min(10.0, self.timeout)) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    break
+            except Exception as exc:
+                last_err = exc
+                continue
+        if data is None and last_err is not None:
+            raise last_err
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            for k in ("windows", "clients", "data"):
+                if isinstance(data.get(k), list):
+                    return data[k]
+        return []
+
+    def resolve_window_id(self) -> str:
+        if self.window_id:
+            return self.window_id
+        wins = self.list_windows()
+        if not wins:
+            raise RuntimeError(f"EasyEDA Pro Bridge at {self.base_url} has no connected windows.")
+        if self.project_uuid:
+            for w in wins:
+                wid = w.get("windowId") or w.get("id")
+                if not wid:
+                    continue
+                try:
+                    info = self.run_js("return await eda.dmt_Project.getCurrentProjectInfo();", window_id=wid, timeout=10.0)
+                    if isinstance(info, dict) and info.get("uuid") == self.project_uuid:
+                        self.window_id = wid
+                        return wid
+                except Exception:
+                    continue
+        first_id = wins[0].get("windowId") or wins[0].get("id")
+        if not first_id:
+            raise RuntimeError(f"Unable to extract windowId from Bridge windows payload: {wins[0]!r}")
+        self.window_id = str(first_id)
+        return self.window_id
+
+    def run_js(self, code: str, *, timeout: float | None = None, window_id: str | None = None) -> Any:
+        wid = window_id or self.resolve_window_id()
+        payload = json.dumps({"windowId": wid, "code": code}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/execute",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        if not res.get("success"):
+            raise RuntimeError(f"EasyEDA Pro Bridge JS error: {res}")
+        return res.get("result")
+
+    def ensure_document(self, pcb_uuid: str | None = None, project_uuid: str | None = None) -> dict[str, Any]:
+        target_pcb = pcb_uuid or self.pcb_uuid
+        target_proj = project_uuid or self.project_uuid
+        if target_proj:
+            proj = self.run_js("return await eda.dmt_Project.getCurrentProjectInfo();", timeout=15.0)
+            if not isinstance(proj, dict) or proj.get("uuid") != target_proj:
+                raise RuntimeError(f"Active project {proj!r} does not match target project_uuid={target_proj!r}")
+        if target_pcb:
+            doc = self.run_js(
+                f"""
+const cur = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if (cur?.uuid !== {json.dumps(target_pcb)}) {{
+  await eda.dmt_EditorControl.openDocument({json.dumps(target_pcb)});
+  await new Promise(r => setTimeout(r, 800));
+}}
+return await eda.dmt_SelectControl.getCurrentDocumentInfo();
+""",
+                timeout=30.0,
+            )
+            if not isinstance(doc, dict) or doc.get("uuid") != target_pcb:
+                raise RuntimeError(f"Failed to activate target PCB {target_pcb!r}; active={doc!r}")
+            return doc
+        return self.run_js("return await eda.dmt_SelectControl.getCurrentDocumentInfo();", timeout=15.0) or {}
+
+    def rebuild_pours_and_save(self, *, pour_wait_s: float = 4.0, ratline_wait_s: float = 1.5) -> None:
+        import time
+
+        self.run_js("await eda.pcb_PrimitivePour.rebuildAllCopperRegions(); return true;", timeout=max(30.0, self.timeout))
+        if pour_wait_s > 0:
+            time.sleep(pour_wait_s)
+        self.run_js("await eda.pcb_Document.startCalculatingRatline(); return true;", timeout=max(30.0, self.timeout))
+        if ratline_wait_s > 0:
+            time.sleep(ratline_wait_s)
+        self.run_js("await eda.pcb_Document.save(); return true;", timeout=max(30.0, self.timeout))
+
+    def check_drc_detailed(self) -> dict[str, Any]:
+        return self.run_js("return await eda.pcb_Drc.checkDetailed();", timeout=max(90.0, self.timeout)) or {}
+
+    def export_raw_pcb(
+        self,
+        *,
+        board_w_mm: float | None = None,
+        board_h_mm: float | None = None,
+        include_drc: bool = False,
+    ) -> dict[str, Any]:
+        """Export full live PCB primitives including 3D Model Transform & footprint metadata."""
+        self.ensure_document()
+        w_mil_js = f"{board_w_mm * MM_TO_MIL:.4f}" if board_w_mm else "null"
+        h_mil_js = f"{board_h_mm * MM_TO_MIL:.4f}" if board_h_mm else "null"
+        js = f"""
+const [comps, pads, lines, vias, attrs, pours, polylines, diffPairs, ratlines] = await Promise.all([
+  eda.pcb_PrimitiveComponent.getAll(),
+  eda.pcb_PrimitivePad.getAll(),
+  eda.pcb_PrimitiveLine.getAll(),
+  eda.pcb_PrimitiveVia.getAll(),
+  eda.pcb_PrimitiveAttribute.getAll(),
+  eda.pcb_PrimitivePour.getAll(),
+  eda.pcb_PrimitivePolyline.getAll(),
+  eda.pcb_Drc.getAllDifferentialPairs(),
+  eda.pcb_Document.getRatlines(),
+]);
+const compById = {{}};
+const padToComp = {{}};
+const outComps = [];
+for (const c of comps) {{
+  const id = c.getState_PrimitiveId();
+  const ref = c.getState_Designator() || '';
+  compById[id] = ref;
+  const fp = c.getState_Footprint ? c.getState_Footprint() : null;
+  const m3 = c.getState_Model3D ? c.getState_Model3D() : null;
+  const op = c.getState_OtherProperty ? (c.getState_OtherProperty() || {{}}) : {{}};
+  for (const cp of (c.getState_Pads ? (c.getState_Pads() || []) : [])) {{
+    if (cp && cp.primitiveId) {{
+      padToComp[id + cp.primitiveId] = ref || id;
+      padToComp[cp.primitiveId] = ref || id;
+    }}
+  }}
+  outComps.push({{
+    id,
+    ref,
+    value: c.getState_ManufacturerId ? (c.getState_ManufacturerId() || c.getState_Name() || '') : (c.getState_Name ? c.getState_Name() : ''),
+    layer: c.getState_Layer(),
+    x: c.getState_X(),
+    y: c.getState_Y(),
+    rotation: c.getState_Rotation() || 0,
+    package: (fp && fp.name) ? fp.name : (op['Footprint'] || ''),
+    model3d_name: (m3 && m3.name) ? m3.name : (op['3D Model Title'] || ''),
+    model3d_transform: op['3D Model Transform'] || '',
+    mpn: c.getState_ManufacturerId ? (c.getState_ManufacturerId() || '') : '',
+    supplier_id: c.getState_SupplierId ? (c.getState_SupplierId() || '') : '',
+  }});
+}}
+const outPads = pads.map(p => {{
+  const id = p.getState_PrimitiveId();
+  const cid = p.getState_ComponentId ? p.getState_ComponentId() : (p.getState_ParentId ? p.getState_ParentId() : '');
+  const comp = padToComp[id] || compById[cid] || '';
+  return {{
+    id,
+    net: p.getState_Net() || '',
+    layer: p.getState_Layer(),
+    x: p.getState_X(),
+    y: p.getState_Y(),
+    rotation: p.getState_Rotation() || 0,
+    pad: p.getState_Pad ? p.getState_Pad() : null,
+    hole: p.getState_Hole ? p.getState_Hole() : null,
+    comp,
+    num: p.getState_PadNumber ? (p.getState_PadNumber() || '') : '',
+  }};
+}});
+const outLines = lines.map(t => ({{
+  id: t.getState_PrimitiveId(),
+  net: t.getState_Net() || '',
+  layer: t.getState_Layer(),
+  sx: t.getState_StartX(),
+  sy: t.getState_StartY(),
+  ex: t.getState_EndX(),
+  ey: t.getState_EndY(),
+  w: t.getState_LineWidth(),
+}}));
+const parsePolyPts = (arr) => {{
+  const pts = [];
+  if (!Array.isArray(arr)) return pts;
+  let i = 0;
+  while (i < arr.length) {{
+    if (typeof arr[i] === 'string') {{
+      if (arr[i] === 'ARC' && i + 3 < arr.length) {{ i += 2; continue; }}
+      i += 1;
+      continue;
+    }}
+    if (i + 1 < arr.length && typeof arr[i] === 'number' && typeof arr[i + 1] === 'number') {{
+      pts.push([arr[i], arr[i + 1]]);
+      i += 2;
+    }} else {{
+      i += 1;
+    }}
+  }}
+  return pts;
+}};
+const outPolygons = [];
+for (const pl of (polylines || [])) {{
+  const lyr = pl.getState_Layer ? pl.getState_Layer() : null;
+  const poly = pl.getState_Polygon ? pl.getState_Polygon() : null;
+  if (poly && poly.polygon && Array.isArray(poly.polygon)) {{
+    const pts = parsePolyPts(poly.polygon);
+    if (pts.length >= 2) {{
+      outPolygons.push({{ id: pl.getState_PrimitiveId(), layer: lyr, points: pts, w: pl.getState_LineWidth ? pl.getState_LineWidth() : 0 }});
+    }}
+  }}
+}}
+const wMil = {w_mil_js};
+const hMil = {h_mil_js};
+if (wMil && hMil && !outPolygons.some(p => p.layer === 11)) {{
+  outPolygons.push({{ id: 'board_outline_rect', layer: 11, points: [[0, 0], [wMil, 0], [wMil, -hMil], [0, -hMil]], w: 0 }});
+}}
+const outVias = vias.map(v => ({{
+  id: v.getState_PrimitiveId(),
+  net: v.getState_Net() || '',
+  x: v.getState_X(),
+  y: v.getState_Y(),
+  d: v.getState_Diameter(),
+  hole: v.getState_HoleDiameter(),
+  viaType: 'through',
+}}));
+const outPours = pours.map(pr => {{
+  const poly = pr.getState_Polygon ? pr.getState_Polygon() : null;
+  const pts = (poly && Array.isArray(poly.polygon)) ? parsePolyPts(poly.polygon) : [];
+  return {{
+    id: pr.getState_PrimitiveId(),
+    net: pr.getState_Net() || '',
+    layer: pr.getState_Layer(),
+    polygon: pts,
+  }};
+}});
+const outAttrs = attrs.map(a => ({{
+  id: a.getState_PrimitiveId(),
+  key: a.getState_Key ? a.getState_Key() : '',
+  val: a.getState_Value ? a.getState_Value() : '',
+  layer: a.getState_Layer(),
+  x: a.getState_X(),
+  y: a.getState_Y(),
+  rotation: a.getState_Rotation() || 0,
+  fontSize: a.getState_FontSize ? a.getState_FontSize() : 40,
+  lineWidth: a.getState_LineWidth ? a.getState_LineWidth() : 6,
+  showValue: a.getState_ShowValue !== undefined ? a.getState_ShowValue() : true,
+  comp: compById[a.getState_ParentId ? a.getState_ParentId() : ''] || '',
+}}));
+return {{
+  components: outComps,
+  pads: outPads,
+  lines: outLines,
+  polygons: outPolygons,
+  vias: outVias,
+  pours: outPours,
+  attributes: outAttrs,
+  diffPairs: diffPairs || [],
+  ratlines_count: (ratlines && typeof ratlines.total === 'number') ? ratlines.total : (Array.isArray(ratlines) ? ratlines.length : (Array.isArray(ratlines?.items) ? ratlines.items.length : 0)),
+}};
+"""
+        raw = self.run_js(js, timeout=max(90.0, self.timeout))
+        if include_drc and isinstance(raw, dict):
+            raw["drc_strict_pass"] = self.run_js("return await eda.pcb_Drc.check(true, true);", timeout=max(90.0, self.timeout))
+            raw["drc_basic_pass"] = self.run_js("return await eda.pcb_Drc.check(false, true);", timeout=max(90.0, self.timeout))
+        return raw
+
+    def export_pcb(
+        self,
+        *,
+        units: str = "mm",
+        rules_manifest: dict[str, Any] | None = None,
+        board_w_mm: float | None = None,
+        board_h_mm: float | None = None,
+        include_drc: bool = True,
+    ) -> dict[str, Any]:
+        raw = self.export_raw_pcb(board_w_mm=board_w_mm, board_h_mm=board_h_mm, include_drc=include_drc)
+        return normalize_pcb_payload(raw, units=units, rules_manifest=rules_manifest)
+
+
+def export_live_pcb(
+    *,
+    pcb_uuid: str | None = None,
+    project_uuid: str | None = None,
+    window_id: str | None = None,
+    bridge_url: str | None = None,
+    units: str = "mm",
+    rules_manifest: dict[str, Any] | None = None,
+    board_w_mm: float | None = None,
+    board_h_mm: float | None = None,
+) -> dict[str, Any]:
+    client = EasyEDABridgeClient(
+        base_url=bridge_url,
+        window_id=window_id,
+        project_uuid=project_uuid,
+        pcb_uuid=pcb_uuid,
+    )
+    return client.export_pcb(
+        units=units,
+        rules_manifest=rules_manifest,
+        board_w_mm=board_w_mm,
+        board_h_mm=board_h_mm,
+    )
+
+
 def _read_json(path: str) -> dict[str, Any]:
     text = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
     return json.loads(text)
@@ -1543,7 +2036,7 @@ def _write_json(data: dict[str, Any], path: str) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="EasyEDA Pro (嘉立创 EDA 专业版) JSON normalizer for pcb-design audit scripts.")
+    parser = argparse.ArgumentParser(description="EasyEDA Pro (嘉立创 EDA 专业版) JSON normalizer & live Bridge exporter for pcb-design audit scripts.")
     sub = parser.add_subparsers(dest="command", required=True)
     p_pcb = sub.add_parser("normalize-pcb", help="Normalize raw EasyEDA Pro PCB JSON (mil) into pcb-design JSON")
     p_pcb.add_argument("input", help="Input raw PCB JSON file (or '-' for stdin)")
@@ -1555,6 +2048,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_sch.add_argument("--pcb-json", help="Optional normalized board_export.json to append PCB placement proximity")
     p_sch.add_argument("--rules-manifest", help="Optional rules manifest JSON sidecar to merge missing metadata fields")
     p_sch.add_argument("-o", "--output", default="-", help="Output JSON path (default: stdout)")
+    p_exp = sub.add_parser("export-pcb", help="Export and normalize live PCB directly from local EasyEDA Pro Bridge")
+    p_exp.add_argument("--bridge-url", help="Bridge base URL (default: auto-discover 127.0.0.1:49620-49629)")
+    p_exp.add_argument("--window-id", help="EasyEDA Pro Bridge windowId")
+    p_exp.add_argument("--project-uuid", help="Optional project UUID guard")
+    p_exp.add_argument("--pcb-uuid", help="Optional PCB document UUID to activate before export")
+    p_exp.add_argument("--board-w", type=float, help="Optional fallback board width in mm if outline polyline is absent")
+    p_exp.add_argument("--board-h", type=float, help="Optional fallback board height in mm if outline polyline is absent")
+    p_exp.add_argument("--units", choices=("mm", "mil"), default="mm", help="Output coordinate units (default: mm)")
+    p_exp.add_argument("--rules-manifest", help="Optional rules manifest JSON sidecar to merge missing metadata fields")
+    p_exp.add_argument("--raw-out", help="Optional path to also save raw mil-unit EasyEDA Pro payload")
+    p_exp.add_argument("--drc-out", help="Optional path to save detailed live DRC JSON")
+    p_exp.add_argument("-o", "--output", default="-", help="Output normalized JSON path (default: stdout)")
     return parser
 
 
@@ -1567,6 +2072,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "normalize-sch":
         pcb = _read_json(args.pcb_json) if args.pcb_json else None
         _write_json(normalize_sch_payload(_read_json(args.input), normalized_pcb=pcb, rules_manifest=manifest), args.output)
+        return 0
+    if args.command == "export-pcb":
+        client = EasyEDABridgeClient(
+            base_url=args.bridge_url,
+            window_id=args.window_id,
+            project_uuid=args.project_uuid,
+            pcb_uuid=args.pcb_uuid,
+        )
+        raw = client.export_raw_pcb(board_w_mm=args.board_w, board_h_mm=args.board_h)
+        if args.raw_out:
+            _write_json(raw, args.raw_out)
+        normalized = normalize_pcb_payload(raw, units=args.units, rules_manifest=manifest)
+        _write_json(normalized, args.output)
+        if args.drc_out:
+            _write_json(client.check_drc_detailed(), args.drc_out)
         return 0
     return 0
 

@@ -18,11 +18,15 @@ if str(ADAPTER_DIR) not in sys.path:
 
 from adapters.easyeda_pro import (  # noqa: E402
     MIL_TO_MM,
+    EasyEDABridgeClient,
+    build_parser,
     canonical_layer,
     easyeda_layer_id,
     normalize_pcb_payload,
     normalize_sch_payload,
 )
+from _geom.cli import run_audit  # noqa: E402
+from _geom.models import CheckConfig  # noqa: E402
 
 
 class EasyEdaProAdapterTests(unittest.TestCase):
@@ -1134,6 +1138,186 @@ class EasyEdaProAdapterTests(unittest.TestCase):
         self.assertIn("U1.1", out["netlist"]["+3V3"])
         self.assertIn("C1.1", out["netlist"]["+3V3"])
         self.assertIn("U1.2", out["netlist"]["GND"])
+
+    def test_model3d_transform_bbox_and_height_extraction(self) -> None:
+        raw = {
+            "components": [
+                {
+                    # L1: 4.4 x 4.2 mm molded inductor rotated 90 deg -> 4.20 x 4.40 mm board-space
+                    "id": "e275",
+                    "ref": "L1",
+                    "layer": 1,
+                    "x": 2251.9685,
+                    "y": -633.0708,
+                    "rotation": 90,
+                    "package": "IND-SMD_L4.4-W4.2",
+                    "model3d_name": "IND-SMD_L4.2-W4.4-H2.0",
+                    "model3d_transform": "173.228,165.354,0,0,0,0,0,0,0",
+                },
+                {
+                    # J6: USB-C rotated 180 deg with offY=-47.957 mil -> shifted +1.218 mm in Y
+                    "id": "e271",
+                    "ref": "J6",
+                    "layer": 1,
+                    "x": 2322.8346,
+                    "y": -133.8583,
+                    "rotation": 180,
+                    "package": "USB-C-SMD_10P-P1.00-L6.8-W8.9",
+                    "model3d_name": "TYPE-C-SMD_6P-L8.9-W6.8-H3.2-P1.00",
+                    "model3d_transform": "351.9678,267.716,0,180,0,0,-0.001,-47.957,-39.37",
+                },
+                {
+                    # R1: 0603 with rotZ=90 and comp.rotation=-90 -> net 0.81 x 1.62 mm
+                    "id": "e279",
+                    "ref": "R1",
+                    "layer": 1,
+                    "x": 2358.2677,
+                    "y": -318.8976,
+                    "rotation": -90,
+                    "package": "R0603",
+                    "model3d_transform": "31.8897,63.7794,0,90,0,0,0,0,0",
+                },
+                {
+                    # Bottom-side component with X offset mirrored
+                    "id": "e900",
+                    "ref": "U_BOT",
+                    "layer": 2,
+                    "x": 1000.0,
+                    "y": -500.0,
+                    "rotation": 0,
+                    "model3d_transform": "100,50,0,0,0,0,20,10,0",
+                },
+            ],
+            "pads": [],
+        }
+        out = normalize_pcb_payload(raw, units="mm")
+        by_ref = {c["ref"]: c for c in out["components"]}
+
+        l1 = by_ref["L1"]
+        self.assertEqual(l1["bbox_source"], "model3d_bounds")
+        self.assertAlmostEqual(l1["height_mm"], 2.0, places=3)
+        self.assertAlmostEqual(l1["bbox"][2] - l1["bbox"][0], 4.20, places=2)
+        self.assertAlmostEqual(l1["bbox"][3] - l1["bbox"][1], 4.40, places=2)
+
+        j6 = by_ref["J6"]
+        self.assertEqual(j6["bbox_source"], "model3d_bounds")
+        self.assertAlmostEqual(j6["height_mm"], 3.2, places=3)
+        self.assertAlmostEqual(j6["bbox"][1], -5.5819, places=2)
+        self.assertAlmostEqual(j6["bbox"][3], 1.2181, places=2)
+
+        r1 = by_ref["R1"]
+        self.assertAlmostEqual(r1["bbox"][2] - r1["bbox"][0], 0.81, places=2)
+        self.assertAlmostEqual(r1["bbox"][3] - r1["bbox"][1], 1.62, places=2)
+
+        ubot = by_ref["U_BOT"]
+        # Bottom-side X offset (+20 mil) is mirrored to -20 mil = -0.508 mm around x=25.4 mm
+        self.assertAlmostEqual((ubot["bbox"][0] + ubot["bbox"][2]) / 2.0, 25.4 - 0.508, places=3)
+
+    def test_silk_outline_and_package_inferred_fallbacks(self) -> None:
+        raw = {
+            "lines": [
+                {"id": "S1", "layer": 3, "sx": 0, "sy": 0, "ex": 200, "ey": 0, "w": 6, "comp": "U_SILK"},
+                {"id": "S2", "layer": 3, "sx": 0, "sy": 100, "ex": 200, "ey": 100, "w": 6, "comp": "U_SILK"},
+            ],
+            "components": [
+                {"ref": "U_SILK", "layer": 1, "x": 100, "y": 50, "rotation": 0},
+                {"ref": "L_PKG", "layer": 1, "x": 1000, "y": 0, "rotation": 90, "package": "IND-SMD_L4.4-W4.2"},
+                {"ref": "C_0603", "layer": 1, "x": 2000, "y": 0, "rotation": 0, "package": "C0603"},
+            ],
+            "pads": [],
+        }
+        out = normalize_pcb_payload(raw, units="mm")
+        by_ref = {c["ref"]: c for c in out["components"]}
+
+        self.assertEqual(by_ref["U_SILK"]["bbox_source"], "silk_outline")
+        self.assertAlmostEqual(by_ref["U_SILK"]["bbox"][2] - by_ref["U_SILK"]["bbox"][0], round(200 * MIL_TO_MM, 4), places=3)
+
+        self.assertEqual(by_ref["L_PKG"]["bbox_source"], "package_inferred")
+        self.assertAlmostEqual(by_ref["L_PKG"]["bbox"][2] - by_ref["L_PKG"]["bbox"][0], 4.2, places=2)
+        self.assertAlmostEqual(by_ref["L_PKG"]["bbox"][3] - by_ref["L_PKG"]["bbox"][1], 4.4, places=2)
+
+        self.assertEqual(by_ref["C_0603"]["bbox_source"], "package_inferred")
+        self.assertAlmostEqual(by_ref["C_0603"]["bbox"][2] - by_ref["C_0603"]["bbox"][0], 1.6, places=2)
+        self.assertAlmostEqual(by_ref["C_0603"]["bbox"][3] - by_ref["C_0603"]["bbox"][1], 0.8, places=2)
+
+    def test_e2e_model3d_collision_catches_inductor_body_overlap(self) -> None:
+        raw = {
+            "components": [
+                {
+                    "id": "e275",
+                    "ref": "L1",
+                    "layer": 1,
+                    "x": 2251.9685,
+                    "y": -633.0708,
+                    "rotation": 90,
+                    "package": "IND-SMD_L4.4-W4.2",
+                    "model3d_transform": "173.228,165.354,0,0,0,0,0,0,0",
+                },
+                {
+                    "id": "e9",
+                    "ref": "C3",
+                    "layer": 1,
+                    "x": 2377.126,
+                    "y": -643.9764,
+                    "rotation": 0,
+                    "package": "C0805",
+                    "model3d_transform": "78.74,51.181,0,0,0,0,0,0,0",
+                },
+                {
+                    "id": "e99",
+                    "ref": "R_OK",
+                    "layer": 1,
+                    "x": 2600.0,
+                    "y": -633.0708,
+                    "rotation": 0,
+                    "package": "R0603",
+                    "model3d_transform": "62.992,31.496,0,0,0,0,0,0,0",
+                },
+            ],
+            "pads": [
+                {"id": "e275e12", "comp": "L1", "num": "1", "net": "BUCK_SW", "layer": 1, "x": 2252.0, "y": -553.2, "pad": ["RECT", 55.1, 83.5]},
+                {"id": "e275e13", "comp": "L1", "num": "2", "net": "+1V1", "layer": 1, "x": 2252.0, "y": -712.9, "pad": ["RECT", 55.1, 83.5]},
+                {"id": "e9e19", "comp": "C3", "num": "1", "net": "+5V_SYS", "layer": 1, "x": 2337.8, "y": -644.0, "pad": ["RECT", 55.5, 53.1]},
+                {"id": "e9e18", "comp": "C3", "num": "2", "net": "GND", "layer": 1, "x": 2416.5, "y": -644.0, "pad": ["RECT", 55.5, 53.1]},
+                {"id": "e99e1", "comp": "R_OK", "num": "1", "net": "A", "layer": 1, "x": 2570.0, "y": -633.1, "pad": ["RECT", 31.5, 35.4]},
+                {"id": "e99e2", "comp": "R_OK", "num": "2", "net": "B", "layer": 1, "x": 2630.0, "y": -633.1, "pad": ["RECT", 31.5, 35.4]},
+            ],
+        }
+        norm = normalize_pcb_payload(raw, units="mm")
+        cfg = CheckConfig(enabled_checks=("component_body_collision", "foreign_pad_in_body"))
+        report = run_audit(norm, cfg)
+        findings = report["findings"]
+        coll = [f for f in findings if f["check"] == "component_body_collision"]
+        fpad = [f for f in findings if f["check"] == "foreign_pad_in_body"]
+
+        self.assertTrue(any(f["severity"] == "ERROR" and {f["details"]["comp_a"], f["details"]["comp_b"]} == {"C3", "L1"} for f in coll))
+        self.assertFalse(any("R_OK" in (f["details"]["comp_a"], f["details"]["comp_b"]) for f in coll))
+        self.assertTrue(any(f["severity"] == "ERROR" and "C3.1" in f["message"] and "L1" in f["message"] for f in fpad))
+
+    def test_bridge_client_url_and_cli_export_parser(self) -> None:
+        client = EasyEDABridgeClient(base_url="http://127.0.0.1:49620/execute/", window_id="win-1")
+        self.assertEqual(client.base_url, "http://127.0.0.1:49620")
+        self.assertEqual(client.resolve_window_id(), "win-1")
+
+        args = build_parser().parse_args(
+            [
+                "export-pcb",
+                "--bridge-url",
+                "http://127.0.0.1:49620",
+                "--pcb-uuid",
+                "abc123",
+                "--board-w",
+                "76",
+                "--board-h",
+                "42",
+                "-o",
+                "/tmp/out.json",
+            ]
+        )
+        self.assertEqual(args.command, "export-pcb")
+        self.assertEqual(args.pcb_uuid, "abc123")
+        self.assertEqual(args.board_w, 76.0)
+        self.assertEqual(args.board_h, 42.0)
 
 if __name__ == "__main__":
     unittest.main()
