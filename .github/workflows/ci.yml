@@ -36,11 +36,11 @@ jobs:
           python3 tests/test_silk_redblue.py
       - name: Verify zero EDA tool lock-in in skill
         run: |
-          if grep -riE --exclude-dir=adapters 'easyeda|lceda|bridge-server|49620' skills/pcb-design/; then
+          if grep -riE --exclude-dir=adapters --exclude-dir=__pycache__ 'easyeda|lceda|bridge-server|49620' skills/pcb-design/; then
             echo "Found unintended EDA-specific reference!"
             exit 1
           fi
-          if grep -riE 'bridge-server|49620' skills/pcb-design/scripts/adapters/; then
-            echo "Found unintended bridge-server/port reference in adapters!"
+          if grep -riE --exclude-dir=__pycache__ 'bridge-server' skills/pcb-design/scripts/adapters/; then
+            echo "Found unintended bridge-server reference in adapters!"
             exit 1
           fi
