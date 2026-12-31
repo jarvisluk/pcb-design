@@ -25,8 +25,10 @@ from ..pcb_opt_core import (
     Track,
     Transaction,
     Via,
+    is_power_net,
     layers_overlap,
     pt_dist,
+    segment_angle_error_45,
     snap_coord,
 )
 
@@ -34,6 +36,7 @@ VIA_PAD_MARGIN = 0.15
 REDUNDANT_VIA_DIST = 1.50
 MAX_DIFF_LEN_DELTA = 0.02
 ENDPOINT_TOUCH_TOL = 0.05
+OCTILINEAR_ANGLE_TOL_DEG = 1.0
 
 ESCAPE_DIRS: List[Tuple[float, float]] = [
     (1.0, 0.0),
@@ -45,6 +48,39 @@ ESCAPE_DIRS: List[Tuple[float, float]] = [
     (-math.sqrt(0.5), math.sqrt(0.5)),
     (-math.sqrt(0.5), -math.sqrt(0.5)),
 ]
+
+
+def _octilinear_dogleg(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    width: float,
+    layer: str,
+    net: str,
+    angle_tol_deg: float = OCTILINEAR_ANGLE_TOL_DEG,
+) -> List[Track]:
+    """Connect (x1, y1) -> (x2, y2) with 1 straight 0/45/90 seg or a 2-seg 45° dogleg."""
+    sx1, sy1 = snap_coord(x1), snap_coord(y1)
+    sx2, sy2 = snap_coord(x2), snap_coord(y2)
+    dist = pt_dist(sx1, sy1, sx2, sy2)
+    if dist <= 1e-4:
+        return []
+    if dist < 0.05 or segment_angle_error_45(sx1, sy1, sx2, sy2) <= angle_tol_deg:
+        return [Track(sx1, sy1, sx2, sy2, width, layer, net)]
+    dx = sx2 - sx1
+    dy = sy2 - sy1
+    diag = min(abs(dx), abs(dy))
+    sign_x = 1.0 if dx >= 0.0 else -1.0
+    sign_y = 1.0 if dy >= 0.0 else -1.0
+    elbow_x = snap_coord(sx1 + sign_x * diag)
+    elbow_y = snap_coord(sy1 + sign_y * diag)
+    segs: List[Track] = []
+    if pt_dist(sx1, sy1, elbow_x, elbow_y) > 1e-4:
+        segs.append(Track(sx1, sy1, elbow_x, elbow_y, width, layer, net))
+    if pt_dist(elbow_x, elbow_y, sx2, sy2) > 1e-4:
+        segs.append(Track(elbow_x, elbow_y, sx2, sy2, width, layer, net))
+    return segs
 
 
 def find_drill_in_pad_vias(
@@ -81,10 +117,15 @@ def _build_reterminated_tracks(
 ) -> Tuple[List[Track], List[Track]]:
     """Build (remove_tracks, add_tracks) for moving `old_via` to `(new_x, new_y)`.
 
-    Enforces the anti-loop rule: any existing same-layer stub connecting `pad`
-    to `old_via` is removed and replaced with a single escape stub from pad
-    center to `(new_x, new_y)`. Any other track ending at `old_via` is cleanly
-    re-terminated to `(new_x, new_y)`.
+    Enforces the anti-loop rule and zero-bad-angle rule:
+    - Any existing same-layer stub connecting `pad` to `old_via` is removed and
+      replaced with a single clean 0°/45°/90° escape stub from pad center to
+      `(new_x, new_y)`.
+    - Any tiny track with BOTH endpoints inside `old_via.radius + 0.02 mm` on
+      any overlapping copper layer is removed so no stub is left orphaned.
+    - Any other track ending inside `old_via.radius + 0.02 mm` on any
+      overlapping copper layer is re-terminated using a straight 45° segment
+      or a 2-segment 45° dogleg to `(new_x, new_y)`.
     """
     rem_tracks: List[Track] = []
     add_tracks: List[Track] = []
@@ -112,53 +153,38 @@ def _build_reterminated_tracks(
             stub_width = t.width
             continue
 
-        # Case 2: Other track ending at old via -> RE-TERMINATE to new via
+        # Case 1b: Tiny stub completely inside old via copper pad -> REMOVE
+        if d1_via <= touch_tol and d2_via <= touch_tol:
+            rem_tracks.append(t)
+            continue
+
+        # Case 2: Other track ending at old via -> RE-TERMINATE with 45° dogleg
         if d1_via <= touch_tol and d2_via > touch_tol:
             rem_tracks.append(t)
             stub_width = t.width if t.layer == pad.layer else stub_width
-            if pt_dist(new_x, new_y, t.x2, t.y2) > 1e-4:
-                add_tracks.append(
-                    Track(
-                        x1=snap_coord(new_x),
-                        y1=snap_coord(new_y),
-                        x2=snap_coord(t.x2),
-                        y2=snap_coord(t.y2),
-                        width=t.width,
-                        layer=t.layer,
-                        net=t.net,
-                    )
-                )
+            dogleg = _octilinear_dogleg(
+                new_x, new_y, t.x2, t.y2, t.width, t.layer, t.net
+            )
+            if dogleg:
+                add_tracks.extend(dogleg)
                 if t.layer == pad.layer and d2_pad <= pad_touch_tol:
                     has_pad_layer_stub = True
         elif d2_via <= touch_tol and d1_via > touch_tol:
             rem_tracks.append(t)
             stub_width = t.width if t.layer == pad.layer else stub_width
-            if pt_dist(t.x1, t.y1, new_x, new_y) > 1e-4:
-                add_tracks.append(
-                    Track(
-                        x1=snap_coord(t.x1),
-                        y1=snap_coord(t.y1),
-                        x2=snap_coord(new_x),
-                        y2=snap_coord(new_y),
-                        width=t.width,
-                        layer=t.layer,
-                        net=t.net,
-                    )
-                )
+            dogleg = _octilinear_dogleg(
+                t.x1, t.y1, new_x, new_y, t.width, t.layer, t.net
+            )
+            if dogleg:
+                add_tracks.extend(dogleg)
                 if t.layer == pad.layer and d1_pad <= pad_touch_tol:
                     has_pad_layer_stub = True
 
     # Add single clean escape stub from pad center to new via position
     if not has_pad_layer_stub and pt_dist(pad.x, pad.y, new_x, new_y) > 1e-4:
-        add_tracks.append(
-            Track(
-                x1=snap_coord(pad.x),
-                y1=snap_coord(pad.y),
-                x2=snap_coord(new_x),
-                y2=snap_coord(new_y),
-                width=stub_width,
-                layer=pad.layer,
-                net=old_via.net,
+        add_tracks.extend(
+            _octilinear_dogleg(
+                pad.x, pad.y, new_x, new_y, stub_width, pad.layer, old_via.net
             )
         )
 
@@ -305,6 +331,8 @@ def run_via_escape(
         touch_tol = max(ENDPOINT_TOUCH_TOL, drop_v.radius + 0.02)
         keep_tol = max(ENDPOINT_TOUCH_TOL, keep_v.radius + 0.02)
         net_tracks = txn._affected_tracks_snapshot({drop_v.net})
+        attached_layers: set[str] = set()
+        reterminated_layers: set[str] = set()
         for t in net_tracks:
             if not layers_overlap([t.layer], drop_v.layers):
                 continue
@@ -312,39 +340,67 @@ def run_via_escape(
             d2_drop = pt_dist(t.x2, t.y2, drop_v.x, drop_v.y)
             d1_keep = pt_dist(t.x1, t.y1, keep_v.x, keep_v.y)
             d2_keep = pt_dist(t.x2, t.y2, keep_v.x, keep_v.y)
+            if d1_drop > touch_tol and d2_drop > touch_tol:
+                continue
+            attached_layers.add(t.layer)
             if (d1_drop <= touch_tol and d2_keep <= keep_tol) or (
                 d2_drop <= touch_tol and d1_keep <= keep_tol
             ):
                 rem_t.append(t)
+                reterminated_layers.add(t.layer)
+                continue
+            if d1_drop <= touch_tol and d2_drop <= touch_tol:
+                rem_t.append(t)
                 continue
             if d1_drop <= touch_tol:
                 rem_t.append(t)
-                if pt_dist(keep_v.x, keep_v.y, t.x2, t.y2) > 1e-4:
-                    add_t.append(
-                        Track(
-                            x1=snap_coord(keep_v.x),
-                            y1=snap_coord(keep_v.y),
-                            x2=snap_coord(t.x2),
-                            y2=snap_coord(t.y2),
-                            width=t.width,
-                            layer=t.layer,
-                            net=t.net,
-                        )
-                    )
+                dogleg = _octilinear_dogleg(
+                    keep_v.x, keep_v.y, t.x2, t.y2, t.width, t.layer, t.net
+                )
+                if dogleg:
+                    add_t.extend(dogleg)
+                    reterminated_layers.add(t.layer)
             elif d2_drop <= touch_tol:
                 rem_t.append(t)
-                if pt_dist(t.x1, t.y1, keep_v.x, keep_v.y) > 1e-4:
-                    add_t.append(
-                        Track(
-                            x1=snap_coord(t.x1),
-                            y1=snap_coord(t.y1),
-                            x2=snap_coord(keep_v.x),
-                            y2=snap_coord(keep_v.y),
-                            width=t.width,
-                            layer=t.layer,
-                            net=t.net,
-                        )
-                    )
+                dogleg = _octilinear_dogleg(
+                    t.x1, t.y1, keep_v.x, keep_v.y, t.width, t.layer, t.net
+                )
+                if dogleg:
+                    add_t.extend(dogleg)
+                    reterminated_layers.add(t.layer)
+
+        # Safety check: never remove a via if any attached copper layer is not
+        # bridged by the surviving via (keep_v).
+        uncovered = [
+            lyr for lyr in attached_layers if not layers_overlap([lyr], keep_v.layers)
+        ]
+        if uncovered:
+            txn.attempted += 1
+            txn.rolled_back += 1
+            details.append(
+                {
+                    "kind": "close_redundant_via",
+                    "net": drop_v.net,
+                    "status": "skipped_uncovered_layers",
+                    "error": f"uncovered_layers:{sorted(uncovered)}",
+                }
+            )
+            continue
+
+        # Also skip removing power/GND vias that bridge >= 2 copper layers unless
+        # every attached layer still has a track re-terminated to keep_v.
+        if is_power_net(drop_v.net) and len(attached_layers) >= 2:
+            if not attached_layers.issubset(reterminated_layers):
+                txn.attempted += 1
+                txn.rolled_back += 1
+                details.append(
+                    {
+                        "kind": "close_redundant_via",
+                        "net": drop_v.net,
+                        "status": "skipped_power_multilayer_via",
+                    }
+                )
+                continue
 
         ok, err, _patch = txn.try_apply(
             remove_tracks=rem_t,

@@ -24,36 +24,151 @@ def _mm_vec(x: float, y: float) -> Any:
     return pcbnew.wxPointMM(x, y)
 
 
-def _coords_match(
-    sx: float, sy: float, ex: float, ey: float,
-    x1: float, y1: float, x2: float, y2: float,
-    tol: float = DEFAULT_MATCH_TOL,
-) -> bool:
+def _track_matches(ki_track: Any, spec: Dict[str, Any], tol: float = DEFAULT_MATCH_TOL) -> bool:
+    if ki_track.Type() != pcbnew.PCB_TRACE_T:
+        return False
+    if ki_track.GetNetname() != spec.get("net", ""):
+        return False
+    if ki_track.GetLayerName() != spec.get("layer", ""):
+        return False
+    start = ki_track.GetStart()
+    end = ki_track.GetEnd()
+    sx, sy = pcbnew.ToMM(start.x), pcbnew.ToMM(start.y)
+    ex, ey = pcbnew.ToMM(end.x), pcbnew.ToMM(end.y)
+    x1, y1 = float(spec["x1"]), float(spec["y1"])
+    x2, y2 = float(spec["x2"]), float(spec["y2"])
     fwd = (
-        abs(sx - x1) <= tol and abs(sy - y1) <= tol
-        and abs(ex - x2) <= tol and abs(ey - y2) <= tol
+        abs(sx - x1) <= tol
+        and abs(sy - y1) <= tol
+        and abs(ex - x2) <= tol
+        and abs(ey - y2) <= tol
     )
     rev = (
-        abs(sx - x2) <= tol and abs(sy - y2) <= tol
-        and abs(ex - x1) <= tol and abs(ey - y1) <= tol
+        abs(sx - x2) <= tol
+        and abs(sy - y2) <= tol
+        and abs(ex - x1) <= tol
+        and abs(ey - y1) <= tol
     )
     return fwd or rev
 
 
-def _track_spec_matches(a: Dict[str, Any], b: Dict[str, Any], tol: float = DEFAULT_MATCH_TOL) -> bool:
-    if a.get("net", "") != b.get("net", ""):
+def _via_matches(ki_via: Any, spec: Dict[str, Any], tol: float = DEFAULT_MATCH_TOL) -> bool:
+    if ki_via.Type() != pcbnew.PCB_VIA_T:
         return False
-    if a.get("layer", "") != b.get("layer", ""):
+    if ki_via.GetNetname() != spec.get("net", ""):
         return False
-    return _coords_match(
-        float(a["x1"]), float(a["y1"]), float(a["x2"]), float(a["y2"]),
-        float(b["x1"]), float(b["y1"]), float(b["x2"]), float(b["y2"]),
-        tol=tol,
-    )
+    pos = ki_via.GetPosition()
+    vx, vy = pcbnew.ToMM(pos.x), pcbnew.ToMM(pos.y)
+    return abs(vx - float(spec["x"])) <= tol and abs(vy - float(spec["y"])) <= tol
 
 
 def _get_or_find_net(board: Any, net_name: str) -> Any:
-    return board.FindNet(net_name)
+    netinfo = board.FindNet(net_name)
+    if netinfo is not None:
+        return netinfo
+    return None
+
+
+def _track_spec_matches(a: Dict[str, Any], b: Dict[str, Any], tol: float = DEFAULT_MATCH_TOL) -> bool:
+    if a.get("net", "") != b.get("net", "") or a.get("layer", "") != b.get("layer", ""):
+        return False
+    ax1, ay1, ax2, ay2 = float(a["x1"]), float(a["y1"]), float(a["x2"]), float(a["y2"])
+    bx1, by1, bx2, by2 = float(b["x1"]), float(b["y1"]), float(b["x2"]), float(b["y2"])
+    fwd = (
+        abs(ax1 - bx1) <= tol
+        and abs(ay1 - by1) <= tol
+        and abs(ax2 - bx2) <= tol
+        and abs(ay2 - by2) <= tol
+    )
+    rev = (
+        abs(ax1 - bx2) <= tol
+        and abs(ay1 - by2) <= tol
+        and abs(ax2 - bx1) <= tol
+        and abs(ay2 - by1) <= tol
+    )
+    return fwd or rev
+
+
+def _via_spec_matches(a: Dict[str, Any], b: Dict[str, Any], tol: float = DEFAULT_MATCH_TOL) -> bool:
+    if a.get("net", "") != b.get("net", ""):
+        return False
+    return (
+        abs(float(a["x"]) - float(b["x"])) <= tol
+        and abs(float(a["y"]) - float(b["y"])) <= tol
+    )
+
+
+def _consolidate_patch(
+    patch_data: Dict[str, Any], tol: float = DEFAULT_MATCH_TOL
+) -> Dict[str, Any]:
+    """Cancel intermediate cross-pass add/remove pairs and collapse chained move_vias."""
+    rem_tracks = list(patch_data.get("remove_tracks", []))
+    add_tracks = list(patch_data.get("add_tracks", []))
+    rem_vias = list(patch_data.get("remove_vias", []))
+    add_vias = list(patch_data.get("add_vias", []))
+    move_vias = list(patch_data.get("move_vias", []))
+    modify_widths = list(patch_data.get("modify_widths", []))
+
+    # Cancel matching add_tracks <-> remove_tracks pairs
+    kept_rem_t: List[Dict[str, Any]] = []
+    used_add_t: set[int] = set()
+    for rspec in rem_tracks:
+        matched_idx: Optional[int] = None
+        for ai, aspec in enumerate(add_tracks):
+            if ai in used_add_t:
+                continue
+            if _track_spec_matches(rspec, aspec, tol=tol):
+                matched_idx = ai
+                break
+        if matched_idx is not None:
+            used_add_t.add(matched_idx)
+        else:
+            kept_rem_t.append(rspec)
+    kept_add_t = [a for ai, a in enumerate(add_tracks) if ai not in used_add_t]
+
+    # Cancel matching add_vias <-> remove_vias pairs
+    kept_rem_v: List[Dict[str, Any]] = []
+    used_add_v: set[int] = set()
+    for rspec in rem_vias:
+        matched_idx = None
+        for ai, aspec in enumerate(add_vias):
+            if ai in used_add_v:
+                continue
+            if _via_spec_matches(rspec, aspec, tol=tol):
+                matched_idx = ai
+                break
+        if matched_idx is not None:
+            used_add_v.add(matched_idx)
+        else:
+            kept_rem_v.append(rspec)
+    kept_add_v = [a for ai, a in enumerate(add_vias) if ai not in used_add_v]
+
+    # Collapse chained move_vias: A -> B followed by B -> C becomes A -> C
+    chains: List[Dict[str, Any]] = []
+    for entry in move_vias:
+        f_spec = entry["from"]
+        t_spec = entry["to"]
+        extended = False
+        for ch in chains:
+            if _via_spec_matches(ch["to"], f_spec, tol=tol):
+                ch["to"] = t_spec
+                extended = True
+                break
+        if not extended:
+            chains.append({"from": f_spec, "to": t_spec})
+    kept_move_v = [
+        ch for ch in chains if not _via_spec_matches(ch["from"], ch["to"], tol=tol)
+    ]
+
+    return {
+        "remove_tracks": kept_rem_t,
+        "add_tracks": kept_add_t,
+        "move_vias": kept_move_v,
+        "remove_vias": kept_rem_v,
+        "add_vias": kept_add_v,
+        "modify_widths": modify_widths,
+        "metadata": patch_data.get("metadata", {}),
+    }
 
 
 def apply_patch_to_kicad(
@@ -62,18 +177,22 @@ def apply_patch_to_kicad(
     out_path: Optional[str] = None,
     tol: float = DEFAULT_MATCH_TOL,
 ) -> Dict[str, Any]:
-    """Apply a DeltaPatch dict to a `.kicad_pcb` via `pcbnew`, refill zones, and save."""
+    """Apply a DeltaPatch dict to a `.kicad_pcb` via `pcbnew`, refill zones, and save.
+
+    Snapshots all existing tracks and vias ONCE before any board.Remove() / board.Add()
+    calls (required for KiCad 10 safety) and consolidates intermediate cross-pass pairs.
+    """
     if pcbnew is None:
         raise RuntimeError(
             "pcbnew is not available in this Python environment. "
             "Run with KiCad's bundled Python to apply patches to .kicad_pcb files."
         )
 
+    consolidated = _consolidate_patch(patch_data, tol=tol)
     board = pcbnew.LoadBoard(pcb_path)
     counts = {
         "removed_tracks": 0,
         "added_tracks": 0,
-        "cancelled_intermediate_tracks": 0,
         "moved_vias": 0,
         "removed_vias": 0,
         "added_vias": 0,
@@ -81,134 +200,81 @@ def apply_patch_to_kicad(
         "unmatched": 0,
     }
 
-    # Snapshot all tracks and vias ONCE before any board.Remove() to avoid
-    # KiCad 10 SWIG GetStart() invalidation and O(N*M) re-traversal.
-    track_snap: List[Tuple[Any, str, str, float, float, float, float]] = []
-    via_snap: List[Tuple[Any, str, float, float]] = []
-    for item in board.GetTracks():
-        if isinstance(item, pcbnew.PCB_VIA):
-            pos = item.GetPosition()
-            via_snap.append((
-                item,
-                item.GetNetname(),
-                pcbnew.ToMM(pos.x),
-                pcbnew.ToMM(pos.y),
-            ))
-        elif isinstance(item, pcbnew.PCB_TRACK):
-            s = item.GetStart()
-            e = item.GetEnd()
-            track_snap.append((
-                item,
-                item.GetNetname(),
-                board.GetLayerName(item.GetLayer()),
-                pcbnew.ToMM(s.x),
-                pcbnew.ToMM(s.y),
-                pcbnew.ToMM(e.x),
-                pcbnew.ToMM(e.y),
-            ))
+    # Snapshot all tracks and vias ONCE before any mutation (KiCad 10 iterator safety)
+    all_items = list(board.GetTracks())
+    snap_tracks: List[Any] = [it for it in all_items if it.Type() == pcbnew.PCB_TRACE_T]
+    snap_vias: List[Any] = [it for it in all_items if it.Type() == pcbnew.PCB_VIA_T]
+    removed_track_ids: set[int] = set()
+    removed_via_ids: set[int] = set()
 
-    pending_adds: List[Dict[str, Any]] = list(patch_data.get("add_tracks", []))
-    used_track_idxs = set()
-    to_remove_tracks: List[Any] = []
-
-    # 1. Match tracks to remove (cancel against pending_adds if produced by an earlier pass)
-    for spec in patch_data.get("remove_tracks", []):
-        net = spec.get("net", "")
-        layer = spec.get("layer", "")
-        x1, y1, x2, y2 = float(spec["x1"]), float(spec["y1"]), float(spec["x2"]), float(spec["y2"])
-        matched_idx = None
-        for idx, (item, n, l, sx, sy, ex, ey) in enumerate(track_snap):
-            if idx in used_track_idxs or n != net or l != layer:
+    # 1. Remove tracks
+    for spec in consolidated.get("remove_tracks", []):
+        matched = None
+        for item in snap_tracks:
+            if id(item) in removed_track_ids:
                 continue
-            if _coords_match(sx, sy, ex, ey, x1, y1, x2, y2, tol=tol):
-                matched_idx = idx
+            if _track_matches(item, spec, tol=tol):
+                matched = item
                 break
-        if matched_idx is not None:
-            used_track_idxs.add(matched_idx)
-            to_remove_tracks.append(track_snap[matched_idx][0])
+        if matched is not None:
+            removed_track_ids.add(id(matched))
+            board.Remove(matched)
             counts["removed_tracks"] += 1
         else:
-            cancel_idx = None
-            for a_idx, add_spec in enumerate(pending_adds):
-                if _track_spec_matches(add_spec, spec, tol=tol):
-                    cancel_idx = a_idx
-                    break
-            if cancel_idx is not None:
-                pending_adds.pop(cancel_idx)
-                counts["cancelled_intermediate_tracks"] += 1
-            else:
-                counts["unmatched"] += 1
+            counts["unmatched"] += 1
 
     # 2. Modify track widths
-    for entry in patch_data.get("modify_widths", []):
+    for entry in consolidated.get("modify_widths", []):
         spec = entry.get("track", {})
         new_w = float(entry["new_width"])
-        net = spec.get("net", "")
-        layer = spec.get("layer", "")
-        x1, y1, x2, y2 = float(spec["x1"]), float(spec["y1"]), float(spec["x2"]), float(spec["y2"])
-        matched_item = None
-        for idx, (item, n, l, sx, sy, ex, ey) in enumerate(track_snap):
-            if idx in used_track_idxs or n != net or l != layer:
+        matched = None
+        for item in snap_tracks:
+            if id(item) in removed_track_ids:
                 continue
-            if _coords_match(sx, sy, ex, ey, x1, y1, x2, y2, tol=tol):
-                matched_item = item
+            if _track_matches(item, spec, tol=tol):
+                matched = item
                 break
-        if matched_item is not None:
-            matched_item.SetWidth(pcbnew.FromMM(new_w))
+        if matched is not None:
+            matched.SetWidth(pcbnew.FromMM(new_w))
             counts["modified_widths"] += 1
         else:
             counts["unmatched"] += 1
 
-    # 3. Move vias (update snapshot coords so chained moves resolve cleanly)
-    removed_via_idxs = set()
-    for entry in patch_data.get("move_vias", []):
+    # 3. Move vias
+    for entry in consolidated.get("move_vias", []):
         from_spec = entry["from"]
         to_spec = entry["to"]
-        net = from_spec.get("net", "")
-        fx, fy = float(from_spec["x"]), float(from_spec["y"])
-        tx, ty = float(to_spec["x"]), float(to_spec["y"])
-        matched_idx = None
-        for idx, (item, n, vx, vy) in enumerate(via_snap):
-            if idx in removed_via_idxs or n != net:
+        matched = None
+        for item in snap_vias:
+            if id(item) in removed_via_ids:
                 continue
-            if abs(vx - fx) <= tol and abs(vy - fy) <= tol:
-                matched_idx = idx
+            if _via_matches(item, from_spec, tol=tol):
+                matched = item
                 break
-        if matched_idx is not None:
-            item = via_snap[matched_idx][0]
-            item.SetPosition(_mm_vec(tx, ty))
-            via_snap[matched_idx] = (item, net, tx, ty)
+        if matched is not None:
+            matched.SetPosition(_mm_vec(float(to_spec["x"]), float(to_spec["y"])))
             counts["moved_vias"] += 1
         else:
             counts["unmatched"] += 1
 
-    # 4. Match vias to remove
-    to_remove_vias: List[Any] = []
-    for spec in patch_data.get("remove_vias", []):
-        net = spec.get("net", "")
-        vx0, vy0 = float(spec["x"]), float(spec["y"])
-        matched_idx = None
-        for idx, (item, n, vx, vy) in enumerate(via_snap):
-            if idx in removed_via_idxs or n != net:
+    # 4. Remove vias
+    for spec in consolidated.get("remove_vias", []):
+        matched = None
+        for item in snap_vias:
+            if id(item) in removed_via_ids:
                 continue
-            if abs(vx - vx0) <= tol and abs(vy - vy0) <= tol:
-                matched_idx = idx
+            if _via_matches(item, spec, tol=tol):
+                matched = item
                 break
-        if matched_idx is not None:
-            removed_via_idxs.add(matched_idx)
-            to_remove_vias.append(via_snap[matched_idx][0])
+        if matched is not None:
+            removed_via_ids.add(id(matched))
+            board.Remove(matched)
             counts["removed_vias"] += 1
         else:
             counts["unmatched"] += 1
 
-    # Execute board removals after all matching is complete
-    for item in to_remove_tracks:
-        board.Remove(item)
-    for item in to_remove_vias:
-        board.Remove(item)
-
     # 5. Add tracks
-    for spec in pending_adds:
+    for spec in consolidated.get("add_tracks", []):
         trk = pcbnew.PCB_TRACK(board)
         trk.SetStart(_mm_vec(float(spec["x1"]), float(spec["y1"])))
         trk.SetEnd(_mm_vec(float(spec["x2"]), float(spec["y2"])))
@@ -222,7 +288,7 @@ def apply_patch_to_kicad(
         counts["added_tracks"] += 1
 
     # 6. Add vias
-    for spec in patch_data.get("add_vias", []):
+    for spec in consolidated.get("add_vias", []):
         via = pcbnew.PCB_VIA(board)
         via.SetPosition(_mm_vec(float(spec["x"]), float(spec["y"])))
         via.SetWidth(pcbnew.FromMM(float(spec["diameter"])))

@@ -348,8 +348,27 @@ def _astar_route_around_cluster(
                 path_nodes.append(cur)
             path_nodes.reverse()
             world_pts: List[Tuple[float, float]] = [to_world(ix, iy) for ix, iy in path_nodes]
-            world_pts[0] = (track.x1, track.y1)
-            world_pts[-1] = (track.x2, track.y2)
+            if len(world_pts) >= 2:
+                # Re-attach exact start/end points via clean 0/45/90 doglegs if off-grid
+                def _snap_dogleg(p_exact: Tuple[float, float], p_grid: Tuple[float, float]) -> List[Tuple[float, float]]:
+                    dx = p_grid[0] - p_exact[0]
+                    dy = p_grid[1] - p_exact[1]
+                    if abs(dx) <= 1e-4 or abs(dy) <= 1e-4 or abs(abs(dx) - abs(dy)) <= 1e-4:
+                        return [p_exact]
+                    diag = min(abs(dx), abs(dy))
+                    sx = 1.0 if dx >= 0 else -1.0
+                    sy = 1.0 if dy >= 0 else -1.0
+                    return [p_exact, (snap_coord(p_exact[0] + sx * diag), snap_coord(p_exact[1] + sy * diag))]
+
+                start_pts = _snap_dogleg((track.x1, track.y1), world_pts[1])
+                end_rev = _snap_dogleg((track.x2, track.y2), world_pts[-2])
+                end_rev.reverse()
+                if len(world_pts) == 2:
+                    world_pts = start_pts + [(track.x2, track.y2)]
+                else:
+                    world_pts = start_pts + world_pts[1:-1] + end_rev
+            else:
+                world_pts = [(track.x1, track.y1), (track.x2, track.y2)]
             return _simplify_grid_path(world_pts, t_width, t_layer, t_net)
         closed.add((ux, uy))
         expansions += 1

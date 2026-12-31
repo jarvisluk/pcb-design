@@ -14,7 +14,7 @@ _SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
-from pcb_optimizer.adapters.kicad_adapter import apply_patch_to_kicad
+from pcb_optimizer.adapters.kicad_adapter import _consolidate_patch, apply_patch_to_kicad
 from pcb_optimizer.cli import main as cli_main
 from pcb_optimizer.passes.pass_angle_staircase import run_angle_staircase
 from pcb_optimizer.passes.pass_antipad_astar import (
@@ -30,6 +30,8 @@ from pcb_optimizer.passes.pass_via_escape import (
     run_via_escape,
 )
 from pcb_optimizer.pcb_opt_core import (
+    CLEARANCE_SAFETY_MARGIN,
+    MIN_CLEARANCE_FLOOR,
     BoardModel,
     DeltaPatch,
     NetGraph,
@@ -38,6 +40,8 @@ from pcb_optimizer.pcb_opt_core import (
     Track,
     Transaction,
     Via,
+    count_bad_angle_segments,
+    is_power_net,
     point_to_seg_dist,
     pt_dist,
 )
@@ -342,6 +346,160 @@ class TestOptimizationPasses(unittest.TestCase):
     def test_kicad_adapter_graceful_without_pcbnew(self) -> None:
         with self.assertRaises(RuntimeError):
             apply_patch_to_kicad("nonexistent.kicad_pcb", {})
+
+    def test_netclass_clearance_floor_and_kicad_pro(self) -> None:
+        # 1. Default clearance floor must be >= 0.135 mm
+        self.assertGreaterEqual(MIN_CLEARANCE_FLOOR, 0.135)
+        self.assertTrue(is_power_net("VBUS_DFP1"))
+        self.assertTrue(is_power_net("+3V3"))
+        self.assertTrue(is_power_net("GND"))
+        self.assertFalse(is_power_net("DFP1_CC2"))
+
+        # 2. Load .kicad_pro with Default=0.12 and PWR_5V=0.20 assigned to VBUS_DFP1
+        pro_data = {
+            "net_settings": {
+                "classes": [
+                    {"name": "Default", "clearance": 0.12},
+                    {"name": "PWR_5V", "clearance": 0.20},
+                ],
+                "netclass_assignments": {
+                    "VBUS_DFP1": ["PWR_5V"],
+                },
+                "netclass_patterns": [
+                    {"netclass": "PWR_5V", "pattern": "VBUS_*"},
+                ],
+            }
+        }
+        with tempfile.TemporaryDirectory() as td:
+            pro_path = os.path.join(td, "board.kicad_pro")
+            with open(pro_path, "w", encoding="utf-8") as fh:
+                json.dump(pro_data, fh)
+            board = BoardModel(
+                pads=[Pad("C48", "1", 5.0, 5.0, 0.6, 0.6, 0.0, "VBUS_DFP1", "F.Cu")],
+                vias=[Via(5.0, 5.0, 0.5, 0.25, "DFP1_CC2", ["F.Cu", "B.Cu"])],
+            )
+            board.load_kicad_pro(pro_path)
+            # Pairwise required clearance = max(0.135, 0.20) + 0.005 = 0.205 mm
+            req = board.required_clearance("DFP1_CC2", "VBUS_DFP1", base_min_clr=0.12)
+            self.assertAlmostEqual(req, 0.20 + CLEARANCE_SAFETY_MARGIN, places=4)
+            # Pattern match works for VBUS_DFP2 too
+            req2 = board.required_clearance("DFP2_CC2", "VBUS_DFP2", base_min_clr=0.12)
+            self.assertAlmostEqual(req2, 0.20 + CLEARANCE_SAFETY_MARGIN, places=4)
+
+            # SpatialGrid rejects a via at 0.15 mm edge clearance (< 0.205 mm)
+            grid = SpatialGrid(cell_size=1.0).build(board)
+            test_via = Via(5.0, 5.70, 0.5, 0.25, "DFP1_CC2", ["F.Cu", "B.Cu"])
+            # edge distance = 0.70 - 0.30 (pad half) - 0.25 (via rad) = 0.15 < 0.205
+            ok, clr, blocker = grid.check_via_clearance(test_via, board, min_clr=0.12)
+            self.assertFalse(ok)
+            self.assertAlmostEqual(clr, 0.15, places=4)
+            self.assertIn("VBUS_DFP1", blocker or "")
+
+            # Even without .kicad_pro, 0.120 mm clearance is rejected (floor >= 0.135 + 0.005 = 0.140)
+            plain_board = BoardModel(
+                pads=[Pad("C54", "1", 5.0, 5.0, 0.6, 0.6, 0.0, "VBUS_DFP2", "F.Cu")],
+            )
+            plain_grid = SpatialGrid(cell_size=1.0).build(plain_board)
+            near_via = Via(5.0, 5.67, 0.5, 0.25, "DFP2_CC2", ["F.Cu", "B.Cu"])
+            # edge distance = 0.67 - 0.30 - 0.25 = 0.120 < 0.140
+            ok2, clr2, _ = plain_grid.check_via_clearance(near_via, plain_board, min_clr=0.12)
+            self.assertFalse(ok2)
+            self.assertAlmostEqual(clr2, 0.12, places=4)
+
+    def test_via_escape_multilayer_pad_radius_no_dangling_stub(self) -> None:
+        # Via inside SMD pad with:
+        # - F.Cu stub to pad center
+        # - tiny 0.0194 mm F.Cu stub completely inside the via copper pad radius
+        # - B.Cu track starting offset by 0.15 mm (inside via radius 0.25 + 0.02 = 0.27)
+        # - In1.Cu track also attached within via radius
+        pad = Pad("U1", "1", 5.0, 5.0, 0.6, 0.6, 0.0, "DFP3_REF", "F.Cu")
+        via = Via(5.0, 5.0, 0.5, 0.25, "DFP3_REF", ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"])
+        stub = Track(5.0, 5.0, 5.0, 5.0, 0.2, "F.Cu", "DFP3_REF")
+        micro_stub = Track(5.0, 5.0, 5.0194, 5.0, 0.2, "F.Cu", "DFP3_REF")
+        exit_b = Track(5.15, 5.0, 8.0, 5.0, 0.2, "B.Cu", "DFP3_REF")
+        exit_in1 = Track(5.0, 5.15, 5.0, 8.0, 0.2, "In1.Cu", "DFP3_REF")
+        p_far_b = Pad("R1", "1", 8.0, 5.0, 0.5, 0.5, 0.0, "DFP3_REF", "B.Cu")
+        p_far_in1 = Pad("R2", "1", 5.0, 8.0, 0.5, 0.5, 0.0, "DFP3_REF", "In1.Cu")
+        board = BoardModel(
+            tracks=[stub, micro_stub, exit_b, exit_in1],
+            vias=[via],
+            pads=[pad, p_far_b, p_far_in1],
+        )
+        res = run_via_escape(board)
+        self.assertEqual(res["committed"], 1, res)
+        # Single 3D connected component across all 3 pads
+        self.assertEqual(len(NetGraph.pad_components(board, "DFP3_REF")), 1)
+        # Zero dangling endpoints (no orphaned 0.0194 mm stub!)
+        self.assertEqual(NetGraph.count_dangling_endpoints(board, nets=["DFP3_REF"]), 0)
+        # Zero new bad-angle segments
+        self.assertEqual(count_bad_angle_segments(board.tracks), 0)
+
+    def test_transaction_rollback_on_bad_angle_and_dangling(self) -> None:
+        # Bad angle guard: replacing a 0° track with a ~20° track must roll back
+        board = BoardModel(
+            tracks=[Track(0.0, 0.0, 2.0, 0.0, 0.2, "F.Cu", "SIG")],
+            pads=[
+                Pad("U1", "1", 0.0, 0.0, 0.5, 0.5, 0.0, "SIG", "F.Cu"),
+                Pad("U2", "1", 2.0, 0.0, 0.5, 0.5, 0.0, "SIG", "F.Cu"),
+            ],
+        )
+        txn = Transaction(board, pass_name="test_angle_guard")
+        ok, err, _ = txn.try_apply(
+            remove_tracks=[board.tracks[0]],
+            add_tracks=[Track(0.0, 0.0, 2.0, 0.7, 0.2, "F.Cu", "SIG")],
+        )
+        self.assertFalse(ok)
+        self.assertIn("new_bad_angle", err or "")
+
+        # Dangling endpoint guard: removing a track bridging two pads must roll back
+        ok2, err2, _ = txn.try_apply(
+            remove_tracks=[board.tracks[0]],
+            add_tracks=[Track(0.0, 0.0, 1.0, 0.0, 0.2, "F.Cu", "SIG")],
+        )
+        self.assertFalse(ok2)
+        self.assertIn("new_dangling_endpoint", err2 or "")
+
+    def test_transaction_rollback_on_loop_0_05mm_snap(self) -> None:
+        # Almost-closed triangle whose gap is 0.04 mm (<= 0.05 mm snap tolerance!)
+        # Under old 0.01 mm tol this would NOT be caught; under 0.05 mm tol it MUST roll back.
+        board = BoardModel(
+            tracks=[
+                Track(0.0, 0.0, 2.0, 0.0, 0.2, "F.Cu", "LOOP_SIG"),
+                Track(2.0, 0.0, 2.0, 2.0, 0.2, "F.Cu", "LOOP_SIG"),
+            ]
+        )
+        txn = Transaction(board, pass_name="test_loop_snap")
+        # Diagonal from (2.0, 2.0) to (0.04, 0.0) leaves a 0.04 mm gap to (0.0, 0.0)
+        ok, err, _ = txn.try_apply(
+            add_tracks=[Track(2.0, 2.0, 0.04, 0.0, 0.2, "F.Cu", "LOOP_SIG")]
+        )
+        self.assertFalse(ok)
+        self.assertIn("new_closed_loop", err or "")
+
+    def test_kicad_adapter_consolidate_patch(self) -> None:
+        mid_trk = {"x1": 1.0, "y1": 0.0, "x2": 2.0, "y2": 0.0, "width": 0.2, "layer": "F.Cu", "net": "N1"}
+        orig_trk = {"x1": 0.0, "y1": 0.0, "x2": 1.0, "y2": 0.0, "width": 0.2, "layer": "F.Cu", "net": "N1"}
+        final_trk = {"x1": 0.0, "y1": 0.0, "x2": 3.0, "y2": 0.0, "width": 0.2, "layer": "F.Cu", "net": "N1"}
+        patch = {
+            "remove_tracks": [orig_trk, mid_trk],
+            "add_tracks": [mid_trk, final_trk],
+            "move_vias": [
+                {"from": {"x": 1.0, "y": 1.0, "net": "N1"}, "to": {"x": 1.5, "y": 1.0, "net": "N1"}},
+                {"from": {"x": 1.5, "y": 1.0, "net": "N1"}, "to": {"x": 2.0, "y": 1.0, "net": "N1"}},
+                {"from": {"x": 3.0, "y": 3.0, "net": "N2"}, "to": {"x": 3.0, "y": 3.0, "net": "N2"}},
+            ],
+            "remove_vias": [],
+            "add_vias": [],
+            "modify_widths": [],
+        }
+        out = _consolidate_patch(patch)
+        self.assertEqual(len(out["remove_tracks"]), 1)
+        self.assertEqual(out["remove_tracks"][0], orig_trk)
+        self.assertEqual(len(out["add_tracks"]), 1)
+        self.assertEqual(out["add_tracks"][0], final_trk)
+        self.assertEqual(len(out["move_vias"]), 1)
+        self.assertEqual(out["move_vias"][0]["from"]["x"], 1.0)
+        self.assertEqual(out["move_vias"][0]["to"]["x"], 2.0)
 
 
 if __name__ == "__main__":

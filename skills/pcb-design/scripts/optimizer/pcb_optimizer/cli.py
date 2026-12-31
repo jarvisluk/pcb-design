@@ -17,9 +17,15 @@ from .passes.pass_angle_staircase import run_angle_staircase
 from .passes.pass_antipad_astar import run_antipad_astar
 from .passes.pass_serpentine_3w import run_serpentine_3w
 from .passes.pass_via_escape import run_via_escape
-from .pcb_opt_core import BoardModel, DeltaPatch
+from .pcb_opt_core import (
+    DEFAULT_MIN_CLEARANCE,
+    MIN_CLEARANCE_FLOOR,
+    BoardModel,
+    DeltaPatch,
+    discover_kicad_pro,
+)
 
-PASS_REGISTRY: Dict[str, Callable[[BoardModel], Dict[str, Any]]] = {
+PASS_REGISTRY: Dict[str, Callable[..., Dict[str, Any]]] = {
     "antipad": run_antipad_astar,
     "via_escape": run_via_escape,
     "angle": run_angle_staircase,
@@ -32,16 +38,18 @@ DEFAULT_PASS_ORDER: List[str] = ["antipad", "via_escape", "angle", "serpentine"]
 def run_pipeline(
     board: BoardModel,
     passes: Optional[List[str]] = None,
+    min_clearance: float = DEFAULT_MIN_CLEARANCE,
 ) -> tuple[DeltaPatch, Dict[str, Any]]:
+    effective_clr = max(float(min_clearance), board.default_clearance, MIN_CLEARANCE_FLOOR)
     selected = passes if passes else list(DEFAULT_PASS_ORDER)
-    combined = DeltaPatch(metadata={"passes": selected})
+    combined = DeltaPatch(metadata={"passes": selected, "min_clearance": effective_clr})
     summary: Dict[str, Any] = {}
 
     for name in selected:
         fn = PASS_REGISTRY.get(name)
         if fn is None:
             raise ValueError(f"Unknown pass: {name!r}. Valid: {list(PASS_REGISTRY)}")
-        res = fn(board)
+        res = fn(board, min_clearance=effective_clr)
         for p in res.get("patches", []):
             combined.remove_tracks.extend(p.remove_tracks)
             combined.add_tracks.extend(p.add_tracks)
@@ -67,6 +75,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--out-patch", required=True, help="Path to write DeltaPatch JSON")
     parser.add_argument("--pcb", default=None, help="Optional .kicad_pcb file to patch via pcbnew")
     parser.add_argument(
+        "--kicad-pro",
+        default=None,
+        help="Optional .kicad_pro file for netclass clearances (auto-discovered if omitted)",
+    )
+    parser.add_argument(
+        "--min-clearance",
+        type=float,
+        default=DEFAULT_MIN_CLEARANCE,
+        help=f"Minimum clearance floor in mm (default: {DEFAULT_MIN_CLEARANCE}, floor: {MIN_CLEARANCE_FLOOR})",
+    )
+    parser.add_argument(
         "--passes",
         default="all",
         help="Comma-separated passes: all | antipad,via_escape,angle,serpentine",
@@ -79,7 +98,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         pass_list = [p.strip() for p in args.passes.split(",") if p.strip()]
 
     board = BoardModel.from_json(args.board)
-    combined_patch, summary = run_pipeline(board, passes=pass_list)
+    pro_path = args.kicad_pro or discover_kicad_pro(args.board)
+    if pro_path is None and args.pcb:
+        pro_path = discover_kicad_pro(args.pcb)
+    if pro_path and os.path.isfile(pro_path):
+        board.load_kicad_pro(pro_path)
+
+    effective_clr = max(float(args.min_clearance), board.default_clearance, MIN_CLEARANCE_FLOOR)
+    combined_patch, summary = run_pipeline(
+        board, passes=pass_list, min_clearance=effective_clr
+    )
 
     out_dir = os.path.dirname(os.path.abspath(args.out_patch))
     if out_dir:
@@ -90,6 +118,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     output: Dict[str, Any] = {
         "board": args.board,
         "out_patch": args.out_patch,
+        "kicad_pro": pro_path,
+        "min_clearance": effective_clr,
         "passes": summary,
         "patch_counts": {
             "remove_tracks": len(combined_patch.remove_tracks),

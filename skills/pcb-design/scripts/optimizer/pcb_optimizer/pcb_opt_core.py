@@ -6,8 +6,11 @@ Pure Python 3 standard library only. All units are millimeters (mm).
 from __future__ import annotations
 
 import copy
+import fnmatch
 import json
 import math
+import os
+import re
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -15,7 +18,17 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 EPS = 1e-6
 COORD_MATCH_TOL = 0.02
 NODE_SNAP_TOL = 0.01
+LOOP_SNAP_TOL = 0.05
+MIN_CLEARANCE_FLOOR = 0.135
+CLEARANCE_SAFETY_MARGIN = 0.005
 DEFAULT_MIN_CLEARANCE = 0.16
+BAD_ANGLE_TOL_DEG = 2.0
+BAD_ANGLE_MIN_LEN = 0.05
+
+_POWER_NET_RE = re.compile(
+    r"^(?:VBUS|PWR|VCC|VDD|AGND|DGND|PGND|GND|\+\d+V\d*|-\d+V\d*)",
+    re.IGNORECASE,
+)
 
 PROTOCOL_SKEW_LIMITS: Dict[str, float] = {
     "USB3": 0.127,
@@ -24,6 +37,132 @@ PROTOCOL_SKEW_LIMITS: Dict[str, float] = {
     "HDMI": 0.127,
     "ETH": 1.27,
 }
+
+
+def is_power_net(net: str) -> bool:
+    """Return True if `net` matches common power/ground naming conventions."""
+    if not net:
+        return False
+    return _POWER_NET_RE.match(net.strip()) is not None
+
+
+def segment_angle_error_45(
+    x1: float, y1: float, x2: float, y2: float
+) -> float:
+    """Return deviation in degrees [0, 22.5] from the nearest multiple of 45 deg."""
+    dx = x2 - x1
+    dy = y2 - y1
+    if dx * dx + dy * dy <= EPS * EPS:
+        return 0.0
+    ang = math.degrees(math.atan2(dy, dx)) % 45.0
+    return min(ang, 45.0 - ang)
+
+
+def is_bad_angle_segment(
+    track: "Track",
+    angle_tol_deg: float = BAD_ANGLE_TOL_DEG,
+    min_len: float = BAD_ANGLE_MIN_LEN,
+) -> bool:
+    """Return True if track length >= min_len and angle deviates > angle_tol_deg from 45 deg."""
+    if track.length() < min_len:
+        return False
+    return segment_angle_error_45(track.x1, track.y1, track.x2, track.y2) > angle_tol_deg
+
+
+def count_bad_angle_segments(
+    tracks: Iterable["Track"],
+    angle_tol_deg: float = BAD_ANGLE_TOL_DEG,
+    min_len: float = BAD_ANGLE_MIN_LEN,
+) -> int:
+    return sum(
+        1 for t in tracks if is_bad_angle_segment(t, angle_tol_deg=angle_tol_deg, min_len=min_len)
+    )
+
+
+def parse_kicad_pro_clearances(pro_path: str) -> Tuple[float, Dict[str, float]]:
+    """Parse KiCad `.kicad_pro` net_settings into (default_clearance, {net: clearance})."""
+    with open(pro_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    net_settings = data.get("net_settings", {}) or {}
+    classes_raw = net_settings.get("classes", []) or []
+    class_clr: Dict[str, float] = {}
+    default_clr = MIN_CLEARANCE_FLOOR
+    for cls_entry in classes_raw:
+        if not isinstance(cls_entry, dict):
+            continue
+        name = str(cls_entry.get("name", ""))
+        clr_val = cls_entry.get("clearance")
+        if clr_val is None:
+            continue
+        clr = float(clr_val)
+        if name:
+            class_clr[name] = clr
+        if name.lower() == "default":
+            default_clr = max(default_clr, clr)
+
+    net_clr: Dict[str, float] = {}
+    assignments = net_settings.get("netclass_assignments", {}) or {}
+    if isinstance(assignments, dict):
+        for net_name, assigned in assignments.items():
+            if isinstance(assigned, str):
+                cls_names = [assigned]
+            elif isinstance(assigned, list):
+                cls_names = [str(c) for c in assigned]
+            else:
+                cls_names = []
+            max_c = default_clr
+            for cname in cls_names:
+                if cname in class_clr:
+                    max_c = max(max_c, class_clr[cname])
+            if max_c > 0.0:
+                net_clr[str(net_name)] = max(net_clr.get(str(net_name), 0.0), max_c)
+
+    patterns = net_settings.get("netclass_patterns", []) or []
+    if isinstance(patterns, list) and patterns:
+        # Store raw pattern rules under a sentinel key or return them via helper
+        pass
+
+    return default_clr, net_clr
+
+
+def parse_kicad_pro_patterns(pro_path: str) -> List[Tuple[str, float]]:
+    """Parse KiCad `.kicad_pro` netclass_patterns into [(glob_pattern, clearance)]."""
+    with open(pro_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    net_settings = data.get("net_settings", {}) or {}
+    classes_raw = net_settings.get("classes", []) or []
+    class_clr: Dict[str, float] = {}
+    for cls_entry in classes_raw:
+        if isinstance(cls_entry, dict) and cls_entry.get("clearance") is not None:
+            class_clr[str(cls_entry.get("name", ""))] = float(cls_entry["clearance"])
+    out: List[Tuple[str, float]] = []
+    for entry in net_settings.get("netclass_patterns", []) or []:
+        if not isinstance(entry, dict):
+            continue
+        pat = str(entry.get("pattern", "")).strip()
+        cname = str(entry.get("netclass", "")).strip()
+        if pat and cname in class_clr:
+            out.append((pat, class_clr[cname]))
+    return out
+
+
+def discover_kicad_pro(search_path: str) -> Optional[str]:
+    """Auto-discover a `.kicad_pro` file next to `search_path`."""
+    if not search_path:
+        return None
+    directory = os.path.dirname(os.path.abspath(search_path))
+    if not os.path.isdir(directory):
+        return None
+    stem = os.path.splitext(os.path.basename(search_path))[0]
+    exact = os.path.join(directory, f"{stem}.kicad_pro")
+    if os.path.isfile(exact):
+        return exact
+    pro_files = sorted(
+        f for f in os.listdir(directory) if f.lower().endswith(".kicad_pro")
+    )
+    if len(pro_files) == 1:
+        return os.path.join(directory, pro_files[0])
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -489,6 +628,9 @@ class BoardModel:
         pads: Optional[List[Pad]] = None,
         diff_pairs: Optional[List[Dict[str, Any]]] = None,
         board_outline: Any = None,
+        netclass_clearances: Optional[Dict[str, float]] = None,
+        netclass_patterns: Optional[List[Tuple[str, float]]] = None,
+        default_clearance: float = MIN_CLEARANCE_FLOOR,
     ) -> None:
         self.tracks: List[Track] = list(tracks or [])
         self.vias: List[Via] = list(vias or [])
@@ -507,7 +649,51 @@ class BoardModel:
                 info["role"] = "n"
                 self.diff_pairs[n_net] = info
         self.board_outline = board_outline
+        self.default_clearance: float = max(float(default_clearance), MIN_CLEARANCE_FLOOR)
+        self.netclass_clearances: Dict[str, float] = dict(netclass_clearances or {})
+        self.netclass_patterns: List[Tuple[str, float]] = list(netclass_patterns or [])
+        self._net_clearance_cache: Dict[str, float] = {}
         self.bbox: Tuple[float, float, float, float] = self._compute_bbox()
+
+    def load_kicad_pro(self, pro_path: str) -> None:
+        """Load netclass clearance rules from a KiCad `.kicad_pro` file."""
+        default_clr, net_clr = parse_kicad_pro_clearances(pro_path)
+        patterns = parse_kicad_pro_patterns(pro_path)
+        self.default_clearance = max(self.default_clearance, default_clr, MIN_CLEARANCE_FLOOR)
+        for net_name, clr in net_clr.items():
+            self.netclass_clearances[net_name] = max(
+                self.netclass_clearances.get(net_name, 0.0), clr
+            )
+        self.netclass_patterns.extend(patterns)
+        self._net_clearance_cache.clear()
+
+    def get_net_clearance(self, net: str, default: float = MIN_CLEARANCE_FLOOR) -> float:
+        """Return effective netclass clearance (without safety margin) for `net`."""
+        base = max(default, self.default_clearance, MIN_CLEARANCE_FLOOR)
+        cached = self._net_clearance_cache.get(net)
+        if cached is not None:
+            return cached if cached >= base else base
+        clr = self.netclass_clearances.get(net, 0.0)
+        for pat, pclr in self.netclass_patterns:
+            if fnmatch.fnmatchcase(net, pat) and pclr > clr:
+                clr = pclr
+        if is_power_net(net) and clr < MIN_CLEARANCE_FLOOR:
+            clr = MIN_CLEARANCE_FLOOR
+        self._net_clearance_cache[net] = clr
+        return clr if clr >= base else base
+
+    def required_clearance(
+        self,
+        net_a: str,
+        net_b: str,
+        base_min_clr: float = DEFAULT_MIN_CLEARANCE,
+        safety_margin: float = CLEARANCE_SAFETY_MARGIN,
+    ) -> float:
+        """Return pairwise required clearance: max(class_a, class_b) + safety_margin."""
+        base = max(float(base_min_clr), self.default_clearance, MIN_CLEARANCE_FLOOR)
+        ca = self.get_net_clearance(net_a, default=base)
+        cb = self.get_net_clearance(net_b, default=base)
+        return max(ca, cb) + safety_margin
 
     def _compute_bbox(self, margin: float = 1.0) -> Tuple[float, float, float, float]:
         if isinstance(self.board_outline, dict):
@@ -941,12 +1127,75 @@ class SpatialGrid:
         vias_store: Optional[Dict[int, Via]] = None,
     ) -> Tuple[bool, float, Optional[str]]:
         margin = max(1.0, min_clr + track.width + 0.5)
-        clr, blocker = self.min_clearance_for_track(
-            track, board, search_margin=margin,
-            ignore_track_idxs=ignore_track_idxs, ignore_via_idxs=ignore_via_idxs,
-            tracks_store=tracks_store, vias_store=vias_store,
-        )
-        return (clr + EPS >= min_clr), clr, blocker
+        t_idxs, v_idxs, p_idxs = self.query_bbox(*track.bbox(pad=margin))
+        hw = track.width * 0.5
+        t_net = track.net
+        t_layer = track.layer
+        tx1, ty1, tx2, ty2 = track.x1, track.y1, track.x2, track.y2
+        b_tracks = board.tracks
+        b_vias = board.vias
+        b_pads = board.pads
+        n_tracks = len(b_tracks)
+        n_vias = len(b_vias)
+        n_pads = len(b_pads)
+        t_min_x = (tx1 if tx1 < tx2 else tx2) - hw
+        t_max_x = (tx1 if tx1 > tx2 else tx2) + hw
+        t_min_y = (ty1 if ty1 < ty2 else ty2) - hw
+        t_max_y = (ty1 if ty1 > ty2 else ty2) + hw
+
+        best = float("inf")
+        blocker: Optional[str] = None
+        for idx in t_idxs:
+            if ignore_track_idxs is not None and idx in ignore_track_idxs:
+                continue
+            other = tracks_store.get(idx) if tracks_store is not None else (b_tracks[idx] if idx < n_tracks else None)
+            if other is None or other.net == t_net or other.layer != t_layer:
+                continue
+            ohw = other.width * 0.5
+            if (
+                (other.x1 if other.x1 > other.x2 else other.x2) + ohw + margin < t_min_x
+                or (other.x1 if other.x1 < other.x2 else other.x2) - ohw - margin > t_max_x
+                or (other.y1 if other.y1 > other.y2 else other.y2) + ohw + margin < t_min_y
+                or (other.y1 if other.y1 < other.y2 else other.y2) - ohw - margin > t_max_y
+            ):
+                continue
+            d = seg_to_seg_dist(tx1, ty1, tx2, ty2, other.x1, other.y1, other.x2, other.y2) - (hw + ohw)
+            req = board.required_clearance(t_net, other.net, base_min_clr=min_clr)
+            if d + EPS < req:
+                return False, d, f"track:{other.net}:{other.layer}"
+            if d < best:
+                best = d
+                blocker = f"track:{other.net}:{other.layer}"
+
+        for idx in v_idxs:
+            if ignore_via_idxs is not None and idx in ignore_via_idxs:
+                continue
+            via = vias_store.get(idx) if vias_store is not None else (b_vias[idx] if idx < n_vias else None)
+            if via is None or via.net == t_net or not layers_overlap([t_layer], via.layers):
+                continue
+            d = point_to_seg_dist(via.x, via.y, tx1, ty1, tx2, ty2) - (hw + via.radius)
+            req = board.required_clearance(t_net, via.net, base_min_clr=min_clr)
+            if d + EPS < req:
+                return False, d, f"via:{via.net}"
+            if d < best:
+                best = d
+                blocker = f"via:{via.net}"
+
+        for idx in p_idxs:
+            if idx >= n_pads:
+                continue
+            pad = b_pads[idx]
+            if pad.net == t_net or not pad.covers_layer(t_layer):
+                continue
+            d = pad.distance_to_segment(tx1, ty1, tx2, ty2) - hw
+            req = board.required_clearance(t_net, pad.net, base_min_clr=min_clr)
+            if d + EPS < req:
+                return False, d, f"pad:{pad.ref}.{pad.pin}:{pad.net}"
+            if d < best:
+                best = d
+                blocker = f"pad:{pad.ref}.{pad.pin}:{pad.net}"
+
+        return True, best, blocker
 
     def check_via_clearance(
         self,
@@ -959,12 +1208,62 @@ class SpatialGrid:
         vias_store: Optional[Dict[int, Via]] = None,
     ) -> Tuple[bool, float, Optional[str]]:
         margin = max(1.0, min_clr + via.diameter + 0.5)
-        clr, blocker = self.min_clearance_for_via(
-            via, board, search_margin=margin,
-            ignore_track_idxs=ignore_track_idxs, ignore_via_idxs=ignore_via_idxs,
-            tracks_store=tracks_store, vias_store=vias_store,
-        )
-        return (clr + EPS >= min_clr), clr, blocker
+        t_idxs, v_idxs, p_idxs = self.query_bbox(*via.bbox(pad=margin))
+        v_net = via.net
+        v_layers = via.layers
+        vx, vy, vr = via.x, via.y, via.radius
+        b_tracks = board.tracks
+        b_vias = board.vias
+        b_pads = board.pads
+        n_tracks = len(b_tracks)
+        n_vias = len(b_vias)
+        n_pads = len(b_pads)
+
+        best = float("inf")
+        blocker: Optional[str] = None
+        for idx in t_idxs:
+            if ignore_track_idxs is not None and idx in ignore_track_idxs:
+                continue
+            t = tracks_store.get(idx) if tracks_store is not None else (b_tracks[idx] if idx < n_tracks else None)
+            if t is None or t.net == v_net or not layers_overlap([t.layer], v_layers):
+                continue
+            d = point_to_seg_dist(vx, vy, t.x1, t.y1, t.x2, t.y2) - (vr + t.width * 0.5)
+            req = board.required_clearance(v_net, t.net, base_min_clr=min_clr)
+            if d + EPS < req:
+                return False, d, f"track:{t.net}:{t.layer}"
+            if d < best:
+                best = d
+                blocker = f"track:{t.net}:{t.layer}"
+
+        for idx in v_idxs:
+            if ignore_via_idxs is not None and idx in ignore_via_idxs:
+                continue
+            other = vias_store.get(idx) if vias_store is not None else (b_vias[idx] if idx < n_vias else None)
+            if other is None or other.net == v_net or not layers_overlap(v_layers, other.layers):
+                continue
+            d = pt_dist(vx, vy, other.x, other.y) - (vr + other.radius)
+            req = board.required_clearance(v_net, other.net, base_min_clr=min_clr)
+            if d + EPS < req:
+                return False, d, f"via:{other.net}"
+            if d < best:
+                best = d
+                blocker = f"via:{other.net}"
+
+        for idx in p_idxs:
+            if idx >= n_pads:
+                continue
+            pad = b_pads[idx]
+            if pad.net == v_net or not layers_overlap(pad.layers_list(), v_layers):
+                continue
+            d = pad.distance_to_point(vx, vy) - vr
+            req = board.required_clearance(v_net, pad.net, base_min_clr=min_clr)
+            if d + EPS < req:
+                return False, d, f"pad:{pad.ref}.{pad.pin}:{pad.net}"
+            if d < best:
+                best = d
+                blocker = f"pad:{pad.ref}.{pad.pin}:{pad.net}"
+
+        return True, best, blocker
 
 
 # ---------------------------------------------------------------------------
@@ -1007,26 +1306,97 @@ class NetGraph:
             adj[key][v].append((u, i))
         return adj
 
+    @staticmethod
+    def _build_snapped_adjacency(
+        board: BoardModel,
+        net: Optional[str] = None,
+        layer: Optional[str] = None,
+        tol: float = LOOP_SNAP_TOL,
+        nets: Optional[Iterable[str]] = None,
+        tracks: Optional[Sequence[Track]] = None,
+    ) -> Dict[Tuple[str, str], Dict[int, List[Tuple[int, int]]]]:
+        """Build adjacency per (net, layer) with exact Euclidean `<= tol` vertex snapping."""
+        net_set = set(nets) if nets is not None else None
+        src_tracks = tracks if tracks is not None else board.tracks
+        grouped: Dict[Tuple[str, str], List[Tuple[int, Track]]] = defaultdict(list)
+        for i, t in enumerate(src_tracks):
+            if net is not None and t.net != net:
+                continue
+            if net_set is not None and t.net not in net_set:
+                continue
+            if layer is not None and t.layer != layer:
+                continue
+            if t.length() <= EPS:
+                continue
+            grouped[(t.net, t.layer)].append((i, t))
+
+        adj_map: Dict[Tuple[str, str], Dict[int, List[Tuple[int, int]]]] = {}
+        inv = 1.0 / max(tol, 1e-6)
+        tol_sq = tol * tol
+        for key, items in grouped.items():
+            # Assign raw endpoint IDs: 2*k, 2*k+1
+            parent = list(range(2 * len(items)))
+
+            def find(a: int) -> int:
+                while parent[a] != a:
+                    parent[a] = parent[parent[a]]
+                    a = parent[a]
+                return a
+
+            buckets: Dict[Tuple[int, int], List[Tuple[float, float, int]]] = {}
+            for k, (_tid, t) in enumerate(items):
+                for ep_idx, (px, py) in ((2 * k, (t.x1, t.y1)), (2 * k + 1, (t.x2, t.y2))):
+                    cx = math.floor(px * inv)
+                    cy = math.floor(py * inv)
+                    for dx in (-1, 0, 1):
+                        for dy in (-1, 0, 1):
+                            nbrs = buckets.get((cx + dx, cy + dy))
+                            if not nbrs:
+                                continue
+                            for ox, oy, oid in nbrs:
+                                ddx = px - ox
+                                ddy = py - oy
+                                if ddx * ddx + ddy * ddy <= tol_sq:
+                                    ra, rb = find(ep_idx), find(oid)
+                                    if ra != rb:
+                                        parent[ra] = rb
+                    b = buckets.get((cx, cy))
+                    if b is None:
+                        buckets[(cx, cy)] = [(px, py, ep_idx)]
+                    else:
+                        b.append((px, py, ep_idx))
+
+            adj: Dict[int, List[Tuple[int, int]]] = defaultdict(list)
+            for k, (tid, _t) in enumerate(items):
+                u = find(2 * k)
+                v = find(2 * k + 1)
+                if u == v:
+                    continue
+                adj[u].append((v, tid))
+                adj[v].append((u, tid))
+            if adj:
+                adj_map[key] = adj
+        return adj_map
+
     @classmethod
     def count_loops(
         cls,
         board: BoardModel,
         nets: Optional[Iterable[str]] = None,
-        tol: float = NODE_SNAP_TOL,
+        tol: float = LOOP_SNAP_TOL,
         tracks: Optional[Sequence[Track]] = None,
     ) -> int:
         """Count independent fundamental cycles (cyclomatic number) per (net, layer)."""
         net_set = set(nets) if nets is not None else None
-        adj_map = cls.build_adjacency(board, tol=tol, nets=net_set, tracks=tracks)
+        adj_map = cls._build_snapped_adjacency(board, tol=tol, nets=net_set, tracks=tracks)
         total_cycles = 0
         for (n, _layer), adj in adj_map.items():
             if net_set is not None and n not in net_set:
                 continue
-            visited: Set[Tuple[int, int]] = set()
+            visited: Set[int] = set()
             for start in adj:
                 if start in visited:
                     continue
-                # BFS component: cyclomatic number = E - V + 1
                 queue = deque([start])
                 visited.add(start)
                 nodes = 0
@@ -1050,20 +1420,20 @@ class NetGraph:
         board: BoardModel,
         net: Optional[str] = None,
         layer: Optional[str] = None,
-        tol: float = NODE_SNAP_TOL,
+        tol: float = LOOP_SNAP_TOL,
     ) -> List[Dict[str, Any]]:
         """Return list of cycle summaries per (net, layer)."""
-        adj_map = cls.build_adjacency(board, net=net, layer=layer, tol=tol)
+        adj_map = cls._build_snapped_adjacency(board, net=net, layer=layer, tol=tol)
         loops: List[Dict[str, Any]] = []
         for (n, lyr), adj in adj_map.items():
-            visited: Set[Tuple[int, int]] = set()
+            visited: Set[int] = set()
             for start in adj:
                 if start in visited:
                     continue
                 queue = deque([start])
                 visited.add(start)
                 edge_ids: Set[int] = set()
-                comp_nodes: List[Tuple[int, int]] = []
+                comp_nodes: List[int] = []
                 while queue:
                     u = queue.popleft()
                     comp_nodes.append(u)
@@ -1161,31 +1531,40 @@ class NetGraph:
         layer: Optional[str] = None,
         tol: float = NODE_SNAP_TOL,
         anchor_tol: float = 0.03,
+        nets: Optional[Iterable[str]] = None,
+        tracks: Optional[Sequence[Track]] = None,
     ) -> List[Dict[str, Any]]:
         """Detect degree-1 endpoints not anchored to a same-net pad or via."""
-        adj_map = cls.build_adjacency(board, net=net, layer=layer, tol=tol)
+        adj_map = cls.build_adjacency(
+            board, net=net, layer=layer, tol=tol, nets=nets, tracks=tracks
+        )
+        net_set = set(nets) if nets is not None else ({net} if net is not None else None)
         dangling: List[Dict[str, Any]] = []
 
         pads_by_net: Dict[str, List[Pad]] = defaultdict(list)
         for p in board.pads:
-            pads_by_net[p.net].append(p)
+            if net_set is None or p.net in net_set:
+                pads_by_net[p.net].append(p)
         vias_by_net: Dict[str, List[Via]] = defaultdict(list)
         for v in board.vias:
-            vias_by_net[v.net].append(v)
+            if net_set is None or v.net in net_set:
+                vias_by_net[v.net].append(v)
 
         for (n, lyr), adj in adj_map.items():
+            p_list = pads_by_net.get(n, ())
+            v_list = vias_by_net.get(n, ())
             for nk, nbrs in adj.items():
                 if len(nbrs) != 1:
                     continue
                 x = nk[0] * tol
                 y = nk[1] * tol
                 anchored = False
-                for p in pads_by_net.get(n, ()):
+                for p in p_list:
                     if p.covers_layer(lyr) and p.distance_to_point(x, y) <= anchor_tol:
                         anchored = True
                         break
                 if not anchored:
-                    for v in vias_by_net.get(n, ()):
+                    for v in v_list:
                         if layers_overlap([lyr], v.layers) and pt_dist(x, y, v.x, v.y) <= v.radius + anchor_tol:
                             anchored = True
                             break
@@ -1200,6 +1579,21 @@ class NetGraph:
                         }
                     )
         return dangling
+
+    @classmethod
+    def count_dangling_endpoints(
+        cls,
+        board: BoardModel,
+        nets: Optional[Iterable[str]] = None,
+        tol: float = NODE_SNAP_TOL,
+        anchor_tol: float = 0.03,
+        tracks: Optional[Sequence[Track]] = None,
+    ) -> int:
+        return len(
+            cls.detect_dangling_endpoints(
+                board, nets=nets, tol=tol, anchor_tol=anchor_tol, tracks=tracks
+            )
+        )
 
     @classmethod
     def pad_components(cls, board: BoardModel, net: str, tol: float = 0.05) -> List[Set[str]]:
@@ -1657,15 +2051,28 @@ class Transaction:
 
         # Pre-mutation metrics strictly scoped to affected nets + local ROI
         pre_aff_tracks = self._affected_tracks_snapshot(affected_nets)
-        pre_loops = NetGraph.count_loops(self.board, nets=affected_nets, tracks=pre_aff_tracks)
+        pre_loops = NetGraph.count_loops(
+            self.board, nets=affected_nets, tol=LOOP_SNAP_TOL, tracks=pre_aff_tracks
+        )
         pre_overlaps = NetGraph.count_overlaps(
             self.board, nets=affected_nets, roi_bbox=roi_bbox, tracks=pre_aff_tracks
         )
         pre_skews = self._compute_affected_skews(affected_nets)
+        check_conn = bool(require_connectivity or rem_t_idxs or move_v_items or rem_v_idxs)
+        pre_dangling = (
+            NetGraph.count_dangling_endpoints(
+                self.board, nets=affected_nets, tracks=pre_aff_tracks
+            )
+            if check_conn
+            else 0
+        )
         pre_pad_comps = (
             {n: len(NetGraph.pad_components(self.board, n)) for n in affected_nets}
-            if require_connectivity
+            if check_conn
             else {}
+        )
+        pre_bad_angles = count_bad_angle_segments(
+            self.board.tracks[idx] for idx in rem_t_idxs
         )
 
         # Surgical undo state (no deepcopy of full board!)
@@ -1822,9 +2229,11 @@ class Transaction:
                     f"clearance_violation:add_via:{v.net}:{clr:.4f}<{self.min_clearance:.4f}:{blocker}"
                 )
 
-        # (b) Zero new closed loops (affected nets only)
+        # (b) Zero new closed loops (affected nets only, 0.05 mm Euclidean snap)
         post_aff_tracks = self._affected_tracks_snapshot(affected_nets)
-        post_loops = NetGraph.count_loops(self.board, nets=affected_nets, tracks=post_aff_tracks)
+        post_loops = NetGraph.count_loops(
+            self.board, nets=affected_nets, tol=LOOP_SNAP_TOL, tracks=post_aff_tracks
+        )
         if post_loops > pre_loops:
             return rollback(f"new_closed_loop:{pre_loops}->{post_loops}")
 
@@ -1858,8 +2267,18 @@ class Transaction:
                             f"diff_skew_increased:{name}:{pre_s:.4f}->{post_s:.4f}"
                         )
 
-        # Optional: verify pad connectivity didn't split
-        if require_connectivity:
+        # (e) Zero new non-45° bad_angle segments (length >= 0.05 mm, outside 2° tol)
+        post_bad_angles = count_bad_angle_segments(new_tracks)
+        if post_bad_angles > pre_bad_angles:
+            return rollback(f"new_bad_angle:{pre_bad_angles}->{post_bad_angles}")
+
+        # (f) Strict post-commit connectivity & dangling-endpoint invariant
+        if check_conn:
+            post_dangling = NetGraph.count_dangling_endpoints(
+                self.board, nets=affected_nets, tracks=post_aff_tracks
+            )
+            if post_dangling > pre_dangling:
+                return rollback(f"new_dangling_endpoint:{pre_dangling}->{post_dangling}")
             for n in affected_nets:
                 post_c = len(NetGraph.pad_components(self.board, n))
                 if post_c > pre_pad_comps.get(n, post_c):
