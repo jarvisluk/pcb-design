@@ -26,6 +26,7 @@ from pcb_optimizer.passes.pass_serpentine_3w import (
     run_serpentine_3w,
 )
 from pcb_optimizer.passes.pass_via_escape import (
+    _octilinear_dogleg,
     find_drill_in_pad_vias,
     run_via_escape,
 )
@@ -41,6 +42,7 @@ from pcb_optimizer.pcb_opt_core import (
     Transaction,
     Via,
     count_bad_angle_segments,
+    count_bad_vertex_angles,
     is_power_net,
     point_to_seg_dist,
     pt_dist,
@@ -500,6 +502,134 @@ class TestOptimizationPasses(unittest.TestCase):
         self.assertEqual(len(out["move_vias"]), 1)
         self.assertEqual(out["move_vias"][0]["from"]["x"], 1.0)
         self.assertEqual(out["move_vias"][0]["to"]["x"], 2.0)
+
+    def test_exact_obb_rectangular_pad_clearance(self) -> None:
+        # 1. Axis-aligned rectangular SMD pad C54 (1.2 x 0.6 mm) on VBUS_DFP2
+        # Via edge distance to long edge at y = 5.0 + 0.30 = 5.30:
+        # via diameter 0.50 (r = 0.25) centered at (5.0, 5.67) -> edge clearance = 0.120 mm
+        pad_c54 = Pad.from_dict({
+            "ref": "C54", "pin": "1", "x": 5.0, "y": 5.0,
+            "w": 1.2, "h": 0.6, "drill": 0.0, "net": "VBUS_DFP2", "layer": "F.Cu",
+        })
+        board = BoardModel(pads=[pad_c54])
+        grid = SpatialGrid(cell_size=1.0).build(board)
+        via_bad = Via(5.0, 5.67, 0.5, 0.25, "DFP2_CC2", ["F.Cu", "B.Cu"])
+        ok, clr, blocker = grid.check_via_clearance(via_bad, board, min_clr=0.127)
+        self.assertFalse(ok)
+        self.assertAlmostEqual(clr, 0.120, places=4)
+        self.assertIn("C54.1:VBUS_DFP2", blocker or "")
+
+        # Via safely at 0.17 mm clearance passes
+        via_ok = Via(5.0, 5.72, 0.5, 0.25, "DFP2_CC2", ["F.Cu", "B.Cu"])
+        ok_good, clr_good, _ = grid.check_via_clearance(via_ok, board, min_clr=0.127)
+        self.assertTrue(ok_good)
+        self.assertAlmostEqual(clr_good, 0.170, places=4)
+
+        # 2. Rotated rectangular SMD pad C48 (1.2 x 0.6 mm rotated 90 deg -> 0.6 x 1.2 effective)
+        pad_c48 = Pad.from_dict({
+            "ref": "C48", "pin": "1", "x": 10.0, "y": 5.0,
+            "sx": 1.2, "sy": 0.6, "angle": 90.0, "drill": 0.0, "net": "VBUS_DFP1", "layer": "F.Cu",
+        })
+        bx0, by0, bx1, by1 = pad_c48.bbox()
+        self.assertAlmostEqual(bx1 - bx0, 0.6, places=4)
+        self.assertAlmostEqual(by1 - by0, 1.2, places=4)
+        board_rot = BoardModel(pads=[pad_c48])
+        grid_rot = SpatialGrid(cell_size=1.0).build(board_rot)
+        # Long edge is now at x = 10.30; via at x = 10.67 has edge clearance 0.120 mm -> REJECTED
+        via_rot_bad = Via(10.67, 5.40, 0.5, 0.25, "DFP1_CC2", ["F.Cu", "B.Cu"])
+        ok_r, clr_r, blocker_r = grid_rot.check_via_clearance(via_rot_bad, board_rot, min_clr=0.127)
+        self.assertFalse(ok_r)
+        self.assertAlmostEqual(clr_r, 0.120, places=4)
+        self.assertIn("C48.1:VBUS_DFP1", blocker_r or "")
+
+    def test_bad_vertex_angle_rollback_and_dogleg_orientation(self) -> None:
+        # 1. Verify count_bad_vertex_angles classification
+        pad = Pad("U1", "1", 0.0, 0.0, 0.5, 0.5, 0.0, "N1", "F.Cu")
+        board = BoardModel(pads=[pad])
+        # Obtuse 135° bend -> 0 bad
+        self.assertEqual(
+            count_bad_vertex_angles(
+                board,
+                affected_nets={"N1"},
+                tracks=[Track(0, 0, 1, 0, 0.2, "F.Cu", "N1"), Track(1, 0, 2, 1, 0.2, "F.Cu", "N1")],
+            ),
+            0,
+        )
+        # Acute 45° hairpin -> 1 bad
+        self.assertEqual(
+            count_bad_vertex_angles(
+                board,
+                affected_nets={"N1"},
+                tracks=[Track(0, 0, 1, 0, 0.2, "F.Cu", "N1"), Track(1, 0, 0, 1, 0.2, "F.Cu", "N1")],
+            ),
+            1,
+        )
+        # Sharp 90° corner NOT on pad/via -> 1 bad
+        self.assertEqual(
+            count_bad_vertex_angles(
+                board,
+                affected_nets={"N1"},
+                tracks=[Track(1, 0, 2, 0, 0.2, "F.Cu", "N1"), Track(2, 0, 2, 1, 0.2, "F.Cu", "N1")],
+            ),
+            1,
+        )
+        # Sharp 90° corner ON pad -> 0 bad
+        self.assertEqual(
+            count_bad_vertex_angles(
+                board,
+                affected_nets={"N1"},
+                tracks=[Track(-1, 0, 0, 0, 0.2, "F.Cu", "N1"), Track(0, 0, 0, 1, 0.2, "F.Cu", "N1")],
+            ),
+            0,
+        )
+
+        # 2. Transaction rolls back when adding a segment that creates an acute 45° or 90° turn
+        b_txn = BoardModel(tracks=[Track(0.0, 0.0, 2.0, 0.0, 0.2, "F.Cu", "SIG")])
+        txn = Transaction(b_txn, pass_name="test_vertex_guard")
+        ok, err, _ = txn.try_apply(
+            add_tracks=[Track(2.0, 0.0, 1.0, 1.0, 0.2, "F.Cu", "SIG")]
+        )
+        self.assertFalse(ok)
+        self.assertIn("new_bad_vertex_angle", err or "")
+
+        ok90, err90, _ = txn.try_apply(
+            add_tracks=[Track(2.0, 0.0, 2.0, 1.0, 0.2, "F.Cu", "SIG")]
+        )
+        self.assertFalse(ok90)
+        self.assertIn("new_bad_vertex_angle", err90 or "")
+
+        # 3. _octilinear_dogleg picks the H/V-first orientation to form a 135° obtuse bend at p_other
+        # Existing track comes from (-2, 0) to p_other=(0, 0) going +x.
+        # Target new_via is at (2, 1):
+        #   45°-first: (0,0)->(1,1)->(2,1) gives 135° at (0,0) and 135° at (1,1) -> 0 bad
+        # Target new_via is at (2, 1) coming FROM (0,0) when existing track is (-1, -1)->(0,0):
+        #   45°-first: (0,0)->(1,1) is 180° collinear, then (1,1)->(2,1) is 135° -> 0 bad
+        # Target new_via is at (2, 1) when existing track is (0, -2)->(0, 0) going +y:
+        #   45°-first: (0,0)->(1,1) gives 135° (0 bad)
+        #   H/V-first: (0,0)->(1,0) gives 90° sharp corner (1 bad)!
+        existing = [Track(0.0, -2.0, 0.0, 0.0, 0.2, "F.Cu", "DG")]
+        b_dg = BoardModel(tracks=existing)
+        segs = _octilinear_dogleg(
+            0.0, 0.0, 2.0, 1.0, 0.2, "F.Cu", "DG",
+            board=b_dg, context_tracks=existing,
+        )
+        self.assertEqual(len(segs), 2)
+        self.assertEqual(
+            count_bad_vertex_angles(b_dg, affected_nets={"DG"}, tracks=existing + segs),
+            0,
+        )
+        # Reverse order: starting from (2, 1) to p_other=(0, 0) where existing goes +y from (0,-2) to (0,0):
+        #   45°-first from (2,1): (2,1)->(1,0)->(0,0) hits (0,0) horizontally -> 90° BAD!
+        #   H/V-first from (2,1): (2,1)->(1,1)->(0,0) hits (0,0) diagonally -> 135° GOOD!
+        segs_rev = _octilinear_dogleg(
+            2.0, 1.0, 0.0, 0.0, 0.2, "F.Cu", "DG",
+            board=b_dg, context_tracks=existing,
+        )
+        self.assertEqual(len(segs_rev), 2)
+        self.assertEqual(
+            count_bad_vertex_angles(b_dg, affected_nets={"DG"}, tracks=existing + segs_rev),
+            0,
+        )
 
 
 if __name__ == "__main__":

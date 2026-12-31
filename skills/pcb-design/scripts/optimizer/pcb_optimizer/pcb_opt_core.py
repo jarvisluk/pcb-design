@@ -21,9 +21,12 @@ NODE_SNAP_TOL = 0.01
 LOOP_SNAP_TOL = 0.05
 MIN_CLEARANCE_FLOOR = 0.135
 CLEARANCE_SAFETY_MARGIN = 0.005
+PAD_VIA_SAFETY_MARGIN = 0.015
 DEFAULT_MIN_CLEARANCE = 0.16
 BAD_ANGLE_TOL_DEG = 2.0
 BAD_ANGLE_MIN_LEN = 0.05
+VERTEX_SNAP_TOL = 0.02
+VERTEX_ANCHOR_TOL = 0.05
 
 _POWER_NET_RE = re.compile(
     r"^(?:VBUS|PWR|VCC|VDD|AGND|DGND|PGND|GND|\+\d+V\d*|-\d+V\d*)",
@@ -79,6 +82,160 @@ def count_bad_angle_segments(
     )
 
 
+def count_bad_vertex_angles(
+    board: "BoardModel",
+    affected_nets: Optional[Iterable[str]] = None,
+    tracks: Optional[Sequence["Track"]] = None,
+    pads: Optional[Sequence["Pad"]] = None,
+    vias: Optional[Sequence["Via"]] = None,
+    snap_tol: float = VERTEX_SNAP_TOL,
+    min_len: float = BAD_ANGLE_MIN_LEN,
+    angle_tol_deg: float = BAD_ANGLE_TOL_DEG,
+    anchor_tol: float = VERTEX_ANCHOR_TOL,
+) -> int:
+    """Count bad vertex turn angles between adjacent same-net, same-layer segments.
+
+    At every shared vertex (snapped within `snap_tol`), checks each pair of
+    incident segments (both with length >= `min_len`). Flags a pair if the
+    interior angle between the two outgoing vectors from the vertex is:
+      - acute (< 90 - angle_tol_deg, i.e. < 88°),
+      - a sharp 90° corner (88°..92°) NOT located on a same-net pad or via, OR
+      - off-45° (deviation from nearest multiple of 45° > angle_tol_deg, i.e. > 2°).
+    """
+    net_set: Optional[Set[str]] = set(affected_nets) if affected_nets is not None else None
+    src_tracks = tracks if tracks is not None else board.tracks
+    src_pads = pads if pads is not None else board.pads
+    src_vias = vias if vias is not None else board.vias
+
+    # Group eligible segments by (net, layer)
+    grouped: Dict[Tuple[str, str], List["Track"]] = defaultdict(list)
+    for t in src_tracks:
+        if net_set is not None and t.net not in net_set:
+            continue
+        if t.length() < min_len:
+            continue
+        grouped[(t.net, t.layer)].append(t)
+
+    if not grouped:
+        return 0
+
+    pads_by_net: Dict[str, List["Pad"]] = defaultdict(list)
+    for p in src_pads:
+        if net_set is None or p.net in net_set:
+            pads_by_net[p.net].append(p)
+    vias_by_net: Dict[str, List["Via"]] = defaultdict(list)
+    for v in src_vias:
+        if net_set is None or v.net in net_set:
+            vias_by_net[v.net].append(v)
+
+    bad_count = 0
+    inv = 1.0 / max(snap_tol, 1e-6)
+    tol_sq = snap_tol * snap_tol
+    acute_thresh = 90.0 - angle_tol_deg
+    ninety_hi = 90.0 + angle_tol_deg
+
+    for (net, lyr), segs in grouped.items():
+        if len(segs) < 2:
+            continue
+        # Union-find to cluster endpoints within Euclidean `snap_tol`
+        n_ep = 2 * len(segs)
+        parent = list(range(n_ep))
+
+        def find(a: int) -> int:
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+
+        buckets: Dict[Tuple[int, int], List[Tuple[float, float, int]]] = {}
+        ep_coords: List[Tuple[float, float]] = []
+        ep_dirs: List[Tuple[float, float]] = []  # unit vector pointing FROM vertex along segment
+        for k, t in enumerate(segs):
+            dx = t.x2 - t.x1
+            dy = t.y2 - t.y1
+            length = math.hypot(dx, dy)
+            ux, uy = dx / length, dy / length
+            ep_coords.append((t.x1, t.y1))
+            ep_dirs.append((ux, uy))
+            ep_coords.append((t.x2, t.y2))
+            ep_dirs.append((-ux, -uy))
+
+            for ep_idx, (px, py) in ((2 * k, (t.x1, t.y1)), (2 * k + 1, (t.x2, t.y2))):
+                cx = math.floor(px * inv)
+                cy = math.floor(py * inv)
+                for ox_c in (-1, 0, 1):
+                    for oy_c in (-1, 0, 1):
+                        nbrs = buckets.get((cx + ox_c, cy + oy_c))
+                        if not nbrs:
+                            continue
+                        for ox, oy, oid in nbrs:
+                            ddx = px - ox
+                            ddy = py - oy
+                            if ddx * ddx + ddy * ddy <= tol_sq:
+                                ra, rb = find(ep_idx), find(oid)
+                                if ra != rb:
+                                    parent[ra] = rb
+                b = buckets.get((cx, cy))
+                if b is None:
+                    buckets[(cx, cy)] = [(px, py, ep_idx)]
+                else:
+                    b.append((px, py, ep_idx))
+
+        clusters: Dict[int, List[int]] = defaultdict(list)
+        for ep_idx in range(n_ep):
+            clusters[find(ep_idx)].append(ep_idx)
+
+        p_list = pads_by_net.get(net, ())
+        v_list = vias_by_net.get(net, ())
+
+        for ep_list in clusters.values():
+            m = len(ep_list)
+            if m < 2:
+                continue
+            # Vertex representative position
+            vx = sum(ep_coords[i][0] for i in ep_list) / m
+            vy = sum(ep_coords[i][1] for i in ep_list) / m
+            anchored: Optional[bool] = None
+
+            for a in range(m):
+                ia = ep_list[a]
+                seg_a = ia >> 1
+                uax, uay = ep_dirs[ia]
+                for b in range(a + 1, m):
+                    ib = ep_list[b]
+                    if (ib >> 1) == seg_a:
+                        continue
+                    ubx, uby = ep_dirs[ib]
+                    dot = uax * ubx + uay * uby
+                    if dot > 1.0:
+                        dot = 1.0
+                    elif dot < -1.0:
+                        dot = -1.0
+                    ang = math.degrees(math.acos(dot))
+                    if ang < acute_thresh:
+                        bad_count += 1
+                    elif ang <= ninety_hi:
+                        if anchored is None:
+                            anchored = False
+                            for p in p_list:
+                                if p.covers_layer(lyr) and p.distance_to_point(vx, vy) <= anchor_tol:
+                                    anchored = True
+                                    break
+                            if not anchored:
+                                for v in v_list:
+                                    if layers_overlap([lyr], v.layers) and pt_dist(vx, vy, v.x, v.y) <= v.radius + anchor_tol:
+                                        anchored = True
+                                        break
+                        if not anchored:
+                            bad_count += 1
+                    else:
+                        rem = ang % 45.0
+                        if angle_tol_deg < rem < (45.0 - angle_tol_deg):
+                            bad_count += 1
+
+    return bad_count
+
+
 def parse_kicad_pro_clearances(pro_path: str) -> Tuple[float, Dict[str, float]]:
     """Parse KiCad `.kicad_pro` net_settings into (default_clearance, {net: clearance})."""
     with open(pro_path, "r", encoding="utf-8") as fh:
@@ -117,11 +274,6 @@ def parse_kicad_pro_clearances(pro_path: str) -> Tuple[float, Dict[str, float]]:
             if max_c > 0.0:
                 net_clr[str(net_name)] = max(net_clr.get(str(net_name), 0.0), max_c)
 
-    patterns = net_settings.get("netclass_patterns", []) or []
-    if isinstance(patterns, list) and patterns:
-        # Store raw pattern rules under a sentinel key or return them via helper
-        pass
-
     return default_clr, net_clr
 
 
@@ -140,9 +292,16 @@ def parse_kicad_pro_patterns(pro_path: str) -> List[Tuple[str, float]]:
         if not isinstance(entry, dict):
             continue
         pat = str(entry.get("pattern", "")).strip()
-        cname = str(entry.get("netclass", "")).strip()
-        if pat and cname in class_clr:
-            out.append((pat, class_clr[cname]))
+        raw_cls = entry.get("netclass", "")
+        if isinstance(raw_cls, list):
+            cls_names = [str(c).strip() for c in raw_cls]
+        else:
+            cls_names = [str(raw_cls).strip()]
+        if not pat:
+            continue
+        for cname in cls_names:
+            if cname in class_clr:
+                out.append((pat, class_clr[cname]))
     return out
 
 
@@ -314,6 +473,57 @@ def seg_to_rect_dist(
     return d
 
 
+def _point_to_obb_dist(
+    px: float,
+    py: float,
+    cx: float,
+    cy: float,
+    half_w: float,
+    half_h: float,
+    rotation_deg: float = 0.0,
+) -> float:
+    """Exact Euclidean distance from point (px, py) to an oriented rectangle (0 inside)."""
+    dx = px - cx
+    dy = py - cy
+    if abs(rotation_deg) > EPS:
+        rad = math.radians(-rotation_deg)
+        c = math.cos(rad)
+        s = math.sin(rad)
+        lx = dx * c - dy * s
+        ly = dx * s + dy * c
+    else:
+        lx, ly = dx, dy
+    rx = max(abs(lx) - half_w, 0.0)
+    ry = max(abs(ly) - half_h, 0.0)
+    return math.hypot(rx, ry)
+
+
+def _seg_to_obb_dist(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    cx: float,
+    cy: float,
+    half_w: float,
+    half_h: float,
+    rotation_deg: float = 0.0,
+) -> float:
+    """Exact Euclidean distance from segment (x1,y1)-(x2,y2) to an oriented rectangle."""
+    if abs(rotation_deg) > EPS:
+        rad = math.radians(-rotation_deg)
+        c = math.cos(rad)
+        s = math.sin(rad)
+        dx1, dy1 = x1 - cx, y1 - cy
+        dx2, dy2 = x2 - cx, y2 - cy
+        lx1 = dx1 * c - dy1 * s
+        ly1 = dx1 * s + dy1 * c
+        lx2 = dx2 * c - dy2 * s
+        ly2 = dx2 * s + dy2 * c
+        return seg_to_rect_dist(lx1, ly1, lx2, ly2, 0.0, 0.0, half_w, half_h)
+    return seg_to_rect_dist(x1, y1, x2, y2, cx, cy, half_w, half_h)
+
+
 def collinear_overlap_length(
     a: "Track", b: "Track", angle_tol_deg: float = 2.0, perp_tol: float = 0.015
 ) -> float:
@@ -480,6 +690,7 @@ class Pad:
     drill: float
     net: str
     layer: str
+    rotation: float = 0.0
 
     def is_smd(self) -> bool:
         return self.drill <= EPS and self.layer != "*.Cu"
@@ -496,15 +707,22 @@ class Pad:
         return [self.layer]
 
     def bbox(self, pad: float = 0.0) -> Tuple[float, float, float, float]:
-        hw = self.width * 0.5 + pad
-        hh = self.height * 0.5 + pad
+        if abs(self.rotation) <= EPS:
+            hw = self.width * 0.5 + pad
+            hh = self.height * 0.5 + pad
+        else:
+            rad = math.radians(self.rotation)
+            ca = abs(math.cos(rad))
+            sa = abs(math.sin(rad))
+            hw = (self.width * ca + self.height * sa) * 0.5 + pad
+            hh = (self.width * sa + self.height * ca) * 0.5 + pad
         return (self.x - hw, self.y - hh, self.x + hw, self.y + hh)
 
     def distance_to_point(self, px: float, py: float) -> float:
         if abs(self.width - self.height) <= EPS and self.drill > EPS:
             return max(0.0, pt_dist(px, py, self.x, self.y) - self.width * 0.5)
-        return point_to_rect_dist(
-            px, py, self.x, self.y, self.width * 0.5, self.height * 0.5
+        return _point_to_obb_dist(
+            px, py, self.x, self.y, self.width * 0.5, self.height * 0.5, self.rotation
         )
 
     def distance_to_segment(
@@ -515,12 +733,12 @@ class Pad:
                 0.0,
                 point_to_seg_dist(self.x, self.y, x1, y1, x2, y2) - self.width * 0.5,
             )
-        return seg_to_rect_dist(
-            x1, y1, x2, y2, self.x, self.y, self.width * 0.5, self.height * 0.5
+        return _seg_to_obb_dist(
+            x1, y1, x2, y2, self.x, self.y, self.width * 0.5, self.height * 0.5, self.rotation
         )
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "ref": self.ref,
             "pin": self.pin,
             "x": snap_coord(self.x),
@@ -531,19 +749,28 @@ class Pad:
             "net": self.net,
             "layer": self.layer,
         }
+        if abs(self.rotation) > EPS:
+            d["rotation"] = snap_coord(self.rotation)
+        return d
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Pad":
+        raw_w = d.get("width", d.get("w", d.get("sx")))
+        raw_h = d.get("height", d.get("h", d.get("sy")))
+        if raw_w is None or raw_h is None:
+            raise KeyError("Pad dict must specify width/w/sx and height/h/sy")
+        raw_rot = d.get("rotation", d.get("rot", d.get("angle", 0.0)))
         return cls(
             ref=str(d.get("ref", "")),
             pin=str(d.get("pin", "")),
             x=float(d["x"]),
             y=float(d["y"]),
-            width=float(d["width"]),
-            height=float(d["height"]),
+            width=float(raw_w),
+            height=float(raw_h),
             drill=float(d.get("drill", 0.0)),
             net=str(d.get("net", "")),
             layer=str(d.get("layer", "F.Cu")),
+            rotation=float(raw_rot),
         )
 
 
@@ -1188,7 +1415,10 @@ class SpatialGrid:
             if pad.net == t_net or not pad.covers_layer(t_layer):
                 continue
             d = pad.distance_to_segment(tx1, ty1, tx2, ty2) - hw
-            req = board.required_clearance(t_net, pad.net, base_min_clr=min_clr)
+            req = max(
+                board.required_clearance(t_net, pad.net, base_min_clr=min_clr),
+                DEFAULT_MIN_CLEARANCE,
+            )
             if d + EPS < req:
                 return False, d, f"pad:{pad.ref}.{pad.pin}:{pad.net}"
             if d < best:
@@ -1256,7 +1486,11 @@ class SpatialGrid:
             if pad.net == v_net or not layers_overlap(pad.layers_list(), v_layers):
                 continue
             d = pad.distance_to_point(vx, vy) - vr
-            req = board.required_clearance(v_net, pad.net, base_min_clr=min_clr)
+            pad_margin = PAD_VIA_SAFETY_MARGIN if pad.is_smd() else 0.0
+            req = max(
+                board.required_clearance(v_net, pad.net, base_min_clr=min_clr) + pad_margin,
+                DEFAULT_MIN_CLEARANCE,
+            )
             if d + EPS < req:
                 return False, d, f"pad:{pad.ref}.{pad.pin}:{pad.net}"
             if d < best:
@@ -1533,6 +1767,8 @@ class NetGraph:
         anchor_tol: float = 0.03,
         nets: Optional[Iterable[str]] = None,
         tracks: Optional[Sequence[Track]] = None,
+        pads: Optional[Sequence[Pad]] = None,
+        vias: Optional[Sequence[Via]] = None,
     ) -> List[Dict[str, Any]]:
         """Detect degree-1 endpoints not anchored to a same-net pad or via."""
         adj_map = cls.build_adjacency(
@@ -1541,12 +1777,14 @@ class NetGraph:
         net_set = set(nets) if nets is not None else ({net} if net is not None else None)
         dangling: List[Dict[str, Any]] = []
 
+        src_pads = pads if pads is not None else board.pads
+        src_vias = vias if vias is not None else board.vias
         pads_by_net: Dict[str, List[Pad]] = defaultdict(list)
-        for p in board.pads:
+        for p in src_pads:
             if net_set is None or p.net in net_set:
                 pads_by_net[p.net].append(p)
         vias_by_net: Dict[str, List[Via]] = defaultdict(list)
-        for v in board.vias:
+        for v in src_vias:
             if net_set is None or v.net in net_set:
                 vias_by_net[v.net].append(v)
 
@@ -1588,21 +1826,43 @@ class NetGraph:
         tol: float = NODE_SNAP_TOL,
         anchor_tol: float = 0.03,
         tracks: Optional[Sequence[Track]] = None,
+        pads: Optional[Sequence[Pad]] = None,
+        vias: Optional[Sequence[Via]] = None,
     ) -> int:
         return len(
             cls.detect_dangling_endpoints(
-                board, nets=nets, tol=tol, anchor_tol=anchor_tol, tracks=tracks
+                board,
+                nets=nets,
+                tol=tol,
+                anchor_tol=anchor_tol,
+                tracks=tracks,
+                pads=pads,
+                vias=vias,
             )
         )
 
     @classmethod
-    def pad_components(cls, board: BoardModel, net: str, tol: float = 0.05) -> List[Set[str]]:
+    def pad_components(
+        cls,
+        board: BoardModel,
+        net: str,
+        tol: float = 0.05,
+        tracks: Optional[Sequence[Track]] = None,
+        vias: Optional[Sequence[Via]] = None,
+        pads: Optional[Sequence[Pad]] = None,
+    ) -> List[Set[str]]:
         """Return connected components of pads (by ref.pin) on `net` in 3D."""
-        pads = [p for p in board.pads if p.net == net]
-        if not pads:
+        src_pads = pads if pads is not None else board.pads
+        p_list = [p for p in src_pads if p.net == net]
+        if not p_list:
             return []
-        tracks = [t for t in board.tracks if t.net == net]
-        vias = [v for v in board.vias if v.net == net]
+        src_tracks = tracks if tracks is not None else board.tracks
+        t_list = [t for t in src_tracks if t.net == net]
+        src_vias = vias if vias is not None else board.vias
+        v_list = [v for v in src_vias if v.net == net]
+        pads = p_list
+        tracks = t_list
+        vias = v_list
 
         # Build union-find over nodes: track endpoints, vias, pads
         parent: Dict[Any, Any] = {}
@@ -1737,6 +1997,8 @@ class Transaction:
         self._tracks_by_net: Dict[str, Set[int]] = defaultdict(set)
         self._id_to_via: Dict[int, Via] = {}
         self._via_obj_to_id: Dict[int, int] = {}
+        self._vias_by_net: Dict[str, Set[int]] = defaultdict(set)
+        self._pads_by_net: Dict[str, List[Pad]] = defaultdict(list)
         self._next_tid = 0
         self._next_vid = 0
         self._init_indices()
@@ -1748,6 +2010,8 @@ class Transaction:
         self._tracks_by_net.clear()
         self._id_to_via.clear()
         self._via_obj_to_id.clear()
+        self._vias_by_net.clear()
+        self._pads_by_net.clear()
         self._next_tid = 0
         self._next_vid = 0
 
@@ -1764,9 +2028,11 @@ class Transaction:
             self._next_vid += 1
             self._id_to_via[gid] = v
             self._via_obj_to_id[id(v)] = gid
+            self._vias_by_net[v.net].add(gid)
             self.grid.add_via(gid, v)
 
         for i, p in enumerate(self.board.pads):
+            self._pads_by_net[p.net].append(p)
             self.grid.add_pad(i, p)
 
     def _affected_tracks_snapshot(self, nets: Set[str]) -> List[Track]:
@@ -1780,6 +2046,28 @@ class Transaction:
                     t = id_to_track.get(gid)
                     if t is not None:
                         out.append(t)
+        return out
+
+    def _affected_vias_snapshot(self, nets: Set[str]) -> List[Via]:
+        out: List[Via] = []
+        id_to_via = self._id_to_via
+        by_net = self._vias_by_net
+        for n in nets:
+            gids = by_net.get(n)
+            if gids:
+                for gid in gids:
+                    v = id_to_via.get(gid)
+                    if v is not None:
+                        out.append(v)
+        return out
+
+    def _affected_pads_snapshot(self, nets: Set[str]) -> List[Pad]:
+        out: List[Pad] = []
+        by_net = self._pads_by_net
+        for n in nets:
+            plist = by_net.get(n)
+            if plist:
+                out.extend(plist)
         return out
 
     def _compute_affected_skews(self, affected_nets: Set[str]) -> Dict[str, Dict[str, Any]]:
@@ -1893,6 +2181,7 @@ class Transaction:
         self._next_vid += 1
         self._id_to_via[gid] = v
         self._via_obj_to_id[id(v)] = gid
+        self._vias_by_net[v.net].add(gid)
         self.grid.add_via(gid, v)
         return gid
 
@@ -1900,6 +2189,9 @@ class Transaction:
         gid = self._via_obj_to_id.pop(id(v), None)
         if gid is not None:
             self._id_to_via.pop(gid, None)
+            s = self._vias_by_net.get(v.net)
+            if s is not None:
+                s.discard(gid)
             self.grid.remove_via(gid)
         return gid
 
@@ -2051,6 +2343,8 @@ class Transaction:
 
         # Pre-mutation metrics strictly scoped to affected nets + local ROI
         pre_aff_tracks = self._affected_tracks_snapshot(affected_nets)
+        pre_aff_vias = self._affected_vias_snapshot(affected_nets)
+        pre_aff_pads = self._affected_pads_snapshot(affected_nets)
         pre_loops = NetGraph.count_loops(
             self.board, nets=affected_nets, tol=LOOP_SNAP_TOL, tracks=pre_aff_tracks
         )
@@ -2061,18 +2355,40 @@ class Transaction:
         check_conn = bool(require_connectivity or rem_t_idxs or move_v_items or rem_v_idxs)
         pre_dangling = (
             NetGraph.count_dangling_endpoints(
-                self.board, nets=affected_nets, tracks=pre_aff_tracks
+                self.board,
+                nets=affected_nets,
+                tracks=pre_aff_tracks,
+                pads=pre_aff_pads,
+                vias=pre_aff_vias,
             )
             if check_conn
             else 0
         )
         pre_pad_comps = (
-            {n: len(NetGraph.pad_components(self.board, n)) for n in affected_nets}
+            {
+                n: len(
+                    NetGraph.pad_components(
+                        self.board,
+                        n,
+                        tracks=pre_aff_tracks,
+                        vias=pre_aff_vias,
+                        pads=pre_aff_pads,
+                    )
+                )
+                for n in affected_nets
+            }
             if check_conn
             else {}
         )
         pre_bad_angles = count_bad_angle_segments(
             self.board.tracks[idx] for idx in rem_t_idxs
+        )
+        pre_bad_vertex = count_bad_vertex_angles(
+            self.board,
+            affected_nets=affected_nets,
+            tracks=pre_aff_tracks,
+            pads=pre_aff_pads,
+            vias=pre_aff_vias,
         )
 
         # Surgical undo state (no deepcopy of full board!)
@@ -2272,15 +2588,43 @@ class Transaction:
         if post_bad_angles > pre_bad_angles:
             return rollback(f"new_bad_angle:{pre_bad_angles}->{post_bad_angles}")
 
+        # (e2) Zero new bad vertex turn angles at shared same-net/same-layer vertices
+        post_aff_vias = (
+            self._affected_vias_snapshot(affected_nets)
+            if (moved_v_objs or saved_rem_vias or new_vias)
+            else pre_aff_vias
+        )
+        post_bad_vertex = count_bad_vertex_angles(
+            self.board,
+            affected_nets=affected_nets,
+            tracks=post_aff_tracks,
+            pads=pre_aff_pads,
+            vias=post_aff_vias,
+        )
+        if post_bad_vertex > pre_bad_vertex:
+            return rollback(f"new_bad_vertex_angle:{pre_bad_vertex}->{post_bad_vertex}")
+
         # (f) Strict post-commit connectivity & dangling-endpoint invariant
         if check_conn:
             post_dangling = NetGraph.count_dangling_endpoints(
-                self.board, nets=affected_nets, tracks=post_aff_tracks
+                self.board,
+                nets=affected_nets,
+                tracks=post_aff_tracks,
+                pads=pre_aff_pads,
+                vias=post_aff_vias,
             )
             if post_dangling > pre_dangling:
                 return rollback(f"new_dangling_endpoint:{pre_dangling}->{post_dangling}")
             for n in affected_nets:
-                post_c = len(NetGraph.pad_components(self.board, n))
+                post_c = len(
+                    NetGraph.pad_components(
+                        self.board,
+                        n,
+                        tracks=post_aff_tracks,
+                        vias=post_aff_vias,
+                        pads=pre_aff_pads,
+                    )
+                )
                 if post_c > pre_pad_comps.get(n, post_c):
                     return rollback(
                         f"connectivity_split:{n}:{pre_pad_comps[n]}->{post_c}"
