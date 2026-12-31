@@ -607,23 +607,30 @@ class BoardModel:
 # ---------------------------------------------------------------------------
 
 class SpatialGrid:
-    """Fast 2D uniform grid hash for clearance queries."""
+    """Fast 2D uniform grid hash for incremental clearance queries."""
 
     def __init__(self, cell_size: float = 1.0) -> None:
         self.cell_size = float(cell_size)
+        self._inv_cell = 1.0 / self.cell_size
         self._tracks: Dict[Tuple[int, int], List[int]] = defaultdict(list)
         self._vias: Dict[Tuple[int, int], List[int]] = defaultdict(list)
         self._pads: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        self._track_cells: Dict[int, List[Tuple[int, int]]] = {}
+        self._via_cells: Dict[int, List[Tuple[int, int]]] = {}
+        self._pad_cells: Dict[int, List[Tuple[int, int]]] = {}
 
     def clear(self) -> None:
         self._tracks.clear()
         self._vias.clear()
         self._pads.clear()
+        self._track_cells.clear()
+        self._via_cells.clear()
+        self._pad_cells.clear()
 
     def _cell_range(
         self, min_x: float, min_y: float, max_x: float, max_y: float
     ) -> Tuple[int, int, int, int]:
-        inv = 1.0 / self.cell_size
+        inv = self._inv_cell
         return (
             math.floor(min_x * inv),
             math.floor(min_y * inv),
@@ -632,22 +639,96 @@ class SpatialGrid:
         )
 
     def add_track(self, idx: int, track: Track) -> None:
+        if idx in self._track_cells:
+            self.remove_track(idx)
         x0, y0, x1, y1 = self._cell_range(*track.bbox())
+        cells: List[Tuple[int, int]] = []
+        tracks_map = self._tracks
         for cx in range(x0, x1 + 1):
             for cy in range(y0, y1 + 1):
-                self._tracks[(cx, cy)].append(idx)
+                cell = (cx, cy)
+                tracks_map[cell].append(idx)
+                cells.append(cell)
+        self._track_cells[idx] = cells
+
+    def remove_track(self, idx: int) -> None:
+        cells = self._track_cells.pop(idx, None)
+        if not cells:
+            return
+        tracks_map = self._tracks
+        for cell in cells:
+            bucket = tracks_map.get(cell)
+            if bucket is not None:
+                try:
+                    bucket.remove(idx)
+                except ValueError:
+                    pass
+                if not bucket:
+                    del tracks_map[cell]
+
+    def update_track(self, idx: int, track: Track) -> None:
+        self.remove_track(idx)
+        self.add_track(idx, track)
 
     def add_via(self, idx: int, via: Via) -> None:
+        if idx in self._via_cells:
+            self.remove_via(idx)
         x0, y0, x1, y1 = self._cell_range(*via.bbox())
+        cells: List[Tuple[int, int]] = []
+        vias_map = self._vias
         for cx in range(x0, x1 + 1):
             for cy in range(y0, y1 + 1):
-                self._vias[(cx, cy)].append(idx)
+                cell = (cx, cy)
+                vias_map[cell].append(idx)
+                cells.append(cell)
+        self._via_cells[idx] = cells
+
+    def remove_via(self, idx: int) -> None:
+        cells = self._via_cells.pop(idx, None)
+        if not cells:
+            return
+        vias_map = self._vias
+        for cell in cells:
+            bucket = vias_map.get(cell)
+            if bucket is not None:
+                try:
+                    bucket.remove(idx)
+                except ValueError:
+                    pass
+                if not bucket:
+                    del vias_map[cell]
+
+    def update_via(self, idx: int, via: Via) -> None:
+        self.remove_via(idx)
+        self.add_via(idx, via)
 
     def add_pad(self, idx: int, pad: Pad) -> None:
+        if idx in self._pad_cells:
+            self.remove_pad(idx)
         x0, y0, x1, y1 = self._cell_range(*pad.bbox())
+        cells: List[Tuple[int, int]] = []
+        pads_map = self._pads
         for cx in range(x0, x1 + 1):
             for cy in range(y0, y1 + 1):
-                self._pads[(cx, cy)].append(idx)
+                cell = (cx, cy)
+                pads_map[cell].append(idx)
+                cells.append(cell)
+        self._pad_cells[idx] = cells
+
+    def remove_pad(self, idx: int) -> None:
+        cells = self._pad_cells.pop(idx, None)
+        if not cells:
+            return
+        pads_map = self._pads
+        for cell in cells:
+            bucket = pads_map.get(cell)
+            if bucket is not None:
+                try:
+                    bucket.remove(idx)
+                except ValueError:
+                    pass
+                if not bucket:
+                    del pads_map[cell]
 
     def build(self, board: BoardModel) -> "SpatialGrid":
         self.clear()
@@ -666,15 +747,21 @@ class SpatialGrid:
         t_idxs: Set[int] = set()
         v_idxs: Set[int] = set()
         p_idxs: Set[int] = set()
+        tracks_map = self._tracks
+        vias_map = self._vias
+        pads_map = self._pads
         for cx in range(x0, x1 + 1):
             for cy in range(y0, y1 + 1):
                 cell = (cx, cy)
-                if cell in self._tracks:
-                    t_idxs.update(self._tracks[cell])
-                if cell in self._vias:
-                    v_idxs.update(self._vias[cell])
-                if cell in self._pads:
-                    p_idxs.update(self._pads[cell])
+                bt = tracks_map.get(cell)
+                if bt is not None:
+                    t_idxs.update(bt)
+                bv = vias_map.get(cell)
+                if bv is not None:
+                    v_idxs.update(bv)
+                bp = pads_map.get(cell)
+                if bp is not None:
+                    p_idxs.update(bp)
         return t_idxs, v_idxs, p_idxs
 
     def min_clearance_for_track(
@@ -684,50 +771,85 @@ class SpatialGrid:
         search_margin: float = 1.0,
         ignore_track_idxs: Optional[Set[int]] = None,
         ignore_via_idxs: Optional[Set[int]] = None,
+        tracks_store: Optional[Dict[int, Track]] = None,
+        vias_store: Optional[Dict[int, Via]] = None,
     ) -> Tuple[float, Optional[str]]:
         t_idxs, v_idxs, p_idxs = self.query_bbox(*track.bbox(pad=search_margin))
         best = float("inf")
         blocker: Optional[str] = None
-        ignore_t = ignore_track_idxs or set()
-        ignore_v = ignore_via_idxs or set()
+        ignore_t = ignore_track_idxs
+        ignore_v = ignore_via_idxs
         hw = track.width * 0.5
+        t_net = track.net
+        t_layer = track.layer
+        tx1, ty1, tx2, ty2 = track.x1, track.y1, track.x2, track.y2
+        b_tracks = board.tracks
+        b_vias = board.vias
+        b_pads = board.pads
+        n_tracks = len(b_tracks)
+        n_vias = len(b_vias)
+        n_pads = len(b_pads)
+
+        t_min_x = (tx1 if tx1 < tx2 else tx2) - hw
+        t_max_x = (tx1 if tx1 > tx2 else tx2) + hw
+        t_min_y = (ty1 if ty1 < ty2 else ty2) - hw
+        t_max_y = (ty1 if ty1 > ty2 else ty2) + hw
 
         for idx in t_idxs:
-            if idx in ignore_t or idx >= len(board.tracks):
+            if ignore_t is not None and idx in ignore_t:
                 continue
-            other = board.tracks[idx]
-            if other.net == track.net or other.layer != track.layer:
+            if tracks_store is not None:
+                other = tracks_store.get(idx)
+                if other is None:
+                    continue
+            else:
+                if idx >= n_tracks:
+                    continue
+                other = b_tracks[idx]
+            if other.net == t_net or other.layer != t_layer:
+                continue
+            ohw = other.width * 0.5
+            pad_limit = search_margin if best == float("inf") else (best if best < search_margin else search_margin)
+            if (
+                (other.x1 if other.x1 > other.x2 else other.x2) + ohw + pad_limit < t_min_x
+                or (other.x1 if other.x1 < other.x2 else other.x2) - ohw - pad_limit > t_max_x
+                or (other.y1 if other.y1 > other.y2 else other.y2) + ohw + pad_limit < t_min_y
+                or (other.y1 if other.y1 < other.y2 else other.y2) - ohw - pad_limit > t_max_y
+            ):
                 continue
             d = seg_to_seg_dist(
-                track.x1, track.y1, track.x2, track.y2,
+                tx1, ty1, tx2, ty2,
                 other.x1, other.y1, other.x2, other.y2,
-            ) - (hw + other.width * 0.5)
+            ) - (hw + ohw)
             if d < best:
                 best = d
                 blocker = f"track:{other.net}:{other.layer}"
 
         for idx in v_idxs:
-            if idx in ignore_v or idx >= len(board.vias):
+            if ignore_v is not None and idx in ignore_v:
                 continue
-            via = board.vias[idx]
-            if via.net == track.net or not layers_overlap([track.layer], via.layers):
+            if vias_store is not None:
+                via = vias_store.get(idx)
+                if via is None:
+                    continue
+            else:
+                if idx >= n_vias:
+                    continue
+                via = b_vias[idx]
+            if via.net == t_net or not layers_overlap([t_layer], via.layers):
                 continue
-            d = point_to_seg_dist(
-                via.x, via.y, track.x1, track.y1, track.x2, track.y2
-            ) - (hw + via.radius)
+            d = point_to_seg_dist(via.x, via.y, tx1, ty1, tx2, ty2) - (hw + via.radius)
             if d < best:
                 best = d
                 blocker = f"via:{via.net}"
 
         for idx in p_idxs:
-            if idx >= len(board.pads):
+            if idx >= n_pads:
                 continue
-            pad = board.pads[idx]
-            if pad.net == track.net or not pad.covers_layer(track.layer):
+            pad = b_pads[idx]
+            if pad.net == t_net or not pad.covers_layer(t_layer):
                 continue
-            d = pad.distance_to_segment(
-                track.x1, track.y1, track.x2, track.y2
-            ) - hw
+            d = pad.distance_to_segment(tx1, ty1, tx2, ty2) - hw
             if d < best:
                 best = d
                 blocker = f"pad:{pad.ref}.{pad.pin}:{pad.net}"
@@ -741,44 +863,67 @@ class SpatialGrid:
         search_margin: float = 1.0,
         ignore_track_idxs: Optional[Set[int]] = None,
         ignore_via_idxs: Optional[Set[int]] = None,
+        tracks_store: Optional[Dict[int, Track]] = None,
+        vias_store: Optional[Dict[int, Via]] = None,
     ) -> Tuple[float, Optional[str]]:
         t_idxs, v_idxs, p_idxs = self.query_bbox(*via.bbox(pad=search_margin))
         best = float("inf")
         blocker: Optional[str] = None
-        ignore_t = ignore_track_idxs or set()
-        ignore_v = ignore_via_idxs or set()
+        ignore_t = ignore_track_idxs
+        ignore_v = ignore_via_idxs
+        v_net = via.net
+        v_layers = via.layers
+        vx, vy, vr = via.x, via.y, via.radius
+        b_tracks = board.tracks
+        b_vias = board.vias
+        b_pads = board.pads
+        n_tracks = len(b_tracks)
+        n_vias = len(b_vias)
+        n_pads = len(b_pads)
 
         for idx in t_idxs:
-            if idx in ignore_t or idx >= len(board.tracks):
+            if ignore_t is not None and idx in ignore_t:
                 continue
-            t = board.tracks[idx]
-            if t.net == via.net or not layers_overlap([t.layer], via.layers):
+            if tracks_store is not None:
+                t = tracks_store.get(idx)
+                if t is None:
+                    continue
+            else:
+                if idx >= n_tracks:
+                    continue
+                t = b_tracks[idx]
+            if t.net == v_net or not layers_overlap([t.layer], v_layers):
                 continue
-            d = point_to_seg_dist(via.x, via.y, t.x1, t.y1, t.x2, t.y2) - (
-                via.radius + t.width * 0.5
-            )
+            d = point_to_seg_dist(vx, vy, t.x1, t.y1, t.x2, t.y2) - (vr + t.width * 0.5)
             if d < best:
                 best = d
                 blocker = f"track:{t.net}:{t.layer}"
 
         for idx in v_idxs:
-            if idx in ignore_v or idx >= len(board.vias):
+            if ignore_v is not None and idx in ignore_v:
                 continue
-            other = board.vias[idx]
-            if other.net == via.net or not layers_overlap(via.layers, other.layers):
+            if vias_store is not None:
+                other = vias_store.get(idx)
+                if other is None:
+                    continue
+            else:
+                if idx >= n_vias:
+                    continue
+                other = b_vias[idx]
+            if other.net == v_net or not layers_overlap(v_layers, other.layers):
                 continue
-            d = pt_dist(via.x, via.y, other.x, other.y) - (via.radius + other.radius)
+            d = pt_dist(vx, vy, other.x, other.y) - (vr + other.radius)
             if d < best:
                 best = d
                 blocker = f"via:{other.net}"
 
         for idx in p_idxs:
-            if idx >= len(board.pads):
+            if idx >= n_pads:
                 continue
-            pad = board.pads[idx]
-            if pad.net == via.net or not layers_overlap(pad.layers_list(), via.layers):
+            pad = b_pads[idx]
+            if pad.net == v_net or not layers_overlap(pad.layers_list(), v_layers):
                 continue
-            d = pad.distance_to_point(via.x, via.y) - via.radius
+            d = pad.distance_to_point(vx, vy) - vr
             if d < best:
                 best = d
                 blocker = f"pad:{pad.ref}.{pad.pin}:{pad.net}"
@@ -792,11 +937,14 @@ class SpatialGrid:
         min_clr: float = DEFAULT_MIN_CLEARANCE,
         ignore_track_idxs: Optional[Set[int]] = None,
         ignore_via_idxs: Optional[Set[int]] = None,
+        tracks_store: Optional[Dict[int, Track]] = None,
+        vias_store: Optional[Dict[int, Via]] = None,
     ) -> Tuple[bool, float, Optional[str]]:
         margin = max(1.0, min_clr + track.width + 0.5)
         clr, blocker = self.min_clearance_for_track(
             track, board, search_margin=margin,
             ignore_track_idxs=ignore_track_idxs, ignore_via_idxs=ignore_via_idxs,
+            tracks_store=tracks_store, vias_store=vias_store,
         )
         return (clr + EPS >= min_clr), clr, blocker
 
@@ -807,11 +955,14 @@ class SpatialGrid:
         min_clr: float = DEFAULT_MIN_CLEARANCE,
         ignore_track_idxs: Optional[Set[int]] = None,
         ignore_via_idxs: Optional[Set[int]] = None,
+        tracks_store: Optional[Dict[int, Track]] = None,
+        vias_store: Optional[Dict[int, Via]] = None,
     ) -> Tuple[bool, float, Optional[str]]:
         margin = max(1.0, min_clr + via.diameter + 0.5)
         clr, blocker = self.min_clearance_for_via(
             via, board, search_margin=margin,
             ignore_track_idxs=ignore_track_idxs, ignore_via_idxs=ignore_via_idxs,
+            tracks_store=tracks_store, vias_store=vias_store,
         )
         return (clr + EPS >= min_clr), clr, blocker
 
@@ -829,13 +980,19 @@ class NetGraph:
         net: Optional[str] = None,
         layer: Optional[str] = None,
         tol: float = NODE_SNAP_TOL,
+        nets: Optional[Iterable[str]] = None,
+        tracks: Optional[Sequence[Track]] = None,
     ) -> Dict[Tuple[str, str], Dict[Tuple[int, int], List[Tuple[Tuple[int, int], int]]]]:
         """Return adj[(net, layer)][u] = [(v, track_idx), ...]."""
         adj: Dict[Tuple[str, str], Dict[Tuple[int, int], List[Tuple[Tuple[int, int], int]]]] = defaultdict(
             lambda: defaultdict(list)
         )
-        for i, t in enumerate(board.tracks):
+        net_set = set(nets) if nets is not None else None
+        src_tracks = tracks if tracks is not None else board.tracks
+        for i, t in enumerate(src_tracks):
             if net is not None and t.net != net:
+                continue
+            if net_set is not None and t.net not in net_set:
                 continue
             if layer is not None and t.layer != layer:
                 continue
@@ -856,10 +1013,11 @@ class NetGraph:
         board: BoardModel,
         nets: Optional[Iterable[str]] = None,
         tol: float = NODE_SNAP_TOL,
+        tracks: Optional[Sequence[Track]] = None,
     ) -> int:
         """Count independent fundamental cycles (cyclomatic number) per (net, layer)."""
         net_set = set(nets) if nets is not None else None
-        adj_map = cls.build_adjacency(board, tol=tol)
+        adj_map = cls.build_adjacency(board, tol=tol, nets=net_set, tracks=tracks)
         total_cycles = 0
         for (n, _layer), adj in adj_map.items():
             if net_set is not None and n not in net_set:
@@ -933,26 +1091,35 @@ class NetGraph:
         nets: Optional[Iterable[str]] = None,
         layer: Optional[str] = None,
         min_overlap: float = 0.02,
+        roi_bbox: Optional[Tuple[float, float, float, float]] = None,
+        tracks: Optional[Sequence[Track]] = None,
     ) -> List[Dict[str, Any]]:
         """Detect collinear overlapping same-net tracks on the same layer."""
         net_set = set(nets) if nets is not None else None
-        groups: Dict[Tuple[str, str], List[int]] = defaultdict(list)
-        for i, t in enumerate(board.tracks):
+        src_tracks = tracks if tracks is not None else board.tracks
+        groups: Dict[Tuple[str, str], List[Tuple[int, Track, float, float, float, float]]] = defaultdict(list)
+        if roi_bbox is not None:
+            rx0, ry0, rx1, ry1 = roi_bbox
+        for i, t in enumerate(src_tracks):
             if net_set is not None and t.net not in net_set:
                 continue
             if layer is not None and t.layer != layer:
                 continue
-            groups[(t.net, t.layer)].append(i)
+            pad = max(0.02, 0.25 * t.width)
+            bx0, by0, bx1, by1 = t.bbox(pad=pad)
+            if roi_bbox is not None and (bx1 < rx0 or bx0 > rx1 or by1 < ry0 or by0 > ry1):
+                continue
+            groups[(t.net, t.layer)].append((i, t, bx0, by0, bx1, by1))
 
         overlaps: List[Dict[str, Any]] = []
-        for (n, lyr), idxs in groups.items():
-            m = len(idxs)
+        for (n, lyr), items in groups.items():
+            m = len(items)
             for a_pos in range(m):
-                ia = idxs[a_pos]
-                ta = board.tracks[ia]
+                ia, ta, ax0, ay0, ax1, ay1 = items[a_pos]
                 for b_pos in range(a_pos + 1, m):
-                    ib = idxs[b_pos]
-                    tb = board.tracks[ib]
+                    ib, tb, bx0, by0, bx1, by1 = items[b_pos]
+                    if ax1 < bx0 or ax0 > bx1 or ay1 < by0 or ay0 > by1:
+                        continue
                     ov = collinear_overlap_length(ta, tb)
                     if ov > min_overlap:
                         kind = "same_net_overlap"
@@ -974,9 +1141,17 @@ class NetGraph:
 
     @classmethod
     def count_overlaps(
-        cls, board: BoardModel, nets: Optional[Iterable[str]] = None
+        cls,
+        board: BoardModel,
+        nets: Optional[Iterable[str]] = None,
+        roi_bbox: Optional[Tuple[float, float, float, float]] = None,
+        tracks: Optional[Sequence[Track]] = None,
     ) -> int:
-        return len(cls.detect_same_net_overlaps(board, nets=nets))
+        return len(
+            cls.detect_same_net_overlaps(
+                board, nets=nets, roi_bbox=roi_bbox, tracks=tracks
+            )
+        )
 
     @classmethod
     def detect_dangling_endpoints(
@@ -1137,7 +1312,12 @@ class NetGraph:
 # ---------------------------------------------------------------------------
 
 class Transaction:
-    """Atomically validates and applies geometric edits, rolling back on failure."""
+    """Atomically validates and applies geometric edits, rolling back on failure.
+
+    Uses a persistent incremental SpatialGrid with stable monotonic IDs and
+    surgical rollback (no full-board deepcopy), scoping clearance, loop, overlap,
+    and diff-pair skew validation strictly to the affected net(s) and local ROI.
+    """
 
     def __init__(
         self,
@@ -1156,27 +1336,212 @@ class Transaction:
         self.last_error: Optional[str] = None
         self.patches: List[DeltaPatch] = []
 
+        # Persistent incremental SpatialGrid keyed by stable monotonic IDs
+        self.grid = SpatialGrid(cell_size=1.0)
+        self._id_to_track: Dict[int, Track] = {}
+        self._track_obj_to_id: Dict[int, int] = {}
+        self._tracks_by_net: Dict[str, Set[int]] = defaultdict(set)
+        self._id_to_via: Dict[int, Via] = {}
+        self._via_obj_to_id: Dict[int, int] = {}
+        self._next_tid = 0
+        self._next_vid = 0
+        self._init_indices()
+
+    def _init_indices(self) -> None:
+        self.grid.clear()
+        self._id_to_track.clear()
+        self._track_obj_to_id.clear()
+        self._tracks_by_net.clear()
+        self._id_to_via.clear()
+        self._via_obj_to_id.clear()
+        self._next_tid = 0
+        self._next_vid = 0
+
+        for t in self.board.tracks:
+            gid = self._next_tid
+            self._next_tid += 1
+            self._id_to_track[gid] = t
+            self._track_obj_to_id[id(t)] = gid
+            self._tracks_by_net[t.net].add(gid)
+            self.grid.add_track(gid, t)
+
+        for v in self.board.vias:
+            gid = self._next_vid
+            self._next_vid += 1
+            self._id_to_via[gid] = v
+            self._via_obj_to_id[id(v)] = gid
+            self.grid.add_via(gid, v)
+
+        for i, p in enumerate(self.board.pads):
+            self.grid.add_pad(i, p)
+
+    def _affected_tracks_snapshot(self, nets: Set[str]) -> List[Track]:
+        out: List[Track] = []
+        id_to_track = self._id_to_track
+        by_net = self._tracks_by_net
+        for n in nets:
+            gids = by_net.get(n)
+            if gids:
+                for gid in gids:
+                    t = id_to_track.get(gid)
+                    if t is not None:
+                        out.append(t)
+        return out
+
+    def _compute_affected_skews(self, affected_nets: Set[str]) -> Dict[str, Dict[str, Any]]:
+        """Compute skews ONLY for diff pairs touching `affected_nets`."""
+        dp_map = self.board.diff_pairs
+        if not dp_map:
+            return {}
+        seen_names: Set[str] = set()
+        target_pairs: List[Dict[str, Any]] = []
+        for n in affected_nets:
+            info = dp_map.get(n)
+            if info is not None:
+                name = str(info.get("name", f"{info.get('p')}_{info.get('n')}"))
+                if name not in seen_names:
+                    seen_names.add(name)
+                    target_pairs.append(info)
+        if not target_pairs:
+            return {}
+
+        id_to_track = self._id_to_track
+        by_net = self._tracks_by_net
+        net_lens: Dict[str, float] = {}
+        for pair in target_pairs:
+            for key in ("p", "n"):
+                nn = str(pair.get(key, ""))
+                if nn and nn not in net_lens:
+                    total = 0.0
+                    gids = by_net.get(nn)
+                    if gids:
+                        for gid in gids:
+                            t = id_to_track.get(gid)
+                            if t is not None:
+                                total += t.length()
+                    net_lens[nn] = total
+
+        result: Dict[str, Dict[str, Any]] = {}
+        for pair in target_pairs:
+            name = str(pair.get("name", f"{pair.get('p')}_{pair.get('n')}"))
+            p_net = str(pair.get("p", ""))
+            n_net = str(pair.get("n", ""))
+            proto = str(pair.get("protocol", "")).upper()
+            len_p = net_lens.get(p_net, 0.0)
+            len_n = net_lens.get(n_net, 0.0)
+            result[name] = {
+                "name": name,
+                "p": p_net,
+                "n": n_net,
+                "protocol": proto,
+                "len_p": len_p,
+                "len_n": len_n,
+                "skew": abs(len_p - len_n),
+                "limit": PROTOCOL_SKEW_LIMITS.get(proto),
+            }
+        return result
+
     def _resolve_track_index(self, ref: Any) -> Optional[int]:
+        tracks = self.board.tracks
         if isinstance(ref, int):
-            return ref if 0 <= ref < len(self.board.tracks) else None
+            return ref if 0 <= ref < len(tracks) else None
         if isinstance(ref, dict):
             ref = Track.from_dict(ref)
         if isinstance(ref, Track):
-            for i, t in enumerate(self.board.tracks):
-                if t.matches(ref):
+            # Fast O(1) exact object identity check
+            if id(ref) in self._track_obj_to_id:
+                for i, t in enumerate(tracks):
+                    if t is ref:
+                        return i
+            # Fallback: geometric match limited to ref's net
+            for i, t in enumerate(tracks):
+                if t.net == ref.net and t.matches(ref):
                     return i
         return None
 
     def _resolve_via_index(self, ref: Any) -> Optional[int]:
+        vias = self.board.vias
         if isinstance(ref, int):
-            return ref if 0 <= ref < len(self.board.vias) else None
+            return ref if 0 <= ref < len(vias) else None
         if isinstance(ref, dict):
             ref = Via.from_dict(ref)
         if isinstance(ref, Via):
-            for i, v in enumerate(self.board.vias):
-                if v.matches(ref):
+            if id(ref) in self._via_obj_to_id:
+                for i, v in enumerate(vias):
+                    if v is ref:
+                        return i
+            for i, v in enumerate(vias):
+                if v.net == ref.net and v.matches(ref):
                     return i
         return None
+
+    def _register_track(self, t: Track) -> int:
+        gid = self._next_tid
+        self._next_tid += 1
+        self._id_to_track[gid] = t
+        self._track_obj_to_id[id(t)] = gid
+        self._tracks_by_net[t.net].add(gid)
+        self.grid.add_track(gid, t)
+        return gid
+
+    def _unregister_track(self, t: Track) -> Optional[int]:
+        gid = self._track_obj_to_id.pop(id(t), None)
+        if gid is not None:
+            self._id_to_track.pop(gid, None)
+            s = self._tracks_by_net.get(t.net)
+            if s is not None:
+                s.discard(gid)
+            self.grid.remove_track(gid)
+        return gid
+
+    def _register_via(self, v: Via) -> int:
+        gid = self._next_vid
+        self._next_vid += 1
+        self._id_to_via[gid] = v
+        self._via_obj_to_id[id(v)] = gid
+        self.grid.add_via(gid, v)
+        return gid
+
+    def _unregister_via(self, v: Via) -> Optional[int]:
+        gid = self._via_obj_to_id.pop(id(v), None)
+        if gid is not None:
+            self._id_to_via.pop(gid, None)
+            self.grid.remove_via(gid)
+        return gid
+
+    @staticmethod
+    def _compute_roi_bbox(
+        tracks: Sequence[Track],
+        vias: Sequence[Via],
+        pad: float = 0.25,
+    ) -> Optional[Tuple[float, float, float, float]]:
+        min_x = float("inf")
+        min_y = float("inf")
+        max_x = float("-inf")
+        max_y = float("-inf")
+        for t in tracks:
+            bx0, by0, bx1, by1 = t.bbox(pad=pad)
+            if bx0 < min_x:
+                min_x = bx0
+            if by0 < min_y:
+                min_y = by0
+            if bx1 > max_x:
+                max_x = bx1
+            if by1 > max_y:
+                max_y = by1
+        for v in vias:
+            bx0, by0, bx1, by1 = v.bbox(pad=pad)
+            if bx0 < min_x:
+                min_x = bx0
+            if by0 < min_y:
+                min_y = by0
+            if bx1 > max_x:
+                max_x = bx1
+            if by1 > max_y:
+                max_y = by1
+        if min_x > max_x:
+            return None
+        return (min_x, min_y, max_x, max_y)
 
     def try_apply(
         self,
@@ -1200,19 +1565,23 @@ class Transaction:
         remove_vias = list(remove_vias or [])
         add_vias = list(add_vias or [])
 
-        # Collect affected nets and resolve indices before mutating
+        # Resolve indices before mutating
         rem_t_idxs: List[int] = []
+        rem_t_seen: Set[int] = set()
         for r in remove_tracks:
             idx = self._resolve_track_index(r)
             if idx is None:
                 self.rolled_back += 1
                 self.last_error = f"track_not_found:{r}"
                 return False, self.last_error, None
-            if idx not in rem_t_idxs:
+            if idx not in rem_t_seen:
+                rem_t_seen.add(idx)
                 rem_t_idxs.append(idx)
 
         new_tracks: List[Track] = [
-            Track.from_dict(t) if isinstance(t, dict) else copy.deepcopy(t)
+            Track.from_dict(t) if isinstance(t, dict) else Track(
+                t.x1, t.y1, t.x2, t.y2, t.width, t.layer, t.net
+            )
             for t in add_tracks
         ]
 
@@ -1232,62 +1601,102 @@ class Transaction:
                 self.rolled_back += 1
                 self.last_error = f"via_not_found:{ref}"
                 return False, self.last_error, None
-            to_via = Via.from_dict(target) if isinstance(target, dict) else copy.deepcopy(target)
+            to_via = Via.from_dict(target) if isinstance(target, dict) else Via(
+                target.x, target.y, target.diameter, target.drill, target.net, list(target.layers)
+            )
             move_v_items.append((idx, to_via))
 
         rem_v_idxs: List[int] = []
+        rem_v_seen: Set[int] = set()
         for ref in remove_vias:
             idx = self._resolve_via_index(ref)
             if idx is None:
                 self.rolled_back += 1
                 self.last_error = f"remove_via_not_found:{ref}"
                 return False, self.last_error, None
-            if idx not in rem_v_idxs:
+            if idx not in rem_v_seen:
+                rem_v_seen.add(idx)
                 rem_v_idxs.append(idx)
 
         new_vias: List[Via] = [
-            Via.from_dict(v) if isinstance(v, dict) else copy.deepcopy(v)
+            Via.from_dict(v) if isinstance(v, dict) else Via(
+                v.x, v.y, v.diameter, v.drill, v.net, list(v.layers)
+            )
             for v in add_vias
         ]
 
         affected_nets: Set[str] = set()
+        roi_tracks: List[Track] = []
+        roi_vias: List[Via] = []
         for idx in rem_t_idxs:
-            affected_nets.add(self.board.tracks[idx].net)
+            t = self.board.tracks[idx]
+            affected_nets.add(t.net)
+            roi_tracks.append(t)
         for t in new_tracks:
             affected_nets.add(t.net)
+            roi_tracks.append(t)
         for idx, _ in mod_w_items:
-            affected_nets.add(self.board.tracks[idx].net)
+            t = self.board.tracks[idx]
+            affected_nets.add(t.net)
+            roi_tracks.append(t)
         for idx, to_v in move_v_items:
-            affected_nets.add(self.board.vias[idx].net)
+            v = self.board.vias[idx]
+            affected_nets.add(v.net)
             affected_nets.add(to_v.net)
+            roi_vias.append(v)
+            roi_vias.append(to_v)
         for idx in rem_v_idxs:
-            affected_nets.add(self.board.vias[idx].net)
+            v = self.board.vias[idx]
+            affected_nets.add(v.net)
+            roi_vias.append(v)
         for v in new_vias:
             affected_nets.add(v.net)
+            roi_vias.append(v)
 
-        # Pre-mutation metrics
-        pre_loops = NetGraph.count_loops(self.board, nets=affected_nets)
-        pre_overlaps = NetGraph.count_overlaps(self.board, nets=affected_nets)
-        pre_skews = self.board.diff_pair_skews()
+        roi_bbox = self._compute_roi_bbox(roi_tracks, roi_vias, pad=0.25)
+
+        # Pre-mutation metrics strictly scoped to affected nets + local ROI
+        pre_aff_tracks = self._affected_tracks_snapshot(affected_nets)
+        pre_loops = NetGraph.count_loops(self.board, nets=affected_nets, tracks=pre_aff_tracks)
+        pre_overlaps = NetGraph.count_overlaps(
+            self.board, nets=affected_nets, roi_bbox=roi_bbox, tracks=pre_aff_tracks
+        )
+        pre_skews = self._compute_affected_skews(affected_nets)
         pre_pad_comps = (
             {n: len(NetGraph.pad_components(self.board, n)) for n in affected_nets}
             if require_connectivity
             else {}
         )
 
-        # Snapshot for clean rollback
-        snap_tracks = copy.deepcopy(self.board.tracks)
-        snap_vias = copy.deepcopy(self.board.vias)
+        # Surgical undo state (no deepcopy of full board!)
+        saved_widths: List[Tuple[Track, float]] = [
+            (self.board.tracks[idx], self.board.tracks[idx].width)
+            for idx, _nw in mod_w_items
+            if idx not in rem_t_seen
+        ]
+        saved_rem_tracks: List[Tuple[int, Track]] = sorted(
+            ((idx, self.board.tracks[idx]) for idx in rem_t_idxs),
+            key=lambda p: p[0],
+        )
+        saved_moved_vias: List[Tuple[int, Via, Via]] = [
+            (idx, self.board.vias[idx], to_v)
+            for idx, to_v in move_v_items
+            if idx not in rem_v_seen
+        ]
+        saved_rem_vias: List[Tuple[int, Via]] = sorted(
+            ((idx, self.board.vias[idx]) for idx in rem_v_idxs),
+            key=lambda p: p[0],
+        )
 
-        # Record patch payload before modifying indices
+        # Record patch payload before mutating
         patch = DeltaPatch(
-            remove_tracks=[self.board.tracks[i].to_dict() for i in sorted(rem_t_idxs)],
+            remove_tracks=[t.to_dict() for _, t in saved_rem_tracks],
             add_tracks=[t.to_dict() for t in new_tracks],
             move_vias=[
-                {"from": self.board.vias[i].to_dict(), "to": to_v.to_dict()}
-                for i, to_v in move_v_items
+                {"from": old_v.to_dict(), "to": to_v.to_dict()}
+                for _, old_v, to_v in saved_moved_vias
             ],
-            remove_vias=[self.board.vias[i].to_dict() for i in sorted(rem_v_idxs)],
+            remove_vias=[v.to_dict() for _, v in saved_rem_vias],
             add_vias=[v.to_dict() for v in new_vias],
             modify_widths=[
                 {
@@ -1300,49 +1709,86 @@ class Transaction:
             metadata={"pass": self.pass_name, "reason": reason},
         )
 
+        # Apply modifications tentatively + incremental SpatialGrid updates
+        mod_t_check: List[Track] = []
+        for idx, nw in mod_w_items:
+            if idx not in rem_t_seen:
+                t = self.board.tracks[idx]
+                t.width = nw
+                mod_t_check.append(t)
+                gid = self._track_obj_to_id.get(id(t))
+                if gid is not None:
+                    self.grid.update_track(gid, t)
+
+        for _idx, t in reversed(saved_rem_tracks):
+            self._unregister_track(t)
+        if rem_t_seen:
+            self.board.tracks = [
+                t for i, t in enumerate(self.board.tracks) if i not in rem_t_seen
+            ]
+        for t in new_tracks:
+            self._register_track(t)
+        self.board.tracks.extend(new_tracks)
+
+        moved_v_objs: List[Via] = []
+        for idx, old_v, to_v in saved_moved_vias:
+            self._unregister_via(old_v)
+            self._register_via(to_v)
+            self.board.vias[idx] = to_v
+            moved_v_objs.append(to_v)
+
+        for _idx, v in reversed(saved_rem_vias):
+            self._unregister_via(v)
+        if rem_v_seen:
+            self.board.vias = [
+                v for i, v in enumerate(self.board.vias) if i not in rem_v_seen
+            ]
+        for v in new_vias:
+            self._register_via(v)
+        self.board.vias.extend(new_vias)
+
         def rollback(err: str) -> Tuple[bool, Optional[str], Optional[DeltaPatch]]:
-            self.board.tracks = snap_tracks
-            self.board.vias = snap_vias
+            # Remove newly added tracks
+            if new_tracks:
+                del self.board.tracks[-len(new_tracks):]
+                for t in new_tracks:
+                    self._unregister_track(t)
+            # Restore removed tracks at exact original indices
+            for idx, t in saved_rem_tracks:
+                self.board.tracks.insert(idx, t)
+                self._register_track(t)
+            # Restore modified widths
+            for t, old_w in saved_widths:
+                t.width = old_w
+                gid = self._track_obj_to_id.get(id(t))
+                if gid is not None:
+                    self.grid.update_track(gid, t)
+            # Remove newly added vias
+            if new_vias:
+                del self.board.vias[-len(new_vias):]
+                for v in new_vias:
+                    self._unregister_via(v)
+            # Restore removed vias at exact original indices
+            for idx, v in saved_rem_vias:
+                self.board.vias.insert(idx, v)
+                self._register_via(v)
+            # Restore moved vias
+            for idx, old_v, to_v in saved_moved_vias:
+                self._unregister_via(to_v)
+                self._register_via(old_v)
+                self.board.vias[idx] = old_v
             self.rolled_back += 1
             self.last_error = err
             return False, err, None
 
-        # Apply modifications tentatively
-        mod_t_check: List[Track] = []
-        for idx, nw in mod_w_items:
-            if idx not in rem_t_idxs:
-                self.board.tracks[idx].width = nw
-                mod_t_check.append(self.board.tracks[idx])
-
-        rem_t_set = set(rem_t_idxs)
-        if rem_t_set:
-            self.board.tracks = [
-                t for i, t in enumerate(self.board.tracks) if i not in rem_t_set
-            ]
-        # Track indices of newly added tracks
-        add_t_start = len(self.board.tracks)
-        self.board.tracks.extend(new_tracks)
-
-        moved_v_objs: List[Via] = []
-        for idx, to_v in move_v_items:
-            if idx not in rem_v_idxs:
-                self.board.vias[idx] = to_v
-                moved_v_objs.append(to_v)
-
-        rem_v_set = set(rem_v_idxs)
-        if rem_v_set:
-            self.board.vias = [
-                v for i, v in enumerate(self.board.vias) if i not in rem_v_set
-            ]
-        add_v_start = len(self.board.vias)
-        self.board.vias.extend(new_vias)
-
-        # (a) Clearance validation using SpatialGrid
-        grid = SpatialGrid(cell_size=1.0).build(self.board)
-        for i in range(add_t_start, len(self.board.tracks)):
-            t = self.board.tracks[i]
+        # (a) Clearance validation using incremental SpatialGrid (no rebuild!)
+        grid = self.grid
+        t_store = self._id_to_track
+        v_store = self._id_to_via
+        for t in new_tracks:
             ok, clr, blocker = grid.check_track_clearance(
-                t, self.board, min_clr=self.min_clearance
+                t, self.board, min_clr=self.min_clearance,
+                tracks_store=t_store, vias_store=v_store,
             )
             if not ok:
                 return rollback(
@@ -1350,7 +1796,8 @@ class Transaction:
                 )
         for t in mod_t_check:
             ok, clr, blocker = grid.check_track_clearance(
-                t, self.board, min_clr=self.min_clearance
+                t, self.board, min_clr=self.min_clearance,
+                tracks_store=t_store, vias_store=v_store,
             )
             if not ok:
                 return rollback(
@@ -1358,56 +1805,58 @@ class Transaction:
                 )
         for v in moved_v_objs:
             ok, clr, blocker = grid.check_via_clearance(
-                v, self.board, min_clr=self.min_clearance
+                v, self.board, min_clr=self.min_clearance,
+                tracks_store=t_store, vias_store=v_store,
             )
             if not ok:
                 return rollback(
                     f"clearance_violation:via:{v.net}:{clr:.4f}<{self.min_clearance:.4f}:{blocker}"
                 )
-        for i in range(add_v_start, len(self.board.vias)):
-            v = self.board.vias[i]
+        for v in new_vias:
             ok, clr, blocker = grid.check_via_clearance(
-                v, self.board, min_clr=self.min_clearance
+                v, self.board, min_clr=self.min_clearance,
+                tracks_store=t_store, vias_store=v_store,
             )
             if not ok:
                 return rollback(
                     f"clearance_violation:add_via:{v.net}:{clr:.4f}<{self.min_clearance:.4f}:{blocker}"
                 )
 
-        # (b) Zero new closed loops
-        post_loops = NetGraph.count_loops(self.board, nets=affected_nets)
+        # (b) Zero new closed loops (affected nets only)
+        post_aff_tracks = self._affected_tracks_snapshot(affected_nets)
+        post_loops = NetGraph.count_loops(self.board, nets=affected_nets, tracks=post_aff_tracks)
         if post_loops > pre_loops:
             return rollback(f"new_closed_loop:{pre_loops}->{post_loops}")
 
-        # (c) Zero new same-net overlaps
-        post_overlaps = NetGraph.count_overlaps(self.board, nets=affected_nets)
+        # (c) Zero new same-net overlaps (affected nets + local ROI bbox)
+        post_overlaps = NetGraph.count_overlaps(
+            self.board, nets=affected_nets, roi_bbox=roi_bbox, tracks=post_aff_tracks
+        )
         if post_overlaps > pre_overlaps:
             return rollback(f"new_same_net_overlap:{pre_overlaps}->{post_overlaps}")
 
-        # (d) Diff-pair skew check
-        post_skews = self.board.diff_pair_skews()
-        for name, post in post_skews.items():
-            if post["p"] not in affected_nets and post["n"] not in affected_nets:
-                continue
-            pre = pre_skews.get(name, post)
-            pre_s = pre["skew"]
-            post_s = post["skew"]
-            limit = post["limit"]
-            if limit is not None:
-                # Must not worsen beyond protocol limit, nor increase if already passing
-                if post_s > limit + self.skew_eps and post_s > pre_s + self.skew_eps:
-                    return rollback(
-                        f"diff_skew_exceeded:{name}:{post_s:.4f}>{limit:.4f}"
-                    )
-                if pre_s <= limit + self.skew_eps and post_s > pre_s + self.skew_eps:
-                    return rollback(
-                        f"diff_skew_increased:{name}:{pre_s:.4f}->{post_s:.4f}"
-                    )
-            else:
-                if post_s > pre_s + self.skew_eps:
-                    return rollback(
-                        f"diff_skew_increased:{name}:{pre_s:.4f}->{post_s:.4f}"
-                    )
+        # (d) Diff-pair skew check (affected diff pairs only)
+        if pre_skews:
+            post_skews = self._compute_affected_skews(affected_nets)
+            for name, post in post_skews.items():
+                pre = pre_skews.get(name, post)
+                pre_s = pre["skew"]
+                post_s = post["skew"]
+                limit = post["limit"]
+                if limit is not None:
+                    if post_s > limit + self.skew_eps and post_s > pre_s + self.skew_eps:
+                        return rollback(
+                            f"diff_skew_exceeded:{name}:{post_s:.4f}>{limit:.4f}"
+                        )
+                    if pre_s <= limit + self.skew_eps and post_s > pre_s + self.skew_eps:
+                        return rollback(
+                            f"diff_skew_increased:{name}:{pre_s:.4f}->{post_s:.4f}"
+                        )
+                else:
+                    if post_s > pre_s + self.skew_eps:
+                        return rollback(
+                            f"diff_skew_increased:{name}:{pre_s:.4f}->{post_s:.4f}"
+                        )
 
         # Optional: verify pad connectivity didn't split
         if require_connectivity:

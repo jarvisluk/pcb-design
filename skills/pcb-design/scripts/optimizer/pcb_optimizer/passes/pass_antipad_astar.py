@@ -51,8 +51,21 @@ def find_antipad_clusters(
     cluster_dist: float = CLUSTER_VIA_DIST,
     min_size: int = 2,
 ) -> List[List[Via]]:
-    """Group vias within `cluster_dist` mm of each other using single-linkage BFS."""
+    """Group vias within `cluster_dist` mm of each other using single-linkage BFS with spatial hashing."""
     n = len(vias)
+    if n < min_size:
+        return []
+    inv = 1.0 / max(cluster_dist, 1e-6)
+    dist_sq = cluster_dist * cluster_dist
+    buckets: Dict[Tuple[int, int], List[int]] = {}
+    for i, v in enumerate(vias):
+        key = (math.floor(v.x * inv), math.floor(v.y * inv))
+        b = buckets.get(key)
+        if b is None:
+            buckets[key] = [i]
+        else:
+            b.append(i)
+
     visited = [False] * n
     clusters: List[List[Via]] = []
     for i in range(n):
@@ -63,14 +76,25 @@ def find_antipad_clusters(
         comp: List[Via] = []
         while q:
             u = q.popleft()
-            comp.append(vias[u])
             vu = vias[u]
-            for j in range(n):
-                if visited[j]:
-                    continue
-                if pt_dist(vu.x, vu.y, vias[j].x, vias[j].y) <= cluster_dist:
-                    visited[j] = True
-                    q.append(j)
+            comp.append(vu)
+            cx = math.floor(vu.x * inv)
+            cy = math.floor(vu.y * inv)
+            vx, vy = vu.x, vu.y
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    nbrs = buckets.get((cx + dx, cy + dy))
+                    if not nbrs:
+                        continue
+                    for j in nbrs:
+                        if visited[j]:
+                            continue
+                        vj = vias[j]
+                        ddx = vx - vj.x
+                        ddy = vy - vj.y
+                        if ddx * ddx + ddy * ddy <= dist_sq:
+                            visited[j] = True
+                            q.append(j)
         if len(comp) >= min_size:
             clusters.append(comp)
     return clusters
@@ -80,36 +104,66 @@ def find_antipad_crossings(
     board: BoardModel,
     cluster_dist: float = CLUSTER_VIA_DIST,
     crossing_dist: float = CROSSING_VIA_DIST,
+    grid: Optional[SpatialGrid] = None,
 ) -> List[Tuple[int, List[Via], Tuple[float, float]]]:
-    """Return list of (track_idx, cluster_vias, crossing_center)."""
-    crossings: List[Tuple[int, List[Via], Tuple[float, float]]] = []
-    for idx, t in enumerate(board.tracks):
-        # Other-net vias on overlapping layers
-        other_vias = [
-            v
-            for v in board.vias
-            if v.net != t.net and layers_overlap([t.layer], v.layers)
-        ]
-        if len(other_vias) < MIN_CROSSING_VIAS:
+    """Return list of (track_idx, cluster_vias, crossing_center) using spatial indexing."""
+    if not board.tracks or len(board.vias) < MIN_CROSSING_VIAS:
+        return []
+    if grid is None:
+        grid = SpatialGrid(cell_size=1.0).build(board)
+
+    # Group vias by layer they touch (handling *.Cu)
+    all_layers = {t.layer for t in board.tracks}
+    vias_by_layer: Dict[str, List[Via]] = {lyr: [] for lyr in all_layers}
+    for v in board.vias:
+        if "*.Cu" in v.layers:
+            for lyr in all_layers:
+                vias_by_layer[lyr].append(v)
+        else:
+            for lyr in v.layers:
+                if lyr in vias_by_layer:
+                    vias_by_layer[lyr].append(v)
+
+    crossings_by_tid: Dict[int, Tuple[List[Via], Tuple[float, float]]] = {}
+    for lyr in sorted(all_layers):
+        lyr_vias = vias_by_layer[lyr]
+        if len(lyr_vias) < MIN_CROSSING_VIAS:
             continue
         clusters = find_antipad_clusters(
-            other_vias, cluster_dist=cluster_dist, min_size=MIN_CROSSING_VIAS
+            lyr_vias, cluster_dist=cluster_dist, min_size=MIN_CROSSING_VIAS
         )
         for cluster in clusters:
-            close_vias = [
-                v
-                for v in cluster
-                if point_to_seg_dist(v.x, v.y, t.x1, t.y1, t.x2, t.y2) <= crossing_dist
-            ]
-            # Trigger if track crosses a 3+ via cluster OR passes within 0.45 mm of 2+ vias
-            if len(close_vias) >= MIN_CROSSING_VIAS or (
-                len(cluster) >= MIN_CLUSTER_VIAS and len(close_vias) >= 1
-            ):
-                cx = sum(v.x for v in close_vias) / len(close_vias)
-                cy = sum(v.y for v in close_vias) / len(close_vias)
-                crossings.append((idx, cluster, (cx, cy)))
-                break
-    return crossings
+            cmin_x = min(v.x for v in cluster) - crossing_dist
+            cmax_x = max(v.x for v in cluster) + crossing_dist
+            cmin_y = min(v.y for v in cluster) - crossing_dist
+            cmax_y = max(v.y for v in cluster) + crossing_dist
+            cand_tids, _v, _p = grid.query_bbox(cmin_x, cmin_y, cmax_x, cmax_y)
+            for tid in cand_tids:
+                if tid in crossings_by_tid or tid >= len(board.tracks):
+                    continue
+                t = board.tracks[tid]
+                if t.layer != lyr:
+                    continue
+                # Exclude same-net vias when checking this track
+                other_cluster = [v for v in cluster if v.net != t.net]
+                if len(other_cluster) < MIN_CROSSING_VIAS:
+                    continue
+                close_vias = [
+                    v
+                    for v in other_cluster
+                    if point_to_seg_dist(v.x, v.y, t.x1, t.y1, t.x2, t.y2) <= crossing_dist
+                ]
+                if len(close_vias) >= MIN_CROSSING_VIAS or (
+                    len(other_cluster) >= MIN_CLUSTER_VIAS and len(close_vias) >= 1
+                ):
+                    cx = sum(v.x for v in close_vias) / len(close_vias)
+                    cy = sum(v.y for v in close_vias) / len(close_vias)
+                    crossings_by_tid[tid] = (other_cluster, (cx, cy))
+
+    return [
+        (tid, data[0], data[1])
+        for tid, data in sorted(crossings_by_tid.items(), key=lambda kv: kv[0])
+    ]
 
 
 def _octile_heuristic(ix: int, iy: int, gx: int, gy: int) -> float:
@@ -166,13 +220,31 @@ def _astar_route_around_cluster(
     grid_step: float = GRID_STEP,
     window_half: float = WINDOW_HALF,
     crossing_dist: float = CROSSING_VIA_DIST,
-    max_expansions: int = 25000,
+    max_expansions: int = 1500,
+    grid: Optional[SpatialGrid] = None,
+    tracks_store: Optional[Dict[int, Track]] = None,
+    vias_store: Optional[Dict[int, Via]] = None,
 ) -> Optional[List[Track]]:
     cx, cy = center
-    min_x = min(cx - window_half, min(track.x1, track.x2) - grid_step * 2)
-    max_x = max(cx + window_half, max(track.x1, track.x2) + grid_step * 2)
-    min_y = min(cy - window_half, min(track.y1, track.y2) - grid_step * 2)
-    max_y = max(cy + window_half, max(track.y1, track.y2) + grid_step * 2)
+    # Clamp A* search box cleanly to local ROI around the crossing
+    roi_pad = window_half
+    min_x = cx - roi_pad
+    max_x = cx + roi_pad
+    min_y = cy - roi_pad
+    max_y = cy + roi_pad
+
+    # Fast-fail if track endpoints lie far outside the local ROI box
+    ep_margin = grid_step * 2.0
+    t_min_x = min(track.x1, track.x2) - ep_margin
+    t_max_x = max(track.x1, track.x2) + ep_margin
+    t_min_y = min(track.y1, track.y2) - ep_margin
+    t_max_y = max(track.y1, track.y2) + ep_margin
+    if t_min_x < min_x - 2.0 or t_max_x > max_x + 2.0 or t_min_y < min_y - 2.0 or t_max_y > max_y + 2.0:
+        return None
+    min_x = min(min_x, t_min_x)
+    max_x = max(max_x, t_max_x)
+    min_y = min(min_y, t_min_y)
+    max_y = max(max_y, t_max_y)
 
     nx = int(math.ceil((max_x - min_x) / grid_step)) + 1
     ny = int(math.ceil((max_y - min_y) / grid_step)) + 1
@@ -190,47 +262,75 @@ def _astar_route_around_cluster(
     if start == goal:
         return None
 
-    grid = SpatialGrid(cell_size=1.0).build(board)
+    if grid is None:
+        grid = SpatialGrid(cell_size=1.0).build(board)
     hw = track.width * 0.5
     zone_radius = max(crossing_dist + hw + 0.02, min_clearance + hw + 0.35)
-    cluster_keys = {(round(v.x, 4), round(v.y, 4)) for v in cluster_vias}
+    zone_r_sq = zone_radius * zone_radius
+    edge_zone_r = zone_radius * 0.92
+    cluster_pts = [(v.x, v.y) for v in cluster_vias]
+    t_width = track.width
+    t_layer = track.layer
+    t_net = track.net
 
     blocked_cache: Dict[Tuple[int, int], bool] = {}
+
+    probe_margin = min_clearance + t_width * 0.5 + 0.35
 
     def is_blocked(ix: int, iy: int) -> bool:
         if (ix, iy) == start or (ix, iy) == goal:
             return False
         if ix < 0 or ix >= nx or iy < 0 or iy >= ny:
             return True
-        if (ix, iy) in blocked_cache:
-            return blocked_cache[(ix, iy)]
-        wx, wy = to_world(ix, iy)
+        cached = blocked_cache.get((ix, iy))
+        if cached is not None:
+            return cached
+        wx = min_x + ix * grid_step
+        wy = min_y + iy * grid_step
         # Anti-pad cluster exclusion zone
-        for v in cluster_vias:
-            if pt_dist(wx, wy, v.x, v.y) < zone_radius:
+        for vx, vy in cluster_pts:
+            dx = wx - vx
+            dy = wy - vy
+            if dx * dx + dy * dy < zone_r_sq:
                 blocked_cache[(ix, iy)] = True
                 return True
         # Other-net track/pad/via clearance check
-        probe = Track(wx, wy, wx, wy, track.width, track.layer, track.net)
-        ok, _clr, _blk = grid.check_track_clearance(probe, board, min_clr=min_clearance)
-        blocked_cache[(ix, iy)] = not ok
-        return not ok
+        probe = Track(wx, wy, wx, wy, t_width, t_layer, t_net)
+        clr, _blk = grid.min_clearance_for_track(
+            probe, board, search_margin=probe_margin,
+            tracks_store=tracks_store, vias_store=vias_store,
+        )
+        blocked = (clr + 1e-6) < min_clearance
+        blocked_cache[(ix, iy)] = blocked
+        return blocked
 
     def edge_blocked(ux: int, uy: int, vx: int, vy: int) -> bool:
-        wx1, wy1 = to_world(ux, uy)
-        wx2, wy2 = to_world(vx, vy)
-        for v in cluster_vias:
-            if (round(v.x, 4), round(v.y, 4)) in cluster_keys:
-                if point_to_seg_dist(v.x, v.y, wx1, wy1, wx2, wy2) < zone_radius * 0.92:
-                    return True
-        seg = Track(wx1, wy1, wx2, wy2, track.width, track.layer, track.net)
-        ok, _clr, _blk = grid.check_track_clearance(seg, board, min_clr=min_clearance)
-        return not ok
+        wx1 = min_x + ux * grid_step
+        wy1 = min_y + uy * grid_step
+        wx2 = min_x + vx * grid_step
+        wy2 = min_y + vy * grid_step
+        for cvx, cvy in cluster_pts:
+            if point_to_seg_dist(cvx, cvy, wx1, wy1, wx2, wy2) < edge_zone_r:
+                return True
+        seg = Track(wx1, wy1, wx2, wy2, t_width, t_layer, t_net)
+        clr, _blk = grid.min_clearance_for_track(
+            seg, board, search_margin=probe_margin,
+            tracks_store=tracks_store, vias_store=vias_store,
+        )
+        return (clr + 1e-6) < min_clearance
+
+    # Fast-fail if start or goal is completely boxed in
+    sx0, sy0 = start
+    gx, gy = goal
+    if all(is_blocked(sx0 + dx, sy0 + dy) for dx, dy, _ in DIRS_8):
+        return None
+    if all(is_blocked(gx + dx, gy + dy) for dx, dy, _ in DIRS_8):
+        return None
 
     # A* with slight turn penalty for cleaner octilinear routes
     open_heap: List[Tuple[float, float, int, int, Optional[Tuple[int, int]]]] = []
-    start_h = _octile_heuristic(start[0], start[1], goal[0], goal[1])
-    heapq.heappush(open_heap, (start_h, 0.0, start[0], start[1], None))
+    start_h = _octile_heuristic(sx0, sy0, gx, gy)
+    heapq.heappush(open_heap, (start_h, 0.0, sx0, sy0, None))
     g_score: Dict[Tuple[int, int], float] = {start: 0.0}
     came_from: Dict[Tuple[int, int], Tuple[int, int]] = {}
     closed: Set[Tuple[int, int]] = set()
@@ -241,7 +341,6 @@ def _astar_route_around_cluster(
         if (ux, uy) in closed:
             continue
         if (ux, uy) == goal:
-            # Reconstruct path
             path_nodes: List[Tuple[int, int]] = [(ux, uy)]
             cur = (ux, uy)
             while cur in came_from:
@@ -249,10 +348,9 @@ def _astar_route_around_cluster(
                 path_nodes.append(cur)
             path_nodes.reverse()
             world_pts: List[Tuple[float, float]] = [to_world(ix, iy) for ix, iy in path_nodes]
-            # Anchor exact original endpoints
             world_pts[0] = (track.x1, track.y1)
             world_pts[-1] = (track.x2, track.y2)
-            return _simplify_grid_path(world_pts, track.width, track.layer, track.net)
+            return _simplify_grid_path(world_pts, t_width, t_layer, t_net)
         closed.add((ux, uy))
         expansions += 1
 
@@ -267,7 +365,7 @@ def _astar_route_around_cluster(
                     continue
                 g_score[(vx, vy)] = ng
                 came_from[(vx, vy)] = (ux, uy)
-                nf = ng + _octile_heuristic(vx, vy, goal[0], goal[1])
+                nf = ng + _octile_heuristic(vx, vy, gx, gy)
                 heapq.heappush(open_heap, (nf, ng, vx, vy, (dx, dy)))
 
     return None
@@ -280,6 +378,7 @@ def run_antipad_astar(
     window_half: float = WINDOW_HALF,
     cluster_dist: float = CLUSTER_VIA_DIST,
     crossing_dist: float = CROSSING_VIA_DIST,
+    max_expansions: int = 1500,
 ) -> Dict[str, Any]:
     """Detect and reroute tracks crossing merged anti-pad clusters."""
     txn = Transaction(board, min_clearance=min_clearance, pass_name="antipad_astar")
@@ -292,6 +391,7 @@ def run_antipad_astar(
     crossing_items = [
         (board.tracks[idx], cluster, center)
         for idx, cluster, center in crossings
+        if idx < len(board.tracks)
     ]
 
     for orig_track, cluster, center in crossing_items:
@@ -304,6 +404,10 @@ def run_antipad_astar(
             grid_step=grid_step,
             window_half=window_half,
             crossing_dist=crossing_dist,
+            max_expansions=max_expansions,
+            grid=txn.grid,
+            tracks_store=txn._id_to_track,
+            vias_store=txn._id_to_via,
         )
         if not new_segs:
             txn.attempted += 1

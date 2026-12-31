@@ -51,11 +51,16 @@ def find_drill_in_pad_vias(
     board: BoardModel, margin: float = VIA_PAD_MARGIN
 ) -> List[Tuple[int, int]]:
     """Return list of (via_idx, pad_idx) violating via-to-same-net-SMD-pad spacing."""
+    smd_pads_by_net: Dict[str, List[Tuple[int, Pad]]] = {}
+    for pi, p in enumerate(board.pads):
+        if p.is_smd():
+            smd_pads_by_net.setdefault(p.net, []).append((pi, p))
     hits: List[Tuple[int, int]] = []
     for vi, v in enumerate(board.vias):
-        for pi, p in enumerate(board.pads):
-            if not p.is_smd() or p.net != v.net:
-                continue
+        cand_pads = smd_pads_by_net.get(v.net)
+        if not cand_pads:
+            continue
+        for pi, p in cand_pads:
             if not layers_overlap([p.layer], v.layers):
                 continue
             thresh = p.radius() + v.radius + margin
@@ -72,6 +77,7 @@ def _build_reterminated_tracks(
     new_y: float,
     pad: Pad,
     default_width: float = 0.2,
+    tracks_for_net: Optional[List[Track]] = None,
 ) -> Tuple[List[Track], List[Track]]:
     """Build (remove_tracks, add_tracks) for moving `old_via` to `(new_x, new_y)`.
 
@@ -87,8 +93,9 @@ def _build_reterminated_tracks(
     pad_touch_tol = max(ENDPOINT_TOUCH_TOL, pad.radius() + 0.05)
 
     has_pad_layer_stub = False
+    src_tracks = tracks_for_net if tracks_for_net is not None else board.tracks
 
-    for t in board.tracks:
+    for t in src_tracks:
         if t.net != old_via.net or not layers_overlap([t.layer], old_via.layers):
             continue
         d1_via = pt_dist(t.x1, t.y1, old_via.x, old_via.y)
@@ -161,18 +168,22 @@ def _build_reterminated_tracks(
 def _find_redundant_via_pairs(
     board: BoardModel, max_dist: float = REDUNDANT_VIA_DIST
 ) -> List[Tuple[int, int]]:
+    groups: Dict[Tuple[str, Tuple[str, ...]], List[int]] = {}
+    for i, v in enumerate(board.vias):
+        key = (v.net, v.layer_span())
+        groups.setdefault(key, []).append(i)
     pairs: List[Tuple[int, int]] = []
-    n = len(board.vias)
-    for i in range(n):
-        vi = board.vias[i]
-        for j in range(i + 1, n):
-            vj = board.vias[j]
-            if vi.net != vj.net:
-                continue
-            if vi.layer_span() != vj.layer_span():
-                continue
-            if pt_dist(vi.x, vi.y, vj.x, vj.y) < max_dist - 1e-6:
-                pairs.append((i, j))
+    thresh = max_dist - 1e-6
+    for idxs in groups.values():
+        m = len(idxs)
+        for a in range(m):
+            i = idxs[a]
+            vi = board.vias[i]
+            for b in range(a + 1, m):
+                j = idxs[b]
+                vj = board.vias[j]
+                if pt_dist(vi.x, vi.y, vj.x, vj.y) < thresh:
+                    pairs.append((i, j))
     return pairs
 
 
@@ -195,7 +206,7 @@ def run_via_escape(
         is_diff = old_via.net in board.diff_pairs
         min_dist = pad.radius() + old_via.radius + max(margin, min_clearance) + 0.02
         moved = False
-        grid = SpatialGrid(cell_size=1.0).build(board)
+        net_tracks = txn._affected_tracks_snapshot({old_via.net})
 
         # Pick direction away from pad center first if via is offset
         dirs = list(ESCAPE_DIRS)
@@ -218,14 +229,15 @@ def run_via_escape(
                     net=old_via.net,
                     layers=list(old_via.layers),
                 )
-                ok_clr, _c, _b = grid.check_via_clearance(
-                    new_via, board, min_clr=min_clearance
+                ok_clr, _c, _b = txn.grid.check_via_clearance(
+                    new_via, board, min_clr=min_clearance,
+                    tracks_store=txn._id_to_track, vias_store=txn._id_to_via,
                 )
                 if not ok_clr:
                     continue
 
                 rem_t, add_t = _build_reterminated_tracks(
-                    board, old_via, nx, ny, pad
+                    board, old_via, nx, ny, pad, tracks_for_net=net_tracks
                 )
                 if is_diff:
                     old_len = sum(t.length() for t in rem_t)
@@ -287,13 +299,14 @@ def run_via_escape(
         if drop_key in removed_via_keys or keep_key in removed_via_keys:
             continue
 
-        # Re-terminate tracks touching drop_v to keep_v
+        # Re-terminate tracks touching drop_v to keep_v (only on drop_v.net)
         rem_t: List[Track] = []
         add_t: List[Track] = []
         touch_tol = max(ENDPOINT_TOUCH_TOL, drop_v.radius + 0.02)
         keep_tol = max(ENDPOINT_TOUCH_TOL, keep_v.radius + 0.02)
-        for t in board.tracks:
-            if t.net != drop_v.net or not layers_overlap([t.layer], drop_v.layers):
+        net_tracks = txn._affected_tracks_snapshot({drop_v.net})
+        for t in net_tracks:
+            if not layers_overlap([t.layer], drop_v.layers):
                 continue
             d1_drop = pt_dist(t.x1, t.y1, drop_v.x, drop_v.y)
             d2_drop = pt_dist(t.x2, t.y2, drop_v.x, drop_v.y)

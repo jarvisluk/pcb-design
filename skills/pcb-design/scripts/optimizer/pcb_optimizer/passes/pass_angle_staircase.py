@@ -73,19 +73,49 @@ def _octilinear_connect(
     return [p1, mid, p2]
 
 
+def _build_anchor_index(board: BoardModel) -> Dict[Tuple[str, str], Set[Tuple[int, int]]]:
+    """Pre-index quantized pad/via anchor coordinates by (net, layer)."""
+    all_layers = {t.layer for t in board.tracks}
+    anchors: Dict[Tuple[str, str], Set[Tuple[int, int]]] = defaultdict(set)
+    for p in board.pads:
+        nk = node_key(p.x, p.y)
+        if p.layer == "*.Cu":
+            for lyr in all_layers:
+                anchors[(p.net, lyr)].add(nk)
+        else:
+            anchors[(p.net, p.layer)].add(nk)
+    for v in board.vias:
+        nk = node_key(v.x, v.y)
+        if "*.Cu" in v.layers:
+            for lyr in all_layers:
+                anchors[(v.net, lyr)].add(nk)
+        else:
+            for lyr in v.layers:
+                anchors[(v.net, lyr)].add(nk)
+    return anchors
+
+
 def _extract_chains(
-    board: BoardModel, net: str, layer: str
+    board: BoardModel,
+    net: str,
+    layer: str,
+    adj_map: Dict[Tuple[str, str], Dict[Tuple[int, int], List[Tuple[Tuple[int, int], int]]]] | None = None,
+    anchors_map: Dict[Tuple[str, str], Set[Tuple[int, int]]] | None = None,
 ) -> List[List[Tuple[int, bool]]]:
     """Extract maximal simple chains of track indices on (net, layer).
 
     Each item is (track_idx, reversed_flag) oriented from start to end of chain.
     Splits at pads, vias, and nodes with degree != 2.
     """
-    adj_map = NetGraph.build_adjacency(board, net=net, layer=layer, tol=NODE_SNAP_TOL)
+    if adj_map is None:
+        adj_map = NetGraph.build_adjacency(board, net=net, layer=layer, tol=NODE_SNAP_TOL)
     adj = adj_map.get((net, layer), {})
     if not adj:
         return []
-    anchors = _anchored_node_keys(board, net, layer)
+    if anchors_map is not None:
+        anchors = anchors_map.get((net, layer), set())
+    else:
+        anchors = _anchored_node_keys(board, net, layer)
 
     def is_interior(nk: Tuple[int, int]) -> bool:
         return len(adj.get(nk, ())) == 2 and nk not in anchors
@@ -106,20 +136,22 @@ def _extract_chains(
         if is_interior(u):
             continue
         for _v, tid in adj[u]:
-            if tid in visited_edges:
+            if tid in visited_edges or tid >= len(board.tracks):
                 continue
             chain: List[Tuple[int, bool]] = []
             cur = u
             cur_tid = tid
             while True:
+                if cur_tid >= len(board.tracks):
+                    break
                 visited_edges.add(cur_tid)
                 rev, nxt = orient(cur_tid, cur)
                 chain.append((cur_tid, rev))
                 if not is_interior(nxt):
                     break
-                # Follow the other edge at nxt
                 next_candidates = [
-                    eid for _w, eid in adj[nxt] if eid not in visited_edges
+                    eid for _w, eid in adj[nxt]
+                    if eid not in visited_edges and eid < len(board.tracks)
                 ]
                 if not next_candidates:
                     break
@@ -157,174 +189,178 @@ def run_angle_staircase(
     details: List[Dict[str, Any]] = []
     chamfer = min(MAX_CHAMFER, max(MIN_CHAMFER, chamfer_dist))
 
-    net_layers = sorted({(t.net, t.layer) for t in board.tracks})
+    anchors_map = _build_anchor_index(board)
 
     # 1. Collinear collapse & micro-segment staircase collapse
+    # Snapshot track objects per (net, layer) chain before mutations shift indices
+    adj_map = NetGraph.build_adjacency(board, tol=NODE_SNAP_TOL)
+    net_layers = sorted(adj_map.keys())
+
+    phase1_chains: List[Tuple[str, str, List[Track], List[Tuple[float, float]]]] = []
     for net, layer in net_layers:
-        chains = _extract_chains(board, net, layer)
-        is_diff = net in board.diff_pairs
+        chains = _extract_chains(board, net, layer, adj_map=adj_map, anchors_map=anchors_map)
         for chain in chains:
             if any(tid >= len(board.tracks) for tid, _ in chain):
-                break
+                continue
             tracks = [board.tracks[tid] for tid, _ in chain]
             widths = {round(t.width, 4) for t in tracks}
             if len(widths) > 1:
                 continue
-            width = tracks[0].width
             pts = _chain_points(board, chain)
+            phase1_chains.append((net, layer, tracks, pts))
 
-            # First collapse 3+ consecutive micro-segments (< micro_thresh)
-            seg_lens = [
-                pt_dist(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1])
-                for i in range(len(pts) - 1)
-            ]
-            run_start: int | None = None
-            changed = False
-            i = 0
-            while i < len(seg_lens):
-                if seg_lens[i] < micro_thresh:
-                    if run_start is None:
-                        run_start = i
-                else:
-                    if run_start is not None and (i - run_start) >= 3:
-                        rem_t = [board.tracks[chain[k][0]] for k in range(run_start, i)]
-                        new_pts = _octilinear_connect(pts[run_start], pts[i])
-                        add_t = [
-                            Track(
-                                x1=snap_coord(new_pts[k][0]),
-                                y1=snap_coord(new_pts[k][1]),
-                                x2=snap_coord(new_pts[k + 1][0]),
-                                y2=snap_coord(new_pts[k + 1][1]),
-                                width=width,
-                                layer=layer,
-                                net=net,
-                            )
-                            for k in range(len(new_pts) - 1)
-                            if pt_dist(new_pts[k][0], new_pts[k][1], new_pts[k + 1][0], new_pts[k + 1][1]) > 1e-4
-                        ]
-                        old_len = sum(t.length() for t in rem_t)
-                        new_len = sum(t.length() for t in add_t)
-                        if add_t and (not is_diff or abs(new_len - old_len) <= max_diff_len_delta):
-                            ok, err, _ = txn.try_apply(
-                                remove_tracks=rem_t,
-                                add_tracks=add_t,
-                                reason=f"staircase_collapse:{net}:{layer}",
-                            )
-                            details.append(
-                                {
-                                    "kind": "staircase_collapse",
-                                    "net": net,
-                                    "layer": layer,
-                                    "status": "committed" if ok else "rolled_back",
-                                    "error": err,
-                                    "collapsed_segs": len(rem_t),
-                                }
-                            )
-                            changed = changed or ok
-                    run_start = None
-                i += 1
-
-            # Handle trailing micro-segment run
-            if run_start is not None and (len(seg_lens) - run_start) >= 3:
-                rem_t = [board.tracks[chain[k][0]] for k in range(run_start, len(seg_lens))]
-                new_pts = _octilinear_connect(pts[run_start], pts[len(seg_lens)])
-                add_t = [
-                    Track(
-                        x1=snap_coord(new_pts[k][0]),
-                        y1=snap_coord(new_pts[k][1]),
-                        x2=snap_coord(new_pts[k + 1][0]),
-                        y2=snap_coord(new_pts[k + 1][1]),
-                        width=width,
-                        layer=layer,
-                        net=net,
-                    )
-                    for k in range(len(new_pts) - 1)
-                    if pt_dist(new_pts[k][0], new_pts[k][1], new_pts[k + 1][0], new_pts[k + 1][1]) > 1e-4
-                ]
-                old_len = sum(t.length() for t in rem_t)
-                new_len = sum(t.length() for t in add_t)
-                if add_t and (not is_diff or abs(new_len - old_len) <= max_diff_len_delta):
-                    ok, err, _ = txn.try_apply(
-                        remove_tracks=rem_t,
-                        add_tracks=add_t,
-                        reason=f"staircase_collapse:{net}:{layer}",
-                    )
-                    details.append(
-                        {
-                            "kind": "staircase_collapse",
-                            "net": net,
-                            "layer": layer,
-                            "status": "committed" if ok else "rolled_back",
-                            "error": err,
-                            "collapsed_segs": len(rem_t),
-                        }
-                    )
-                    changed = changed or ok
-
-            if changed:
-                continue
-
-            # Collapse collinear runs inside the chain
-            j = 0
-            while j < len(chain) - 1:
-                dx1 = pts[j + 1][0] - pts[j][0]
-                dy1 = pts[j + 1][1] - pts[j][1]
-                k = j + 1
-                while k < len(chain):
-                    dx2 = pts[k + 1][0] - pts[k][0]
-                    dy2 = pts[k + 1][1] - pts[k][1]
-                    if _angle_deg(dx1, dy1, dx2, dy2) <= 1.0:
-                        k += 1
-                    else:
-                        break
-                if k - j >= 2:
-                    rem_t = [board.tracks[chain[m][0]] for m in range(j, k)]
-                    merged = Track(
-                        x1=snap_coord(pts[j][0]),
-                        y1=snap_coord(pts[j][1]),
-                        x2=snap_coord(pts[k][0]),
-                        y2=snap_coord(pts[k][1]),
-                        width=width,
-                        layer=layer,
-                        net=net,
-                    )
-                    ok, err, _ = txn.try_apply(
-                        remove_tracks=rem_t,
-                        add_tracks=[merged],
-                        reason=f"collinear_collapse:{net}:{layer}",
-                    )
-                    details.append(
-                        {
-                            "kind": "collinear_collapse",
-                            "net": net,
-                            "layer": layer,
-                            "status": "committed" if ok else "rolled_back",
-                            "error": err,
-                        }
-                    )
-                    if ok:
-                        changed = True
-                        break
-                j = k
-            if changed:
-                break
-
-    # 2. Chamfer 90-degree corners
-    net_layers = sorted({(t.net, t.layer) for t in board.tracks})
-    for net, layer in net_layers:
+    for net, layer, tracks, pts in phase1_chains:
         is_diff = net in board.diff_pairs
-        chains = _extract_chains(board, net, layer)
+        width = tracks[0].width
+
+        # First collapse 3+ consecutive micro-segments (< micro_thresh)
+        seg_lens = [
+            pt_dist(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1])
+            for i in range(len(pts) - 1)
+        ]
+        run_start: int | None = None
+        changed = False
+        i = 0
+        while i < len(seg_lens):
+            if seg_lens[i] < micro_thresh:
+                if run_start is None:
+                    run_start = i
+            else:
+                if run_start is not None and (i - run_start) >= 3:
+                    rem_t = tracks[run_start:i]
+                    new_pts = _octilinear_connect(pts[run_start], pts[i])
+                    add_t = [
+                        Track(
+                            x1=snap_coord(new_pts[k][0]),
+                            y1=snap_coord(new_pts[k][1]),
+                            x2=snap_coord(new_pts[k + 1][0]),
+                            y2=snap_coord(new_pts[k + 1][1]),
+                            width=width,
+                            layer=layer,
+                            net=net,
+                        )
+                        for k in range(len(new_pts) - 1)
+                        if pt_dist(new_pts[k][0], new_pts[k][1], new_pts[k + 1][0], new_pts[k + 1][1]) > 1e-4
+                    ]
+                    old_len = sum(t.length() for t in rem_t)
+                    new_len = sum(t.length() for t in add_t)
+                    if add_t and (not is_diff or abs(new_len - old_len) <= max_diff_len_delta):
+                        ok, err, _ = txn.try_apply(
+                            remove_tracks=rem_t,
+                            add_tracks=add_t,
+                            reason=f"staircase_collapse:{net}:{layer}",
+                        )
+                        details.append(
+                            {
+                                "kind": "staircase_collapse",
+                                "net": net,
+                                "layer": layer,
+                                "status": "committed" if ok else "rolled_back",
+                                "error": err,
+                                "collapsed_segs": len(rem_t),
+                            }
+                        )
+                        if ok:
+                            changed = True
+                            break
+                run_start = None
+            i += 1
+
+        # Handle trailing micro-segment run
+        if not changed and run_start is not None and (len(seg_lens) - run_start) >= 3:
+            rem_t = tracks[run_start:len(seg_lens)]
+            new_pts = _octilinear_connect(pts[run_start], pts[len(seg_lens)])
+            add_t = [
+                Track(
+                    x1=snap_coord(new_pts[k][0]),
+                    y1=snap_coord(new_pts[k][1]),
+                    x2=snap_coord(new_pts[k + 1][0]),
+                    y2=snap_coord(new_pts[k + 1][1]),
+                    width=width,
+                    layer=layer,
+                    net=net,
+                )
+                for k in range(len(new_pts) - 1)
+                if pt_dist(new_pts[k][0], new_pts[k][1], new_pts[k + 1][0], new_pts[k + 1][1]) > 1e-4
+            ]
+            old_len = sum(t.length() for t in rem_t)
+            new_len = sum(t.length() for t in add_t)
+            if add_t and (not is_diff or abs(new_len - old_len) <= max_diff_len_delta):
+                ok, err, _ = txn.try_apply(
+                    remove_tracks=rem_t,
+                    add_tracks=add_t,
+                    reason=f"staircase_collapse:{net}:{layer}",
+                )
+                details.append(
+                    {
+                        "kind": "staircase_collapse",
+                        "net": net,
+                        "layer": layer,
+                        "status": "committed" if ok else "rolled_back",
+                        "error": err,
+                        "collapsed_segs": len(rem_t),
+                    }
+                )
+                changed = changed or ok
+
+        if changed:
+            continue
+
+        # Collapse collinear runs inside the chain
+        j = 0
+        while j < len(tracks) - 1:
+            dx1 = pts[j + 1][0] - pts[j][0]
+            dy1 = pts[j + 1][1] - pts[j][1]
+            k = j + 1
+            while k < len(tracks):
+                dx2 = pts[k + 1][0] - pts[k][0]
+                dy2 = pts[k + 1][1] - pts[k][1]
+                if _angle_deg(dx1, dy1, dx2, dy2) <= 1.0:
+                    k += 1
+                else:
+                    break
+            if k - j >= 2:
+                rem_t = tracks[j:k]
+                merged = Track(
+                    x1=snap_coord(pts[j][0]),
+                    y1=snap_coord(pts[j][1]),
+                    x2=snap_coord(pts[k][0]),
+                    y2=snap_coord(pts[k][1]),
+                    width=width,
+                    layer=layer,
+                    net=net,
+                )
+                ok, err, _ = txn.try_apply(
+                    remove_tracks=rem_t,
+                    add_tracks=[merged],
+                    reason=f"collinear_collapse:{net}:{layer}",
+                )
+                details.append(
+                    {
+                        "kind": "collinear_collapse",
+                        "net": net,
+                        "layer": layer,
+                        "status": "committed" if ok else "rolled_back",
+                        "error": err,
+                    }
+                )
+                if ok:
+                    break
+            j = k
+
+    # 2. Chamfer 90-degree corners (rebuild adjacency once for phase 2)
+    adj_map2 = NetGraph.build_adjacency(board, tol=NODE_SNAP_TOL)
+    for net, layer in sorted(adj_map2.keys()):
+        is_diff = net in board.diff_pairs
+        chains = _extract_chains(board, net, layer, adj_map=adj_map2, anchors_map=anchors_map)
         for chain in chains:
             if any(tid >= len(board.tracks) for tid, _ in chain):
-                break
+                continue
             pts = _chain_points(board, chain)
-            chain_changed = False
-            for i in range(len(chain) - 1):
-                if chain[i][0] >= len(board.tracks) or chain[i + 1][0] >= len(board.tracks):
-                    chain_changed = True
-                    break
-                t1 = board.tracks[chain[i][0]]
-                t2 = board.tracks[chain[i + 1][0]]
+            chain_tracks = [board.tracks[tid] for tid, _ in chain]
+            for i in range(len(chain_tracks) - 1):
+                t1 = chain_tracks[i]
+                t2 = chain_tracks[i + 1]
                 if abs(t1.width - t2.width) > 0.01:
                     continue
                 p_prev, p_mid, p_next = pts[i], pts[i + 1], pts[i + 2]
@@ -341,7 +377,6 @@ def run_angle_staircase(
                 d = min(chamfer, 0.45 * min(l1, l2))
                 if d < 0.08:
                     continue
-                # Length delta of replacing 90-deg corner with miter d: d * (sqrt(2) - 2)
                 delta_l = abs(d * (math.sqrt(2.0) - 2.0))
                 if is_diff and delta_l > max_diff_len_delta:
                     details.append(
@@ -380,6 +415,8 @@ def run_angle_staircase(
                         "chamfer_mm": snap_coord(d),
                     }
                 )
+                if ok:
+                    break
 
     res = txn.stats()
     res["patches"] = txn.patches

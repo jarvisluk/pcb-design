@@ -14,13 +14,15 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..pcb_opt_core import (
     DEFAULT_MIN_CLEARANCE,
+    NODE_SNAP_TOL,
     BoardModel,
+    NetGraph,
     Track,
     Transaction,
     pt_dist,
     snap_coord,
 )
-from .pass_angle_staircase import _chain_points, _extract_chains
+from .pass_angle_staircase import _build_anchor_index, _chain_points, _extract_chains
 
 LENGTH_TOL = 0.03
 
@@ -218,11 +220,14 @@ def detect_narrow_serpentines(
 ) -> List[Dict[str, Any]]:
     """Detect chains containing tight < 3W parallel U-turns."""
     hits: List[Dict[str, Any]] = []
-    net_layers = sorted({(t.net, t.layer) for t in board.tracks})
-    for net, layer in net_layers:
-        chains = _extract_chains(board, net, layer)
+    adj_map = NetGraph.build_adjacency(board, tol=NODE_SNAP_TOL)
+    anchors_map = _build_anchor_index(board)
+    for net, layer in sorted(adj_map.keys()):
+        chains = _extract_chains(board, net, layer, adj_map=adj_map, anchors_map=anchors_map)
         for chain in chains:
             if len(chain) < 3:
+                continue
+            if any(tid >= len(board.tracks) for tid, _ in chain):
                 continue
             pts = _chain_points(board, chain)
             tracks = [board.tracks[tid] for tid, _ in chain]
