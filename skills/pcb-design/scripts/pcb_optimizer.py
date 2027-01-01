@@ -49,13 +49,35 @@ def ensure_binary(build_if_missing: bool = True) -> Path:
     return _DEFAULT_BIN
 
 
+
+def _enrich_rail_currents(board: dict[str, Any]) -> dict[str, Any]:
+    """Infer missing rail_currents_a from net_classes/net names so C++ pcb_opt matches audit inference."""
+    if str(_SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(_SCRIPT_DIR))
+    try:
+        from _geom.checks_width import resolve_rail_currents
+    except Exception:
+        return board
+    resolved = resolve_rail_currents(board)
+    currents_map = resolved[0] if isinstance(resolved, tuple) else resolved
+    if not isinstance(currents_map, dict) or not currents_map:
+        return board
+    merged = {net: round(float(amps), 4) for net, amps in currents_map.items()}
+    existing = board.get("rail_currents_a") or board.get("railCurrentsA") or {}
+    if isinstance(existing, dict) and {k: round(float(v), 4) for k, v in existing.items() if isinstance(v, (int, float))} == merged:
+        return board
+    enriched = dict(board)
+    enriched["rail_currents_a"] = merged
+    return enriched
+
+
 def _run_json_cmd(args: list[str], board: dict[str, Any], cmd: dict[str, Any] | None = None) -> dict[str, Any]:
     binary = ensure_binary()
     with tempfile.TemporaryDirectory(prefix="pcb_opt_") as tmp:
         tmp_path = Path(tmp)
         in_file = tmp_path / "board.json"
         out_file = tmp_path / "out.json"
-        in_file.write_text(json.dumps(board), encoding="utf-8")
+        in_file.write_text(json.dumps(_enrich_rail_currents(board)), encoding="utf-8")
 
         full_args = [str(binary), *args, "--in", str(in_file), "--out", str(out_file)]
         if cmd is not None:
@@ -126,7 +148,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     binary = ensure_binary()
-    cli_args = [str(binary), "--mode", args.mode, "--in", args.in_path]
+    tmp_ctx = None
+    effective_in = args.in_path
+    try:
+        raw_board = json.loads(Path(args.in_path).read_text(encoding="utf-8"))
+        if isinstance(raw_board, dict):
+            enriched_board = _enrich_rail_currents(raw_board)
+            if enriched_board is not raw_board:
+                tmp_ctx = tempfile.TemporaryDirectory(prefix="pcb_opt_cli_")
+                enriched_path = Path(tmp_ctx.name) / "board_enriched.json"
+                enriched_path.write_text(json.dumps(enriched_board), encoding="utf-8")
+                effective_in = str(enriched_path)
+    except Exception:
+        pass
+    cli_args = [str(binary), "--mode", args.mode, "--in", effective_in]
     if args.out_path:
         cli_args.extend(["--out", args.out_path])
     if args.mode == "auto-fix":
@@ -142,8 +177,12 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--cmd is required for --mode primitive")
         cli_args.extend(["--cmd", args.cmd_path])
 
-    proc = subprocess.run(cli_args, capture_output=False, text=True)
-    return proc.returncode
+    try:
+        proc = subprocess.run(cli_args, capture_output=False, text=True)
+        return proc.returncode
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
 
 
 if __name__ == "__main__":

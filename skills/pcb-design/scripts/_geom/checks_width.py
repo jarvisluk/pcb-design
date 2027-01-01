@@ -105,7 +105,7 @@ def _extract_netclass_labels(raw: dict[str, Any]) -> dict[str, list[str]]:
     out: dict[str, list[str]] = defaultdict(list)
     if not isinstance(raw, dict):
         return out
-    for key in ("net_classes", "netClasses", "netclass_map"):
+    for key in ("net_classes", "netClasses", "netclasses", "netclass_map"):
         src = raw.get(key)
         if not isinstance(src, dict):
             continue
