@@ -558,7 +558,14 @@ def collinear_overlap_length(
 
 
 def layers_overlap(layers_a: Sequence[str], layers_b: Sequence[str]) -> bool:
-    if "*.Cu" in layers_a or "*.Cu" in layers_b:
+    if (
+        "*.Cu" in layers_a
+        or "*.Cu" in layers_b
+        or "All" in layers_a
+        or "All" in layers_b
+        or "" in layers_a
+        or "" in layers_b
+    ):
         return True
     return any(la in layers_b for la in layers_a)
 
@@ -692,17 +699,20 @@ class Pad:
     layer: str
     rotation: float = 0.0
 
+    def is_through_hole(self) -> bool:
+        return self.layer in ("All", "*.Cu", "") or self.drill > EPS
+
     def is_smd(self) -> bool:
-        return self.drill <= EPS and self.layer != "*.Cu"
+        return not self.is_through_hole()
 
     def radius(self) -> float:
         return max(self.width, self.height) * 0.5
 
     def covers_layer(self, layer: str) -> bool:
-        return self.layer == "*.Cu" or self.layer == layer
+        return self.is_through_hole() or self.layer == layer
 
     def layers_list(self) -> List[str]:
-        if self.layer == "*.Cu":
+        if self.is_through_hole():
             return ["*.Cu"]
         return [self.layer]
 
@@ -881,6 +891,13 @@ class BoardModel:
         self.netclass_patterns: List[Tuple[str, float]] = list(netclass_patterns or [])
         self._net_clearance_cache: Dict[str, float] = {}
         self.bbox: Tuple[float, float, float, float] = self._compute_bbox()
+
+    def copper_layers(self) -> List[str]:
+        layers = {"F.Cu", "In1.Cu", "In2.Cu", "B.Cu"}
+        for t in self.tracks:
+            if t.layer and t.layer not in ("All", "*.Cu"):
+                layers.add(t.layer)
+        return sorted(layers)
 
     def load_kicad_pro(self, pro_path: str) -> None:
         """Load netclass clearance rules from a KiCad `.kicad_pro` file."""
@@ -1260,12 +1277,17 @@ class SpatialGrid:
             if idx >= n_pads:
                 continue
             pad = b_pads[idx]
-            if pad.net == t_net or not pad.covers_layer(t_layer):
+            if (pad.net and pad.net == t_net) or not pad.covers_layer(t_layer):
                 continue
             d = pad.distance_to_segment(tx1, ty1, tx2, ty2) - hw
             if d < best:
                 best = d
                 blocker = f"pad:{pad.ref}.{pad.pin}:{pad.net}"
+            if pad.drill > EPS:
+                d_hole = point_to_seg_dist(pad.x, pad.y, tx1, ty1, tx2, ty2) - hw - pad.drill * 0.5
+                if d_hole < best:
+                    best = d_hole
+                    blocker = f"pad_hole:{pad.ref}.{pad.pin}:{pad.net}"
 
         return best, blocker
 
@@ -1334,12 +1356,17 @@ class SpatialGrid:
             if idx >= n_pads:
                 continue
             pad = b_pads[idx]
-            if pad.net == v_net or not layers_overlap(pad.layers_list(), v_layers):
+            if (pad.net and pad.net == v_net) or not layers_overlap(pad.layers_list(), v_layers):
                 continue
             d = pad.distance_to_point(vx, vy) - vr
             if d < best:
                 best = d
                 blocker = f"pad:{pad.ref}.{pad.pin}:{pad.net}"
+            if pad.drill > EPS:
+                d_hole = pt_dist(pad.x, pad.y, vx, vy) - vr - pad.drill * 0.5
+                if d_hole < best:
+                    best = d_hole
+                    blocker = f"pad_hole:{pad.ref}.{pad.pin}:{pad.net}"
 
         return best, blocker
 
@@ -1412,7 +1439,7 @@ class SpatialGrid:
             if idx >= n_pads:
                 continue
             pad = b_pads[idx]
-            if pad.net == t_net or not pad.covers_layer(t_layer):
+            if (pad.net and pad.net == t_net) or not pad.covers_layer(t_layer):
                 continue
             d = pad.distance_to_segment(tx1, ty1, tx2, ty2) - hw
             req = max(
@@ -1421,6 +1448,14 @@ class SpatialGrid:
             )
             if d + EPS < req:
                 return False, d, f"pad:{pad.ref}.{pad.pin}:{pad.net}"
+            if pad.drill > EPS:
+                d_hole = point_to_seg_dist(pad.x, pad.y, tx1, ty1, tx2, ty2) - hw - pad.drill * 0.5
+                req_hole = max(0.20, req) + 0.02
+                if d_hole + EPS < req_hole:
+                    return False, d_hole, f"pad_hole:{pad.ref}.{pad.pin}:{pad.net}"
+                if d_hole < best:
+                    best = d_hole
+                    blocker = f"pad_hole:{pad.ref}.{pad.pin}:{pad.net}"
             if d < best:
                 best = d
                 blocker = f"pad:{pad.ref}.{pad.pin}:{pad.net}"
@@ -1483,7 +1518,7 @@ class SpatialGrid:
             if idx >= n_pads:
                 continue
             pad = b_pads[idx]
-            if pad.net == v_net or not layers_overlap(pad.layers_list(), v_layers):
+            if (pad.net and pad.net == v_net) or not layers_overlap(pad.layers_list(), v_layers):
                 continue
             d = pad.distance_to_point(vx, vy) - vr
             pad_margin = PAD_VIA_SAFETY_MARGIN if pad.is_smd() else 0.0
@@ -1493,6 +1528,14 @@ class SpatialGrid:
             )
             if d + EPS < req:
                 return False, d, f"pad:{pad.ref}.{pad.pin}:{pad.net}"
+            if pad.drill > EPS:
+                d_hole = pt_dist(pad.x, pad.y, vx, vy) - vr - pad.drill * 0.5
+                req_hole = max(0.20, req) + 0.02
+                if d_hole + EPS < req_hole:
+                    return False, d_hole, f"pad_hole:{pad.ref}.{pad.pin}:{pad.net}"
+                if d_hole < best:
+                    best = d_hole
+                    blocker = f"pad_hole:{pad.ref}.{pad.pin}:{pad.net}"
             if d < best:
                 best = d
                 blocker = f"pad:{pad.ref}.{pad.pin}:{pad.net}"
@@ -1904,10 +1947,10 @@ class NetGraph:
             pn = ("p", i)
             parent[pn] = pn
             pad_nodes.append((f"{p.ref}.{p.pin}", pn))
-            if p.layer == "*.Cu":
+            if p.is_through_hole():
                 for lyr in set(t.layer for t in tracks) | set(
                     l for v in vias for l in v.layers
-                ) | {"F.Cu", "B.Cu"}:
+                ) | {"F.Cu", "In1.Cu", "In2.Cu", "B.Cu"}:
                     layer_nodes[lyr].append((p.x, p.y, pn))
             else:
                 layer_nodes[p.layer].append((p.x, p.y, pn))

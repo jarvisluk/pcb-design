@@ -160,13 +160,29 @@ def _consolidate_patch(
         ch for ch in chains if not _via_spec_matches(ch["from"], ch["to"], tol=tol)
     ]
 
+    # Drop modify_widths entries for tracks that were subsequently removed,
+    # and collapse multiple width modifications on the same track to the latest value.
+    kept_mod_w: List[Dict[str, Any]] = []
+    for entry in modify_widths:
+        tspec = entry.get("track", {})
+        if any(_track_spec_matches(tspec, rspec, tol=tol) for rspec in kept_rem_t):
+            continue
+        replaced = False
+        for existing in kept_mod_w:
+            if _track_spec_matches(existing.get("track", {}), tspec, tol=tol):
+                existing["new_width"] = entry["new_width"]
+                replaced = True
+                break
+        if not replaced:
+            kept_mod_w.append(dict(entry))
+
     return {
         "remove_tracks": kept_rem_t,
         "add_tracks": kept_add_t,
         "move_vias": kept_move_v,
         "remove_vias": kept_rem_v,
         "add_vias": kept_add_v,
-        "modify_widths": modify_widths,
+        "modify_widths": kept_mod_w,
         "metadata": patch_data.get("metadata", {}),
     }
 

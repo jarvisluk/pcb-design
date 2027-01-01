@@ -79,7 +79,7 @@ def _build_anchor_index(board: BoardModel) -> Dict[Tuple[str, str], Set[Tuple[in
     anchors: Dict[Tuple[str, str], Set[Tuple[int, int]]] = defaultdict(set)
     for p in board.pads:
         nk = node_key(p.x, p.y)
-        if p.layer == "*.Cu":
+        if p.is_through_hole():
             for lyr in all_layers:
                 anchors[(p.net, lyr)].add(nk)
         else:

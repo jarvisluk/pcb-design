@@ -25,11 +25,14 @@ from pcb_optimizer.passes.pass_serpentine_3w import (
     detect_narrow_serpentines,
     run_serpentine_3w,
 )
+from pcb_optimizer.passes.pass_staircase_straighten import run_staircase_straighten
+from pcb_optimizer.passes.pass_stub_prune import run_stub_prune
 from pcb_optimizer.passes.pass_via_escape import (
     _octilinear_dogleg,
     find_drill_in_pad_vias,
     run_via_escape,
 )
+from pcb_optimizer.passes.pass_width_normalize import run_width_normalize
 from pcb_optimizer.pcb_opt_core import (
     CLEARANCE_SAFETY_MARGIN,
     MIN_CLEARANCE_FLOOR,
@@ -630,6 +633,311 @@ class TestOptimizationPasses(unittest.TestCase):
             count_bad_vertex_angles(b_dg, affected_nets={"DG"}, tracks=existing + segs_rev),
             0,
         )
+
+    def test_stub_prune_dangling_and_vl103_3v3_redundant_branch(self) -> None:
+        # (a) Multi-segment dangling stub on VBUS_UFP (B.Cu) branching off a connected trunk
+        p_a = Pad("J1", "1", 10.0, 10.0, 0.8, 0.8, 0.0, "VBUS_UFP", "B.Cu")
+        p_b = Pad("U1", "1", 16.0, 10.0, 0.8, 0.8, 0.0, "VBUS_UFP", "B.Cu")
+        vbus_tracks = [
+            Track(10.0, 10.0, 13.0, 10.0, 0.4, "B.Cu", "VBUS_UFP"),
+            Track(13.0, 10.0, 16.0, 10.0, 0.4, "B.Cu", "VBUS_UFP"),
+            # 2-segment dead dangling stub (lengths ~0.2828 and ~0.7386 mm)
+            Track(13.0, 10.0, 13.2, 10.2, 0.25, "B.Cu", "VBUS_UFP"),
+            Track(13.2, 10.2, 13.7223, 10.7223, 0.25, "B.Cu", "VBUS_UFP"),
+        ]
+
+        # (b) Exact VL103_3V3 redundant parallel mini-branch on F.Cu
+        p_3v3_a = Pad("U2", "1", 22.020, 25.000, 0.5, 0.5, 0.0, "VL103_3V3", "F.Cu")
+        p_3v3_b = Pad("C1", "1", 25.420, 27.200, 0.5, 0.5, 0.0, "VL103_3V3", "F.Cu")
+        main_3v3 = [
+            Track(22.020, 25.000, 24.220, 27.200, 0.150, "F.Cu", "VL103_3V3"),
+            Track(24.220, 27.200, 25.420, 27.200, 0.150, "F.Cu", "VL103_3V3"),
+        ]
+        branch_pts = [
+            (22.300, 25.300),
+            (22.400, 25.300),
+            (23.200, 26.100),
+            (23.600, 26.500),
+            (23.700, 26.600),
+            (23.900, 26.600),
+            (24.400, 27.100),
+        ]
+        branch_3v3 = [
+            Track(branch_pts[k][0], branch_pts[k][1], branch_pts[k + 1][0], branch_pts[k + 1][1], 0.120, "F.Cu", "VL103_3V3")
+            for k in range(len(branch_pts) - 1)
+        ]
+
+        board = BoardModel(
+            tracks=vbus_tracks + main_3v3 + branch_3v3,
+            pads=[p_a, p_b, p_3v3_a, p_3v3_b],
+        )
+        res = run_stub_prune(board)
+        self.assertGreaterEqual(res["committed"], 3, res)
+
+        # VBUS_UFP: both dangling stub segments peeled back, main trunk intact
+        rem_vbus = [t for t in board.tracks if t.net == "VBUS_UFP"]
+        self.assertEqual(len(rem_vbus), 2)
+        self.assertEqual(len(NetGraph.pad_components(board, "VBUS_UFP")), 1)
+        self.assertEqual(NetGraph.count_dangling_endpoints(board, nets=["VBUS_UFP"]), 0)
+
+        # VL103_3V3: entire 6-segment mini-branch removed, main 2 segments & connectivity intact
+        rem_3v3 = [t for t in board.tracks if t.net == "VL103_3V3"]
+        self.assertEqual(len(rem_3v3), 2)
+        self.assertEqual(len(NetGraph.pad_components(board, "VL103_3V3")), 1)
+        self.assertEqual(NetGraph.count_dangling_endpoints(board, nets=["VL103_3V3"]), 0)
+
+    def test_width_normalize_and_staircase_straighten_5v_sys(self) -> None:
+        # Exact +5V_SYS F.Cu chain from (23.6, 25.7) to (26.5, 25.45) with:
+        #  - isolated 0.12 -> 0.25 -> 0.12 capsule bulge at (25.5, 26.2) -> (25.6, 26.3)
+        #  - 17-segment micro-staircase wrapping around VL103_REXT via near (26.1, 26.0)
+        segs_spec = [
+            ((23.600, 25.700), (23.800, 25.700), 0.400),
+            ((23.800, 25.700), (24.400, 25.700), 0.400),
+            ((24.400, 25.700), (24.500, 25.700), 0.250),
+            ((24.500, 25.700), (24.600, 25.700), 0.120),
+            ((24.600, 25.700), (24.800, 25.900), 0.120),
+            ((24.800, 25.900), (24.900, 25.900), 0.120),
+            ((24.900, 25.900), (25.100, 26.100), 0.120),
+            ((25.100, 26.100), (25.400, 26.100), 0.120),
+            ((25.400, 26.100), (25.500, 26.200), 0.120),
+            ((25.500, 26.200), (25.600, 26.300), 0.250),  # BULGE!
+            ((25.600, 26.300), (25.700, 26.400), 0.120),
+            ((25.700, 26.400), (25.800, 26.400), 0.120),
+            ((25.800, 26.400), (26.000, 26.600), 0.120),
+            ((26.000, 26.600), (26.200, 26.600), 0.120),
+            ((26.200, 26.600), (26.300, 26.500), 0.120),
+            ((26.300, 26.500), (26.400, 26.500), 0.120),
+            ((26.400, 26.500), (26.600, 26.300), 0.120),
+            ((26.600, 26.300), (26.600, 26.000), 0.120),
+            ((26.600, 26.000), (26.500, 25.900), 0.120),
+            ((26.500, 25.900), (26.500, 25.450), 0.120),
+        ]
+        tracks = [
+            Track(p1[0], p1[1], p2[0], p2[1], w, "F.Cu", "+5V_SYS")
+            for p1, p2, w in segs_spec
+        ]
+        rext_via = Via(26.100, 26.000, 0.500, 0.250, "VL103_REXT", ["F.Cu", "B.Cu"])
+        p_start = Pad("U1", "1", 23.600, 25.700, 0.5, 0.5, 0.0, "+5V_SYS", "F.Cu")
+        p_end = Pad("C2", "1", 26.500, 25.450, 0.5, 0.5, 0.0, "+5V_SYS", "F.Cu")
+
+        board = BoardModel(tracks=tracks, vias=[rext_via], pads=[p_start, p_end])
+
+        # Step 1: width_normalize removes the 0.12->0.25->0.12 capsule bulge
+        w_res = run_width_normalize(board, min_clearance=0.14, enable_power_stepup=False)
+        self.assertGreaterEqual(w_res["committed"], 1, w_res)
+        bulge_segs = [
+            t for t in board.tracks
+            if abs(t.x1 - 25.5) < 0.01 and abs(t.y1 - 26.2) < 0.01
+        ]
+        self.assertEqual(len(bulge_segs), 1)
+        self.assertAlmostEqual(bulge_segs[0].width, 0.120, places=3)
+
+        # Step 2: staircase_straighten collapses the 17 micro-segments around VL103_REXT
+        s_res = run_staircase_straighten(board, min_clearance=0.14)
+        self.assertGreaterEqual(s_res["committed"], 1, s_res)
+        self.assertLessEqual(len(board.tracks), 6, f"Expected <= 6 segments, got {len(board.tracks)}")
+        self.assertEqual(len(NetGraph.pad_components(board, "+5V_SYS")), 1)
+        self.assertEqual(count_bad_angle_segments(board.tracks), 0)
+        self.assertEqual(count_bad_vertex_angles(board, affected_nets={"+5V_SYS"}), 0)
+
+        # Verify clearance to VL103_REXT via is strictly >= 0.14 mm
+        grid = SpatialGrid(cell_size=1.0).build(board)
+        for t in board.tracks:
+            ok, clr, blocker = grid.check_track_clearance(t, board, min_clr=0.14)
+            self.assertTrue(ok, f"Clearance failed: {clr} blocker={blocker}")
+
+        # Verify _consolidate_patch drops modify_widths on tracks removed by staircase_straighten
+        combined = {
+            "remove_tracks": [r for p in s_res["patches"] for r in p.remove_tracks],
+            "add_tracks": [a for p in s_res["patches"] for a in p.add_tracks],
+            "move_vias": [],
+            "remove_vias": [],
+            "add_vias": [],
+            "modify_widths": [m for p in w_res["patches"] for m in p.modify_widths],
+        }
+        cons = _consolidate_patch(combined)
+        self.assertEqual(len(cons["modify_widths"]), 0)
+
+    def test_all_layer_pth_and_npth_clearance_and_hole_clearance(self) -> None:
+        # Real-board J2.S1 PTH GND pad and J1 NPTH alignment hole exported with layer="All"
+        j2_s1 = Pad("J2", "S1", 24.32, 57.5, 1.2, 2.2, 0.65, "GND", "All", rotation=0.0)
+        j1_npth = Pad("J1", "", 67.11, 4.3, 0.65, 0.65, 0.65, "", "All", rotation=180.0)
+        board = BoardModel(pads=[j2_s1, j1_npth])
+        grid = SpatialGrid(cell_size=1.0).build(board)
+
+        # Track on F.Cu and B.Cu passing within copper clearance of J2.S1 (width 1.2 => x_max=24.92)
+        for lyr in ("F.Cu", "B.Cu"):
+            t_hit = Track(25.00, 56.0, 25.00, 59.0, 0.15, lyr, "VBUS_UFP")
+            ok, clr, blocker = grid.check_track_clearance(t_hit, board, min_clr=0.16)
+            self.assertFalse(ok, f"Expected collision on {lyr} with J2.S1 PTH")
+            self.assertIn("J2.S1", blocker or "")
+
+            t_clear = Track(25.30, 56.0, 25.30, 59.0, 0.15, lyr, "VBUS_UFP")
+            ok_c, _, _ = grid.check_track_clearance(t_clear, board, min_clr=0.16)
+            self.assertTrue(ok_c, f"Expected clear track on {lyr}")
+
+            # Same-net GND track on B.Cu is allowed to connect to J2.S1
+            t_gnd = Track(24.32, 57.5, 26.0, 57.5, 0.25, lyr, "GND")
+            ok_g, _, _ = grid.check_track_clearance(t_gnd, board, min_clr=0.16)
+            self.assertTrue(ok_g, f"Expected same-net GND track allowed on {lyr}")
+
+            # NPTH hole (net="", drill=0.65 => r_hole=0.325):
+            # Copper clearance >= 0.16 satisfied at dist=0.585 (0.585 - 0.325 - 0.075 = 0.185 >= 0.16),
+            # but hole-to-copper clearance req is max(0.20, 0.16) + 0.02 = 0.22 mm (0.185 < 0.22)!
+            t_hole_fail = Track(67.695, 3.0, 67.695, 5.6, 0.15, lyr, "SIG_A")
+            ok_hf, d_hf, blk_hf = grid.check_track_clearance(t_hole_fail, board, min_clr=0.16)
+            self.assertFalse(ok_hf, f"Expected hole clearance violation on {lyr}, got ok")
+            self.assertIn("pad_hole:J1.", blk_hf or "")
+            self.assertLess(d_hf, 0.22)
+
+            # Even a track with net="" must NEVER be considered same-net with NPTH pad (net="")
+            t_empty_net = Track(67.11, 4.3, 68.5, 4.3, 0.15, lyr, "")
+            ok_e, _, blk_e = grid.check_track_clearance(t_empty_net, board, min_clr=0.16)
+            self.assertFalse(ok_e, f"NPTH must block even empty-net track on {lyr}")
+            self.assertIn("J1.", blk_e or "")
+
+            # Clear of NPTH hole (>= 0.22 mm hole clearance)
+            t_hole_ok = Track(67.74, 3.0, 67.74, 5.6, 0.15, lyr, "SIG_A")
+            ok_ho, _, _ = grid.check_track_clearance(t_hole_ok, board, min_clr=0.16)
+            self.assertTrue(ok_ho, f"Expected NPTH hole-clear track allowed on {lyr}")
+
+    def test_stub_prune_preserves_pth_and_via_and_prunes_vl103_3v3_after_25_nets(self) -> None:
+        # 1. GND track anchored on B.Cu to layer="All" PTH pad (J2.S1) and a via
+        j2_s1 = Pad("J2", "S1", 24.32, 57.5, 1.2, 2.2, 0.65, "GND", "All")
+        gnd_via = Via(28.0, 57.5, 0.50, 0.25, "GND", ["F.Cu", "B.Cu"])
+        gnd_b_track = Track(24.32, 57.5, 28.0, 57.5, 0.25, "B.Cu", "GND")
+        gnd_f_track = Track(28.0, 57.5, 30.0, 57.5, 0.25, "F.Cu", "GND")
+        gnd_f_pad = Pad("U9", "1", 30.0, 57.5, 0.5, 0.5, 0.0, "GND", "F.Cu")
+
+        # 2. VBUS_UFP dangling stub off a valid trunk
+        vbus_p1 = Pad("J3", "1", 10.0, 10.0, 0.8, 0.8, 0.0, "VBUS_UFP", "B.Cu")
+        vbus_p2 = Pad("U3", "1", 16.0, 10.0, 0.8, 0.8, 0.0, "VBUS_UFP", "B.Cu")
+        vbus_trunk1 = Track(10.0, 10.0, 13.0, 10.0, 0.4, "B.Cu", "VBUS_UFP")
+        vbus_trunk2 = Track(13.0, 10.0, 16.0, 10.0, 0.4, "B.Cu", "VBUS_UFP")
+        vbus_stub = Track(13.0, 10.0, 13.0, 11.2, 0.2, "B.Cu", "VBUS_UFP")
+
+        tracks = [gnd_b_track, gnd_f_track, vbus_trunk1, vbus_trunk2, vbus_stub]
+        pads = [j2_s1, gnd_f_pad, vbus_p1, vbus_p2]
+        vias = [gnd_via]
+
+        # 3. Add 25 alphabetically earlier nets (AAA_00..AAA_24) each with a redundant branch
+        # to verify Part B never aborts after 20 total commits before reaching VL103_3V3.
+        for k in range(25):
+            nn = f"AAA_{k:02d}"
+            y0 = 100.0 + k * 2.0
+            pads.append(Pad(f"RA{k}", "1", 10.0, y0, 0.4, 0.4, 0.0, nn, "F.Cu"))
+            pads.append(Pad(f"RB{k}", "1", 14.0, y0, 0.4, 0.4, 0.0, nn, "F.Cu"))
+            tracks.append(Track(10.0, y0, 14.0, y0, 0.15, "F.Cu", nn))
+            tracks.append(Track(11.0, y0 + 0.10, 13.0, y0 + 0.10, 0.12, "F.Cu", nn))
+
+        # 4. Exact VL103_3V3 redundant parallel branch from real board
+        pads.append(Pad("U1", "1", 22.02, 25.0, 0.4, 0.4, 0.0, "VL103_3V3", "F.Cu"))
+        pads.append(Pad("C1", "1", 25.42, 27.2, 0.4, 0.4, 0.0, "VL103_3V3", "F.Cu"))
+        tracks.extend([
+            Track(22.02, 25.0, 24.22, 27.2, 0.15, "F.Cu", "VL103_3V3"),
+            Track(24.22, 27.2, 25.42, 27.2, 0.15, "F.Cu", "VL103_3V3"),
+            Track(22.3, 25.3, 22.4, 25.3, 0.12, "F.Cu", "VL103_3V3"),
+            Track(22.4, 25.3, 23.2, 26.1, 0.12, "F.Cu", "VL103_3V3"),
+            Track(23.2, 26.1, 23.6, 26.5, 0.12, "F.Cu", "VL103_3V3"),
+            Track(23.6, 26.5, 23.7, 26.6, 0.12, "F.Cu", "VL103_3V3"),
+            Track(23.7, 26.6, 23.9, 26.6, 0.12, "F.Cu", "VL103_3V3"),
+            Track(23.9, 26.6, 24.4, 27.1, 0.12, "F.Cu", "VL103_3V3"),
+        ])
+
+        board = BoardModel(tracks=tracks, vias=vias, pads=pads)
+        res = run_stub_prune(board, min_clearance=0.16)
+        self.assertGreaterEqual(res["committed"], 27, res)
+
+        # GND PTH + via tracks preserved (1 component, 2 tracks)
+        gnd_rem = [t for t in board.tracks if t.net == "GND"]
+        self.assertEqual(len(gnd_rem), 2)
+        self.assertEqual(len(NetGraph.pad_components(board, "GND")), 1)
+
+        # VBUS_UFP stub pruned, trunk preserved
+        vbus_rem = [t for t in board.tracks if t.net == "VBUS_UFP"]
+        self.assertEqual(len(vbus_rem), 2)
+        self.assertEqual(len(NetGraph.pad_components(board, "VBUS_UFP")), 1)
+
+        # VL103_3V3 parallel branch pruned cleanly to the 2 main trunk segments
+        vl_rem = [t for t in board.tracks if t.net == "VL103_3V3"]
+        self.assertEqual(len(vl_rem), 2, vl_rem)
+        self.assertEqual(len(NetGraph.pad_components(board, "VL103_3V3")), 1)
+
+    def test_staircase_straighten_protects_interior_via_tjunction_and_overlap(self) -> None:
+        # (a) Interior via on a short staircase must NEVER be bypassed
+        p1 = Pad("U1", "1", 10.0, 10.0, 0.4, 0.4, 0.0, "DFP3_RX1_P", "F.Cu")
+        p2 = Pad("J1", "1", 11.2, 10.4, 0.4, 0.4, 0.0, "DFP3_RX1_P", "F.Cu")
+        v_mid = Via(10.6, 10.2, 0.45, 0.20, "DFP3_RX1_P", ["F.Cu", "B.Cu"])
+        t_a = [
+            Track(10.0, 10.0, 10.2, 10.0, 0.12, "F.Cu", "DFP3_RX1_P"),
+            Track(10.2, 10.0, 10.4, 10.2, 0.12, "F.Cu", "DFP3_RX1_P"),
+            Track(10.4, 10.2, 10.6, 10.2, 0.12, "F.Cu", "DFP3_RX1_P"),
+            Track(10.6, 10.2, 10.8, 10.2, 0.12, "F.Cu", "DFP3_RX1_P"),
+            Track(10.8, 10.2, 11.0, 10.4, 0.12, "F.Cu", "DFP3_RX1_P"),
+            Track(11.0, 10.4, 11.2, 10.4, 0.12, "F.Cu", "DFP3_RX1_P"),
+        ]
+        board_a = BoardModel(tracks=t_a, vias=[v_mid], pads=[p1, p2])
+        res_a = run_staircase_straighten(board_a, min_clearance=0.14)
+        self.assertEqual(res_a["committed"], 0, res_a)
+        self.assertTrue(
+            any(abs(t.x1 - 10.6) < 0.01 and abs(t.y1 - 10.2) < 0.01 or
+                abs(t.x2 - 10.6) < 0.01 and abs(t.y2 - 10.2) < 0.01
+                for t in board_a.tracks)
+        )
+
+        # (b) Interior mid-segment T-junction (+1V05) must NEVER be bypassed
+        t_b = [
+            Track(20.0, 20.0, 20.2, 20.0, 0.15, "F.Cu", "+1V05"),
+            Track(20.2, 20.0, 20.4, 20.2, 0.15, "F.Cu", "+1V05"),
+            Track(20.4, 20.2, 20.6, 20.2, 0.15, "F.Cu", "+1V05"),
+            Track(20.6, 20.2, 20.8, 20.4, 0.15, "F.Cu", "+1V05"),
+            Track(20.8, 20.4, 21.0, 20.4, 0.15, "F.Cu", "+1V05"),
+            # Separate tap landing within (0.15+0.15)/2 + 0.05 = 0.20 mm of (20.4, 20.2)
+            Track(20.4, 20.2, 20.4, 21.2, 0.15, "F.Cu", "+1V05"),
+        ]
+        p_b = [
+            Pad("L3", "1", 20.0, 20.0, 0.4, 0.4, 0.0, "+1V05", "F.Cu"),
+            Pad("U1", "1", 21.0, 20.4, 0.4, 0.4, 0.0, "+1V05", "F.Cu"),
+            Pad("C9", "1", 20.4, 21.2, 0.4, 0.4, 0.0, "+1V05", "F.Cu"),
+        ]
+        board_b = BoardModel(tracks=t_b, pads=p_b)
+        res_b = run_staircase_straighten(board_b, min_clearance=0.14)
+        self.assertEqual(res_b["committed"], 0, res_b)
+        self.assertEqual(len(NetGraph.pad_components(board_b, "+1V05")), 1)
+
+        # (c) _has_same_net_overlap rejects replacement overlapping another same-net track
+        from pcb_optimizer.passes.pass_staircase_straighten import _has_same_net_overlap
+        existing = [
+            Track(30.0, 30.0, 31.0, 30.0, 0.15, "F.Cu", "NET_OV"),
+            Track(30.0, 30.2, 30.3, 30.2, 0.15, "F.Cu", "NET_OV"),
+        ]
+        cand_overlap = [Track(30.1, 30.01, 30.9, 30.01, 0.15, "F.Cu", "NET_OV")]
+        self.assertTrue(_has_same_net_overlap(cand_overlap, existing, {id(existing[1])}))
+        cand_disjoint = [Track(30.0, 30.5, 31.0, 30.5, 0.15, "F.Cu", "NET_OV")]
+        self.assertFalse(_has_same_net_overlap(cand_disjoint, existing, {id(existing[1])}))
+
+    def test_stub_prune_never_deletes_short_pad_exit_track(self) -> None:
+        # Short track exiting a pad center whose far end is 0.08 mm beyond the pad edge
+        # (<= old 0.10 mm PAD_ANCHOR_TOL). Must NEVER be pruned as a redundant branch.
+        pad = Pad("C37", "2", 10.0, 10.0, 0.6, 0.6, 0.0, "NET_EXIT", "F.Cu")
+        # Pad right edge is at x = 10.30; far end at x = 10.38 is 0.08 mm from pad edge
+        exit_track = Track(10.0, 10.0, 10.38, 10.0, 0.15, "F.Cu", "NET_EXIT")
+        # Another track on the same net/layer starting at 10.38 going to a second pad
+        # (disconnected case test below covers sole track; here also test single sole exit track)
+        board_sole = BoardModel(tracks=[exit_track], pads=[pad])
+        res_sole = run_stub_prune(board_sole, min_clearance=0.14)
+        self.assertEqual(res_sole["committed"], 0, res_sole)
+        self.assertEqual(len(board_sole.tracks), 1)
+
+        # Even when a separate track exists near 10.38 (within 0.08 mm of pad edge),
+        # deleting exit_track would leave C37 Pad 2 with 0 copper-contact tracks (<= 0.02 mm).
+        pad2 = Pad("U1", "17", 15.0, 10.0, 0.5, 0.5, 0.0, "NET_EXIT", "F.Cu")
+        next_track = Track(10.38, 10.0, 15.0, 10.0, 0.15, "F.Cu", "NET_EXIT")
+        board_pair = BoardModel(tracks=[exit_track, next_track], pads=[pad, pad2])
+        res_pair = run_stub_prune(board_pair, min_clearance=0.14)
+        self.assertEqual(res_pair["committed"], 0, res_pair)
+        self.assertEqual(len(board_pair.tracks), 2)
+        self.assertEqual(len(NetGraph.pad_components(board_pair, "NET_EXIT")), 1)
 
 
 if __name__ == "__main__":

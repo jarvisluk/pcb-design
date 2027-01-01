@@ -16,7 +16,10 @@ from .adapters.kicad_adapter import apply_patch_to_kicad
 from .passes.pass_angle_staircase import run_angle_staircase
 from .passes.pass_antipad_astar import run_antipad_astar
 from .passes.pass_serpentine_3w import run_serpentine_3w
+from .passes.pass_staircase_straighten import run_staircase_straighten
+from .passes.pass_stub_prune import run_stub_prune
 from .passes.pass_via_escape import run_via_escape
+from .passes.pass_width_normalize import run_width_normalize
 from .pcb_opt_core import (
     DEFAULT_MIN_CLEARANCE,
     MIN_CLEARANCE_FLOOR,
@@ -26,13 +29,24 @@ from .pcb_opt_core import (
 )
 
 PASS_REGISTRY: Dict[str, Callable[..., Dict[str, Any]]] = {
+    "stub_prune": run_stub_prune,
+    "width_normalize": run_width_normalize,
     "antipad": run_antipad_astar,
     "via_escape": run_via_escape,
     "angle": run_angle_staircase,
+    "staircase_straighten": run_staircase_straighten,
     "serpentine": run_serpentine_3w,
 }
 
-DEFAULT_PASS_ORDER: List[str] = ["antipad", "via_escape", "angle", "serpentine"]
+DEFAULT_PASS_ORDER: List[str] = [
+    "stub_prune",
+    "width_normalize",
+    "antipad",
+    "via_escape",
+    "angle",
+    "staircase_straighten",
+    "serpentine",
+]
 
 
 def run_pipeline(
@@ -88,7 +102,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--passes",
         default="all",
-        help="Comma-separated passes: all | antipad,via_escape,angle,serpentine",
+        help="Comma-separated passes: all | stub_prune,width_normalize,antipad,via_escape,angle,staircase_straighten,serpentine",
     )
     args = parser.parse_args(argv)
 
