@@ -26,6 +26,7 @@ geometry and topology checks:
 18. sw_bst_via_check         -- Switching-power SW/BST nets: single-layer and 0 vias
 19. same_net_overlap         -- Same-net same-layer overlapping/duplicate copper traces across ALL nets (incl. power & GND)
 20. mounting_hole_screw_head_clearance -- Mounting hole / screw-head & washer 3D keepout vs. exposed pads, outer-layer traces, and component bodies
+21. self_crossing             -- Same-net same-layer proper interior-to-interior X-crossings (ERROR on signal/diff-pair, WARN on power/GND)
 """
 
 from __future__ import annotations
@@ -66,6 +67,7 @@ ALL_CHECKS = (
     "sw_bst_via_check",
     "same_net_overlap",
     "mounting_hole_screw_head_clearance",
+    "self_crossing",
 )
 
 CHECK_GROUPS: dict[str, tuple[str, ...]] = {
@@ -109,6 +111,7 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "trace_width_uniformity",
         "micro_segment_staircase",
         "same_net_overlap",
+        "self_crossing",
     ),
     "crystal": ("crystal_layout_check",),
 }
@@ -922,14 +925,42 @@ def _round_pt(x: float, y: float) -> list[float]:
     return [round(x, 3), round(y, 3)]
 
 
+def _segs_share_endpoint(a: Segment, b: Segment, tol: float) -> bool:
+    for ax, ay in ((a.sx, a.sy), (a.ex, a.ey)):
+        for bx, by in ((b.sx, b.sy), (b.ex, b.ey)):
+            if math.hypot(ax - bx, ay - by) <= tol:
+                return True
+    return False
+
+
+def _proper_seg_crossing(
+    a: Segment, b: Segment, eps: float = 0.001
+) -> tuple[float, float, float, float] | None:
+    """Return (t, u, ix, iy) for proper interior-to-interior crossing of non-collinear segments."""
+    la = a.length
+    lb = b.length
+    if la < 1e-6 or lb < 1e-6:
+        return None
+    denom = a.dx * b.dy - a.dy * b.dx
+    if abs(denom) < 1e-12 or abs(denom) / (la * lb) < 1e-6:
+        return None
+    qpx = b.sx - a.sx
+    qpy = b.sy - a.sy
+    t = (qpx * b.dy - qpy * b.dx) / denom
+    u = (qpx * a.dy - qpy * a.dx) / denom
+    if eps < t < 1.0 - eps and eps < u < 1.0 - eps:
+        return (t, u, a.sx + t * a.dx, a.sy + t * a.dy)
+    return None
+
+
 def _split_t_junctions(segs: list[Segment], tol: float) -> list[Segment]:
-    """Split segments where another same-layer segment endpoint lands on their interior."""
+    """Split segments at endpoint-on-interior T-junctions and proper interior X-crossings."""
     if len(segs) <= 1:
         return segs
     tol2 = tol * tol
     split_params: dict[int, list[float]] = defaultdict(list)
 
-    # Spatial grid for fast endpoint lookup
+    # Spatial grid for fast endpoint & segment-pair lookup
     cell = max(tol * 20.0, 1.0)
     pts: list[tuple[float, float]] = []
     for s in segs:
@@ -954,6 +985,31 @@ def _split_t_junctions(segs: list[Segment], tol: float) -> list[Segment]:
             if d2 <= tol2 and 0.0 < t < 1.0:
                 if t * s.length > tol and (1.0 - t) * s.length > tol:
                     split_params[s_idx].append(t)
+
+    # Also detect proper interior-to-interior X-crossings between non-adjacent segments
+    # and split BOTH segments so closed-loop detection sees the exact crossing node.
+    checked_pairs: set[tuple[int, int]] = set()
+    for idxs in grid.values():
+        if len(idxs) < 2:
+            continue
+        for pos_a in range(len(idxs)):
+            i = idxs[pos_a]
+            for pos_b in range(pos_a + 1, len(idxs)):
+                j = idxs[pos_b]
+                if i == j:
+                    continue
+                pair = (i, j) if i < j else (j, i)
+                if pair in checked_pairs:
+                    continue
+                checked_pairs.add(pair)
+                sa, sb = segs[pair[0]], segs[pair[1]]
+                if _segs_share_endpoint(sa, sb, tol):
+                    continue
+                hit = _proper_seg_crossing(sa, sb, eps=0.001)
+                if hit is not None:
+                    t, u, _, _ = hit
+                    split_params[pair[0]].append(t)
+                    split_params[pair[1]].append(u)
 
     if not split_params:
         return segs
@@ -3416,6 +3472,91 @@ def check_same_net_overlap(
 
 
 # ---------------------------------------------------------------------------
+# Check 21: Same-net same-layer interior X-crossings (self-intersections)
+# ---------------------------------------------------------------------------
+
+def check_self_crossing(
+    segments_by_net: dict[str, list[Segment]],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Flag proper interior-to-interior X-crossings between non-adjacent same-(net, layer) segments."""
+    findings: list[Finding] = []
+    tol = config.snap_tol_mm
+    cell = max(tol * 20.0, 1.0)
+    net_classes = _manifest_net_classes(config)
+
+    for net, raw_segs in sorted(segments_by_net.items()):
+        if len(raw_segs) < 2:
+            continue
+        net_is_gnd = is_gnd_net(net, net_classes.get("gnd"))
+        net_is_pwr = is_power_net(net, config.power_net_patterns, net_classes.get("signal"))
+        net_class = "gnd" if net_is_gnd else ("power" if net_is_pwr else "signal")
+        sev = "WARN" if (net_is_gnd or net_is_pwr) else "ERROR"
+
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in raw_segs:
+            segs_by_layer[s.layer].append(s)
+
+        for layer, layer_segs in sorted(segs_by_layer.items()):
+            if len(layer_segs) < 2:
+                continue
+            grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+            for idx, s in enumerate(layer_segs):
+                x0 = int(math.floor((min(s.sx, s.ex) - tol) / cell))
+                x1 = int(math.floor((max(s.sx, s.ex) + tol) / cell))
+                y0 = int(math.floor((min(s.sy, s.ey) - tol) / cell))
+                y1 = int(math.floor((max(s.sy, s.ey) + tol) / cell))
+                for gx in range(x0, x1 + 1):
+                    for gy in range(y0, y1 + 1):
+                        grid[(gx, gy)].append(idx)
+
+            checked_pairs: set[tuple[int, int]] = set()
+            for idxs in grid.values():
+                if len(idxs) < 2:
+                    continue
+                for pos_a in range(len(idxs)):
+                    i = idxs[pos_a]
+                    for pos_b in range(pos_a + 1, len(idxs)):
+                        j = idxs[pos_b]
+                        if i == j:
+                            continue
+                        pair = (i, j) if i < j else (j, i)
+                        if pair in checked_pairs:
+                            continue
+                        checked_pairs.add(pair)
+                        sa, sb = layer_segs[pair[0]], layer_segs[pair[1]]
+                        if _segs_share_endpoint(sa, sb, tol):
+                            continue
+                        hit = _proper_seg_crossing(sa, sb, eps=0.001)
+                        if hit is None:
+                            continue
+                        t, u, ix, iy = hit
+                        findings.append(
+                            Finding(
+                                check="self_crossing",
+                                severity=sev,
+                                net=net,
+                                layer=layer,
+                                message=(
+                                    f"Self-crossing on {net_class} net {net} layer {layer} "
+                                    f"at ({ix:.3f}, {iy:.3f}) mm: {sa.seg_id} x {sb.seg_id} "
+                                    f"(t={t:.4f}, u={u:.4f})"
+                                ),
+                                coords_mm=[_round_pt(ix, iy)],
+                                details={
+                                    "net_class": net_class,
+                                    "crossing_mm": _round_pt(ix, iy),
+                                    "segment_ids": [sa.seg_id, sb.seg_id],
+                                    "t": round(t, 4),
+                                    "u": round(u, 4),
+                                },
+                            )
+                        )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Check 20: Mounting hole screw-head / washer clearance vs. pads, traces & bodies
 # ---------------------------------------------------------------------------
 
@@ -4022,6 +4163,8 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
         findings.extend(check_sw_bst_vias(segments_by_net, vias_by_net))
     if "same_net_overlap" in enabled:
         findings.extend(check_same_net_overlap(segments_by_net, cfg))
+    if "self_crossing" in enabled:
+        findings.extend(check_self_crossing(segments_by_net, cfg))
     mounting_hole_count = 0
     if "mounting_hole_screw_head_clearance" in enabled:
         scale = MIL_TO_MM if units == "mil" else 1.0
