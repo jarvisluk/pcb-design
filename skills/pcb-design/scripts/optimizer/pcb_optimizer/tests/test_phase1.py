@@ -939,6 +939,48 @@ class TestOptimizationPasses(unittest.TestCase):
         self.assertEqual(len(board_pair.tracks), 2)
         self.assertEqual(len(NetGraph.pad_components(board_pair, "NET_EXIT")), 1)
 
+    def test_pass_angle_symmetric_3seg_dfp1_mux_tx_pair(self) -> None:
+        # Exact U9.4/U9.3 -> C45.2/C44.2 (DFP1_MUX_TX_N/P) fan-out with adjacent GND pads
+        pads = [
+            Pad("U9", "5", 20.250, 44.000, 0.25, 0.60, 0.0, "GND", "F.Cu"),
+            Pad("U9", "4", 20.750, 44.000, 0.25, 0.60, 0.0, "DFP1_MUX_TX_N", "F.Cu"),
+            Pad("U9", "3", 21.250, 44.000, 0.25, 0.60, 0.0, "DFP1_MUX_TX_P", "F.Cu"),
+            Pad("U9", "2", 21.750, 44.000, 0.25, 0.60, 0.0, "GND", "F.Cu"),
+            Pad("C45", "2", 20.450, 42.280, 0.50, 0.50, 0.0, "DFP1_MUX_TX_N", "F.Cu"),
+            Pad("C44", "2", 21.550, 42.280, 0.50, 0.50, 0.0, "DFP1_MUX_TX_P", "F.Cu"),
+        ]
+        tracks = [
+            Track(20.750, 44.000, 20.450, 42.280, 0.160, "F.Cu", "DFP1_MUX_TX_N"),
+            Track(21.250, 44.000, 21.550, 42.280, 0.160, "F.Cu", "DFP1_MUX_TX_P"),
+        ]
+        board = BoardModel(
+            tracks=tracks,
+            pads=pads,
+            diff_pairs=[
+                {"name": "DFP1_MUX_TX", "p": "DFP1_MUX_TX_P", "n": "DFP1_MUX_TX_N", "protocol": "USB3"}
+            ],
+        )
+        res = run_angle_staircase(board, min_clearance=0.14)
+        self.assertEqual(res["committed"], 1, res)
+        self.assertEqual(res["rolled_back"], 0, res)
+
+        n_segs = [t for t in board.tracks if t.net == "DFP1_MUX_TX_N"]
+        p_segs = [t for t in board.tracks if t.net == "DFP1_MUX_TX_P"]
+        self.assertEqual(len(n_segs), 3)
+        self.assertEqual(len(p_segs), 3)
+
+        # Verify centered frac=0.5 V-45°-V geometry: 0.710 mm, 0.4243 mm, 0.710 mm
+        expected_lens = [0.710, 0.300 * math.sqrt(2.0), 0.710]
+        for segs in (n_segs, p_segs):
+            for seg, exp_len in zip(segs, expected_lens):
+                self.assertAlmostEqual(seg.length(), exp_len, places=3)
+
+        # Zero skew and zero bad angles
+        skew_info = board.diff_pair_skews()["DFP1_MUX_TX"]
+        self.assertAlmostEqual(skew_info["skew"], 0.0, places=3)
+        self.assertEqual(count_bad_angle_segments(board.tracks), 0)
+        self.assertEqual(count_bad_vertex_angles(board, affected_nets={"DFP1_MUX_TX_P", "DFP1_MUX_TX_N"}), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

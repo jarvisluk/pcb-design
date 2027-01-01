@@ -21,6 +21,7 @@ from ..pcb_opt_core import (
     NetGraph,
     Track,
     Transaction,
+    is_bad_angle_segment,
     node_key,
     pt_dist,
     snap_coord,
@@ -31,6 +32,7 @@ DEFAULT_CHAMFER = 0.20
 MIN_CHAMFER = 0.18
 MAX_CHAMFER = 0.22
 MAX_DIFF_LEN_DELTA = 0.02
+FANOUT_FRACTIONS = (0.5, 0.35, 0.65, 0.25, 0.75)
 
 
 def _anchored_node_keys(board: BoardModel, net: str, layer: str) -> Set[Tuple[int, int]]:
@@ -52,6 +54,92 @@ def _angle_deg(ax: float, ay: float, bx: float, by: float) -> float:
         return 0.0
     cos_v = max(-1.0, min(1.0, (ax * bx + ay * by) / (la * lb)))
     return math.degrees(math.acos(cos_v))
+
+
+def _build_pad_anchor_index(board: BoardModel) -> Dict[Tuple[str, str], Set[Tuple[int, int]]]:
+    """Pre-index quantized pad anchor coordinates by (net, layer)."""
+    all_layers = {t.layer for t in board.tracks}
+    anchors: Dict[Tuple[str, str], Set[Tuple[int, int]]] = defaultdict(set)
+    for p in board.pads:
+        nk = node_key(p.x, p.y)
+        if p.is_through_hole():
+            for lyr in all_layers:
+                anchors[(p.net, lyr)].add(nk)
+        else:
+            anchors[(p.net, p.layer)].add(nk)
+    return anchors
+
+
+def _symmetric_3seg_fanout(t: Track, frac: float) -> List[Track]:
+    """Build 3-segment octilinear V-45°-V or H-45°-H fan-out for track `t`."""
+    dx = t.x2 - t.x1
+    dy = t.y2 - t.y1
+    adx = abs(dx)
+    ady = abs(dy)
+    if min(adx, ady) <= 0.02 or max(adx, ady) <= min(adx, ady) + 0.02:
+        return []
+
+    if ady > adx:
+        sy = 1.0 if dy >= 0 else -1.0
+        s_total = ady - adx
+        s1 = s_total * frac
+        s2 = s_total - s1
+        p1 = (snap_coord(t.x1), snap_coord(t.y1 + sy * s1))
+        p2 = (snap_coord(t.x2), snap_coord(t.y2 - sy * s2))
+    else:
+        sx = 1.0 if dx >= 0 else -1.0
+        s_total = adx - ady
+        s1 = s_total * frac
+        s2 = s_total - s1
+        p1 = (snap_coord(t.x1 + sx * s1), snap_coord(t.y1))
+        p2 = (snap_coord(t.x2 - sx * s2), snap_coord(t.y2))
+
+    pts = [
+        (snap_coord(t.x1), snap_coord(t.y1)),
+        p1,
+        p2,
+        (snap_coord(t.x2), snap_coord(t.y2)),
+    ]
+    return [
+        Track(
+            x1=pts[k][0],
+            y1=pts[k][1],
+            x2=pts[k + 1][0],
+            y2=pts[k + 1][1],
+            width=t.width,
+            layer=t.layer,
+            net=t.net,
+        )
+        for k in range(len(pts) - 1)
+        if pt_dist(pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1]) > 1e-4
+    ]
+
+
+def _dogleg_2seg_candidates(t: Track) -> List[List[Track]]:
+    """Return [45°-first, H/V-first] 2-segment octilinear replacements for `t`."""
+    dx = t.x2 - t.x1
+    dy = t.y2 - t.y1
+    adx = abs(dx)
+    ady = abs(dy)
+    if adx <= 1e-4 or ady <= 1e-4 or abs(adx - ady) <= 1e-4:
+        return []
+    diag = min(adx, ady)
+    sx = 1.0 if dx >= 0 else -1.0
+    sy = 1.0 if dy >= 0 else -1.0
+    p_start = (snap_coord(t.x1), snap_coord(t.y1))
+    p_end = (snap_coord(t.x2), snap_coord(t.y2))
+    mid_diag_first = (snap_coord(t.x1 + sx * diag), snap_coord(t.y1 + sy * diag))
+    mid_orth_first = (snap_coord(t.x2 - sx * diag), snap_coord(t.y2 - sy * diag))
+    cands: List[List[Track]] = []
+    for mid in (mid_diag_first, mid_orth_first):
+        segs = [
+            Track(p_start[0], p_start[1], mid[0], mid[1], t.width, t.layer, t.net),
+            Track(mid[0], mid[1], p_end[0], p_end[1], t.width, t.layer, t.net),
+        ]
+        segs = [s for s in segs if s.length() > 1e-4]
+        if segs:
+            cands.append(segs)
+    return cands
 
 
 def _octilinear_connect(
@@ -417,6 +505,144 @@ def run_angle_staircase(
                 )
                 if ok:
                     break
+
+    # 3. Convert remaining non-octilinear segments using symmetric 3-segment
+    #    V-45°-V / H-45°-H fan-outs (preferred on pad-to-pad fanouts) and
+    #    2-segment doglegs (fallback / non-pad-to-pad primary).
+    #    Paired diff-pair legs are converted atomically in a single Transaction
+    #    so mirror-symmetric geometry preserves 0.000 mm added skew.
+    pad_anchors = _build_pad_anchor_index(board)
+    bad_tracks: List[Track] = []
+    for t in list(board.tracks):
+        if not is_bad_angle_segment(t):
+            continue
+        adx = abs(t.x2 - t.x1)
+        ady = abs(t.y2 - t.y1)
+        if min(adx, ady) <= 0.02 or max(adx, ady) <= min(adx, ady) + 0.02:
+            continue
+        bad_tracks.append(t)
+
+    processed_ids: Set[int] = set()
+    for t in bad_tracks:
+        if id(t) in processed_ids:
+            continue
+        t_pads = pad_anchors.get((t.net, t.layer), set())
+        t_is_p2p = node_key(t.x1, t.y1) in t_pads and node_key(t.x2, t.y2) in t_pads
+
+        # Look for a matching diff-pair partner non-octilinear segment
+        partner: Track | None = None
+        if t.net in board.diff_pairs:
+            dp_info = board.diff_pairs[t.net]
+            partner_net = dp_info.get("n", "") if dp_info.get("role") == "p" else dp_info.get("p", "")
+            adx_t = abs(t.x2 - t.x1)
+            ady_t = abs(t.y2 - t.y1)
+            for cand in bad_tracks:
+                if id(cand) in processed_ids or id(cand) == id(t):
+                    continue
+                if cand.net != partner_net or cand.layer != t.layer:
+                    continue
+                if abs(cand.width - t.width) > 0.01:
+                    continue
+                if abs(abs(cand.x2 - cand.x1) - adx_t) <= 0.05 and abs(abs(cand.y2 - cand.y1) - ady_t) <= 0.05:
+                    partner = cand
+                    break
+
+        if partner is not None:
+            p_pads = pad_anchors.get((partner.net, partner.layer), set())
+            p_is_p2p = node_key(partner.x1, partner.y1) in p_pads and node_key(partner.x2, partner.y2) in p_pads
+            prefer_3seg = t_is_p2p or p_is_p2p
+
+            cand_list_3: List[Tuple[str, float | None, List[Track], List[Track]]] = []
+            for frac in FANOUT_FRACTIONS:
+                s1 = _symmetric_3seg_fanout(t, frac)
+                s2 = _symmetric_3seg_fanout(partner, frac)
+                if s1 and s2:
+                    cand_list_3.append(("fanout_3seg_pair", frac, s1, s2))
+
+            cand_list_2: List[Tuple[str, float | None, List[Track], List[Track]]] = []
+            d1_list = _dogleg_2seg_candidates(t)
+            d2_list = _dogleg_2seg_candidates(partner)
+            for d1, d2 in zip(d1_list, d2_list):
+                cand_list_2.append(("dogleg_2seg_pair", None, d1, d2))
+
+            ordered_pairs = (cand_list_3 + cand_list_2) if prefer_3seg else (cand_list_2 + cand_list_3)
+            applied = False
+            last_err: str | None = None
+            for kind, frac, s1, s2 in ordered_pairs:
+                ok, err, _ = txn.try_apply(
+                    remove_tracks=[t, partner],
+                    add_tracks=s1 + s2,
+                    reason=f"{kind}:{t.net}+{partner.net}:{t.layer}:frac={frac}",
+                )
+                if ok:
+                    processed_ids.add(id(t))
+                    processed_ids.add(id(partner))
+                    details.append(
+                        {
+                            "kind": kind,
+                            "net": f"{t.net},{partner.net}",
+                            "layer": t.layer,
+                            "status": "committed",
+                            "frac": frac,
+                        }
+                    )
+                    applied = True
+                    break
+                last_err = err
+            if not applied:
+                details.append(
+                    {
+                        "kind": "fanout_3seg_pair" if prefer_3seg else "dogleg_2seg_pair",
+                        "net": f"{t.net},{partner.net}",
+                        "layer": t.layer,
+                        "status": "rolled_back",
+                        "error": last_err,
+                    }
+                )
+            continue
+
+        # Single segment (non-paired or unmatched partner)
+        cand_3: List[Tuple[str, float | None, List[Track]]] = []
+        for frac in FANOUT_FRACTIONS:
+            segs = _symmetric_3seg_fanout(t, frac)
+            if segs:
+                cand_3.append(("fanout_3seg", frac, segs))
+        cand_2: List[Tuple[str, float | None, List[Track]]] = [
+            ("dogleg_2seg", None, segs) for segs in _dogleg_2seg_candidates(t)
+        ]
+        ordered = (cand_3 + cand_2) if t_is_p2p else (cand_2 + cand_3)
+        applied = False
+        last_err = None
+        for kind, frac, segs in ordered:
+            ok, err, _ = txn.try_apply(
+                remove_tracks=[t],
+                add_tracks=segs,
+                reason=f"{kind}:{t.net}:{t.layer}:frac={frac}",
+            )
+            if ok:
+                processed_ids.add(id(t))
+                details.append(
+                    {
+                        "kind": kind,
+                        "net": t.net,
+                        "layer": t.layer,
+                        "status": "committed",
+                        "frac": frac,
+                    }
+                )
+                applied = True
+                break
+            last_err = err
+        if not applied:
+            details.append(
+                {
+                    "kind": "fanout_3seg" if t_is_p2p else "dogleg_2seg",
+                    "net": t.net,
+                    "layer": t.layer,
+                    "status": "rolled_back",
+                    "error": last_err,
+                }
+            )
 
     res = txn.stats()
     res["patches"] = txn.patches
