@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import fnmatch
 import math
+import re
 from collections import defaultdict
+from typing import Any, Iterable
 
 from .geometry import (
     _group_connected_segments,
@@ -49,6 +51,140 @@ def _is_fanout_via(
     return _via_near_any_pad(via, net_pads, config.via_fanout_pad_radius_mm)
 
 
+_VOLT_WATT_RE = re.compile(
+    r"(\d+(?:\.\d+)?)V.*?(\d+(?:\.\d+)?)W(?:$|[^A-Za-z])",
+    re.IGNORECASE,
+)
+_AMPS_RE = re.compile(
+    r"(?:^|[^0-9A-Za-z])(\d+(?:\.\d+)?)A(?:$|[^A-Za-z])",
+    re.IGNORECASE,
+)
+HIGH_POWER_NET_RE = re.compile(
+    r"^(?:VBUS|VBAT|VIN)(?:$|[_-]|[0-9])|^PWR_.*W(?:$|[_-]|[0-9])",
+    re.IGNORECASE,
+)
+_SENSE_NET_TOKENS = ("SENSE", "KELVIN", "VSNS", "_FB", "FB_")
+
+
+def infer_current_from_label(label: str) -> float | None:
+    r"""Infer current in Amps from a net or netclass label.
+
+    Supports:
+      - ``(\d+(?:\.\d+)?)V.*?(\d+(?:\.\d+)?)W`` -> ``W / V`` (e.g. PWR_20V_65W -> 3.25 A)
+      - ``(\d+(?:\.\d+)?)A`` -> ``A`` (e.g. PWR_5V_3A -> 3.0 A)
+    """
+    if not label:
+        return None
+    m_vw = _VOLT_WATT_RE.search(label)
+    if m_vw:
+        try:
+            volts = float(m_vw.group(1))
+            watts = float(m_vw.group(2))
+            if volts > 0 and watts > 0:
+                return round(watts / volts, 4)
+        except (TypeError, ValueError):
+            pass
+    m_a = _AMPS_RE.search(label)
+    if m_a:
+        try:
+            amps = float(m_a.group(1))
+            if amps > 0:
+                return round(amps, 4)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def is_high_power_net_name(net: str) -> bool:
+    """Return True when net name matches high-power conventions (VBUS*/VBAT*/VIN*/PWR_*W)."""
+    return bool(net and HIGH_POWER_NET_RE.search(net.strip()))
+
+
+def _extract_netclass_labels(raw: dict[str, Any]) -> dict[str, list[str]]:
+    """Extract mapping of net_name -> list of netclass labels from raw board JSON."""
+    out: dict[str, list[str]] = defaultdict(list)
+    if not isinstance(raw, dict):
+        return out
+    for key in ("net_classes", "netClasses", "netclass_map"):
+        src = raw.get(key)
+        if not isinstance(src, dict):
+            continue
+        for k, v in src.items():
+            if isinstance(v, list):
+                cls_name = str(k).strip()
+                for net in v:
+                    net_s = str(net).strip()
+                    if net_s and cls_name:
+                        out[net_s].append(cls_name)
+            elif isinstance(v, str):
+                net_s = str(k).strip()
+                cls_name = v.strip()
+                if net_s and cls_name:
+                    out[net_s].append(cls_name)
+            elif isinstance(v, dict):
+                cls_name = str(v.get("name") or v.get("class") or v.get("netclass") or k).strip()
+                members = v.get("nets") or v.get("members")
+                if isinstance(members, list):
+                    for net in members:
+                        net_s = str(net).strip()
+                        if net_s and cls_name:
+                            out[net_s].append(cls_name)
+                else:
+                    net_s = str(k).strip()
+                    if net_s and cls_name:
+                        out[net_s].append(cls_name)
+    return out
+
+
+def resolve_rail_currents(
+    raw: dict[str, Any] | None,
+    nets: Iterable[str] = (),
+) -> tuple[dict[str, float], set[str]]:
+    """Resolve rail currents from explicit `rail_currents_a` plus net/netclass inference.
+
+    Explicit `rail_currents_a` / `railCurrentsA` entries always take priority.
+    Returns ``(currents_by_net, inferred_nets)``.
+    """
+    currents: dict[str, float] = {}
+    inferred: set[str] = set()
+    if not isinstance(raw, dict):
+        return currents, inferred
+
+    explicit = raw.get("rail_currents_a") or raw.get("railCurrentsA")
+    if isinstance(explicit, dict):
+        for net, raw_amps in explicit.items():
+            try:
+                amps = float(raw_amps)
+            except (TypeError, ValueError):
+                continue
+            if amps > 0:
+                currents[str(net).strip()] = amps
+
+    nc_labels = _extract_netclass_labels(raw)
+    all_nets: set[str] = {str(n).strip() for n in nets if str(n).strip()}
+    all_nets.update(nc_labels.keys())
+
+    for net in sorted(all_nets):
+        if net in currents:
+            continue
+        upper_net = net.upper()
+        if any(tok in upper_net for tok in _SENSE_NET_TOKENS):
+            continue
+        # Try netclass labels first, then the net name itself
+        inferred_val: float | None = None
+        for cls_label in nc_labels.get(net, ()):
+            inferred_val = infer_current_from_label(cls_label)
+            if inferred_val is not None:
+                break
+        if inferred_val is None:
+            inferred_val = infer_current_from_label(net)
+        if inferred_val is not None and inferred_val > 0:
+            currents[net] = inferred_val
+            inferred.add(net)
+
+    return currents, inferred
+
+
 def _is_teardrop_step_run(
     run_segs: list[Segment],
     layer: str,
@@ -56,17 +192,36 @@ def _is_teardrop_step_run(
     net_vias: list[Via],
     max_len_mm: float,
     snap: float,
+    *,
+    net_segs: list[Segment] | None = None,
+    nominal_w: float = 0.0,
+    wtol: float = 0.02,
 ) -> bool:
     if max_len_mm <= 0 or not run_segs:
         return False
     if sum(s.length for s in run_segs) > max_len_mm:
         return False
+    matched = False
     for x, y in _run_terminal_endpoints(run_segs, snap):
         if _pt_near_pad(x, y, layer, net_pads, snap * 4.0):
-            return True
-        if any(_pt_near_via(x, y, v, snap * 4.0) for v in net_vias):
-            return True
-    return False
+            matched = True
+            continue
+        for v in net_vias:
+            if not _pt_near_via(x, y, v, snap * 4.0):
+                continue
+            # Guard against cross-layer width step: if opposite-layer same-net track
+            # at this via continues wider than nominal_w + wtol, do not exempt as teardrop.
+            if net_segs and nominal_w > 0:
+                v_tol2 = max(snap * 2.0, v.diameter * 0.5 + 0.05) ** 2
+                for s in net_segs:
+                    if s.layer == layer:
+                        continue
+                    if s.width > nominal_w + wtol:
+                        d2, _, _, _ = _pt_to_seg_dist_sq(v.x, v.y, s)
+                        if d2 <= v_tol2:
+                            return False
+            matched = True
+    return matched
 
 
 def _is_via_fanout_neckdown_run(
@@ -423,6 +578,9 @@ def check_trace_width_uniformity(
                                     net_vias=net_vias,
                                     max_len_mm=config.teardrop_max_len_mm,
                                     snap=snap,
+                                    net_segs=valid_segs,
+                                    nominal_w=nominal_w,
+                                    wtol=wtol,
                                 )
                             ):
                                 exempt_reason = "teardrop_step"
@@ -509,12 +667,54 @@ def check_power_trace_ampacity_ipc2152(
     raw: dict[str, object],
     config: CheckConfig,
 ) -> list[Finding]:
-    """Verify routed power trace width meets 0.38 * current_a / copper_oz mm baseline when `rail_currents_a` is present."""
+    """Verify routed power trace width meets 0.38 * current_a / copper_oz mm baseline when `rail_currents_a` is present or inferred."""
     if not isinstance(raw, dict):
         return []
-    rail_currents = raw.get("rail_currents_a") or raw.get("railCurrentsA")
-    if not isinstance(rail_currents, dict) or not rail_currents:
-        return []
+    rail_currents, inferred_nets = resolve_rail_currents(raw, segments_by_net.keys())
+    findings: list[Finding] = []
+    if not rail_currents:
+        missing_hp = sorted(n for n in segments_by_net if is_high_power_net_name(n))
+        if config.report_info and missing_hp:
+            findings.append(
+                Finding(
+                    check="power_trace_ampacity_ipc2152",
+                    severity="INFO",
+                    net="ALL",
+                    layer="ALL",
+                    message=(
+                        f"rail_currents_a missing for high-power net(s) {', '.join(missing_hp)}; "
+                        f"IPC-2152 trace ampacity check skipped"
+                    ),
+                    details={
+                        "kind": "rail_currents_missing",
+                        "missing_nets": missing_hp,
+                    },
+                )
+            )
+        return findings
+
+    if config.report_info:
+        uncovered_hp = sorted(
+            n for n in segments_by_net if is_high_power_net_name(n) and n not in rail_currents
+        )
+        if uncovered_hp:
+            findings.append(
+                Finding(
+                    check="power_trace_ampacity_ipc2152",
+                    severity="INFO",
+                    net="ALL",
+                    layer="ALL",
+                    message=(
+                        f"rail_currents_a missing for high-power net(s) {', '.join(uncovered_hp)}; "
+                        f"skipped IPC-2152 check on those nets"
+                    ),
+                    details={
+                        "kind": "rail_currents_missing",
+                        "missing_nets": uncovered_hp,
+                    },
+                )
+            )
+
     copper_oz = config.copper_weight_oz if config.copper_weight_oz > 0 else 1.0
     for k in ("copper_weight_oz", "copperWeightOz", "copper_oz", "copperOz"):
         if raw.get(k) is not None:
@@ -530,17 +730,13 @@ def check_power_trace_ampacity_ipc2152(
     for pr in pours:
         pours_by_net[pr.net].append(pr)
 
-    findings: list[Finding] = []
-    for net, raw_amps in sorted(rail_currents.items()):
+    for net, amps in sorted(rail_currents.items()):
         upper_net = net.upper()
-        if any(tok in upper_net for tok in ("SENSE", "KELVIN", "VSNS", "_FB", "FB_")):
-            continue
-        try:
-            amps = float(raw_amps)
-        except (TypeError, ValueError):
+        if any(tok in upper_net for tok in _SENSE_NET_TOKENS):
             continue
         if amps <= 0:
             continue
+        current_source = "inferred" if net in inferred_nets else "explicit"
         min_w = 0.38 * amps / max(copper_oz, 0.25)
         net_segs = segments_by_net.get(net, [])
         net_pads = pads_by_net.get(net, [])
@@ -572,6 +768,7 @@ def check_power_trace_ampacity_ipc2152(
                     details={
                         "segment_id": s.seg_id,
                         "current_a": amps,
+                        "current_source": current_source,
                         "copper_weight_oz": copper_oz,
                         "width_mm": round(s.width, 4),
                         "min_width_mm": round(min_w, 4),
