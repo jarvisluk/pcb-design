@@ -27,6 +27,7 @@ geometry and topology checks:
 19. same_net_overlap         -- Same-net same-layer overlapping/duplicate copper traces across ALL nets (incl. power & GND)
 20. mounting_hole_screw_head_clearance -- Mounting hole / screw-head & washer 3D keepout vs. exposed pads, outer-layer traces, and component bodies
 21. self_crossing             -- Same-net same-layer proper interior-to-interior X-crossings (ERROR on signal/diff-pair, WARN on power/GND)
+22. cross_layer_same_net_overlap -- Same-net different-layer parallel/fold-back overlapping copper traces (non-GND)
 """
 
 from __future__ import annotations
@@ -66,6 +67,7 @@ ALL_CHECKS = (
     "crystal_layout_check",
     "sw_bst_via_check",
     "same_net_overlap",
+    "cross_layer_same_net_overlap",
     "mounting_hole_screw_head_clearance",
     "self_crossing",
 )
@@ -77,8 +79,9 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "sw_bst_via_check",
         "power_plane_via_transition",
         "same_net_overlap",
+        "cross_layer_same_net_overlap",
     ),
-    "overlap": ("same_net_overlap",),
+    "overlap": ("same_net_overlap", "cross_layer_same_net_overlap"),
     "diff_pair": (
         "diff_pair_uncoupled",
         "diff_pair_via_asymmetry",
@@ -101,6 +104,7 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "via_pad_clearance",
         "bad_angle",
         "same_net_overlap",
+        "cross_layer_same_net_overlap",
         "mounting_hole_screw_head_clearance",
     ),
     "mechanical": ("mounting_hole_screw_head_clearance",),
@@ -111,6 +115,7 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "trace_width_uniformity",
         "micro_segment_staircase",
         "same_net_overlap",
+        "cross_layer_same_net_overlap",
         "self_crossing",
     ),
     "crystal": ("crystal_layout_check",),
@@ -3480,6 +3485,126 @@ def check_same_net_overlap(
 
 
 # ---------------------------------------------------------------------------
+# Check 22: Same-net cross-layer overlapping / tight parallel fold-back traces
+# ---------------------------------------------------------------------------
+
+def check_cross_layer_same_net_overlap(
+    segments_by_net: dict[str, list[Segment]],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Detect same-net traces overlapping or running tightly parallel on different copper layers.
+
+    Skips GND nets (to avoid false positives on ground planes and stitching).
+    For non-GND same-net segment pairs with s1.layer != s2.layer:
+      - Angle difference <= config.overlap_angle_deg (default 5.0 deg)
+      - Axial projection overlap >= 0.30 mm (filters short via fanout stubs)
+      - edge_gap = center_dist - 0.5 * (w1 + w2) <= 0.0 mm -> ERROR (direct overlap)
+      - 0.0 < edge_gap <= 0.15 mm and overlap >= 0.80 mm -> WARN (tight parallel fold-back)
+    """
+    findings: list[Finding] = []
+    cos_limit = math.cos(math.radians(config.overlap_angle_deg))
+    net_classes = _manifest_net_classes(config)
+    gnd_patterns = net_classes.get("gnd")
+    min_overlap_err = 0.30
+    min_overlap_warn = 0.80
+    max_edge_gap_warn = 0.15
+
+    for net, raw_segs in sorted(segments_by_net.items()):
+        if is_gnd_net(net, gnd_patterns):
+            continue
+        segs = [s for s in raw_segs if s.length > 1e-5]
+        n = len(segs)
+        if n < 2:
+            continue
+
+        for i in range(n):
+            si = segs[i]
+            li = si.length
+            for j in range(i + 1, n):
+                sj = segs[j]
+                if si.layer == sj.layer or si.seg_id == sj.seg_id:
+                    continue
+                lj = sj.length
+
+                max_center = 0.5 * (si.width + sj.width)
+                bbox_margin = max_center + max_edge_gap_warn
+                if (
+                    max(si.sx, si.ex) + bbox_margin < min(sj.sx, sj.ex) - EPS
+                    or max(sj.sx, sj.ex) + bbox_margin < min(si.sx, si.ex) - EPS
+                    or max(si.sy, si.ey) + bbox_margin < min(sj.sy, sj.ey) - EPS
+                    or max(sj.sy, sj.ey) + bbox_margin < min(si.sy, si.ey) - EPS
+                ):
+                    continue
+
+                if li >= lj:
+                    s_ref, l_ref, s_oth = si, li, sj
+                else:
+                    s_ref, l_ref, s_oth = sj, lj, si
+
+                urx, ury = s_ref.dx / l_ref, s_ref.dy / l_ref
+                uox, uoy = s_oth.dx / s_oth.length, s_oth.dy / s_oth.length
+                if abs(urx * uox + ury * uoy) < cos_limit:
+                    continue
+
+                p1 = (s_oth.sx - s_ref.sx) * urx + (s_oth.sy - s_ref.sy) * ury
+                p2 = (s_oth.ex - s_ref.sx) * urx + (s_oth.ey - s_ref.sy) * ury
+                ov_lo = max(0.0, min(p1, p2))
+                ov_hi = min(l_ref, max(p1, p2))
+                overlap = ov_hi - ov_lo
+                if overlap < min_overlap_err - EPS:
+                    continue
+
+                t_mid = 0.5 * (ov_lo + ov_hi)
+                mx = s_ref.sx + t_mid * urx
+                my = s_ref.sy + t_mid * ury
+                d2, qx, qy, _ = _pt_to_seg_dist_sq(mx, my, s_oth)
+                center_dist = math.sqrt(d2)
+                edge_gap = center_dist - max_center
+
+                if edge_gap <= EPS:
+                    sev = "ERROR"
+                    kind = "direct_overlap"
+                elif edge_gap <= max_edge_gap_warn + EPS and overlap >= min_overlap_warn - EPS:
+                    sev = "WARN"
+                    kind = "near_parallel"
+                else:
+                    continue
+
+                la, lb = sorted((si.layer, sj.layer))
+                layer_pair = f"{la}/{lb}"
+                mid_x = 0.5 * (mx + qx)
+                mid_y = 0.5 * (my + qy)
+                findings.append(
+                    Finding(
+                        check="cross_layer_same_net_overlap",
+                        severity=sev,
+                        net=net,
+                        layer=layer_pair,
+                        message=(
+                            f"Cross-layer same-net overlap ({kind}) on net {net} layers {layer_pair}: "
+                            f"{si.seg_id} ({si.layer}, w={si.width:.3f} mm) & "
+                            f"{sj.seg_id} ({sj.layer}, w={sj.width:.3f} mm), "
+                            f"overlap={overlap:.2f} mm, center_dist={center_dist:.3f} mm, "
+                            f"edge_gap={edge_gap:.3f} mm"
+                        ),
+                        coords_mm=[_round_pt(mid_x, mid_y)],
+                        details={
+                            "kind": kind,
+                            "layers": [si.layer, sj.layer],
+                            "segment_ids": [si.seg_id, sj.seg_id],
+                            "w1_mm": round(si.width, 4),
+                            "w2_mm": round(sj.width, 4),
+                            "overlap_mm": round(overlap, 3),
+                            "center_dist_mm": round(center_dist, 4),
+                            "edge_gap_mm": round(edge_gap, 4),
+                        },
+                    )
+                )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Check 21: Same-net same-layer interior X-crossings (self-intersections)
 # ---------------------------------------------------------------------------
 
@@ -4171,6 +4296,8 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
         findings.extend(check_sw_bst_vias(segments_by_net, vias_by_net))
     if "same_net_overlap" in enabled:
         findings.extend(check_same_net_overlap(segments_by_net, cfg))
+    if "cross_layer_same_net_overlap" in enabled:
+        findings.extend(check_cross_layer_same_net_overlap(segments_by_net, cfg))
     if "self_crossing" in enabled:
         findings.extend(check_self_crossing(segments_by_net, cfg))
     mounting_hole_count = 0
@@ -4316,7 +4443,7 @@ def _finding_sort_key(f: dict[str, Any]) -> tuple[int, int, float, str]:
     )
     if sev_rank == 0 and is_pwr_width:
         sub_rank = 0
-    elif sev_rank == 0 and f.get("check") == "same_net_overlap":
+    elif sev_rank == 0 and f.get("check") in ("same_net_overlap", "cross_layer_same_net_overlap"):
         sub_rank = 1
     elif sev_rank == 0:
         sub_rank = 2

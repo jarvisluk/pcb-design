@@ -1285,6 +1285,56 @@ class PcbGeomCheckTests(unittest.TestCase):
         self.assertEqual(r["findings"][0]["details"]["kind"], "screw_head_component_collision")
         self.assertEqual(r["findings"][0]["details"]["component"], "C_BULK")
 
+    # ------------------------------------------------------------------
+    # 22. Cross-layer same-net overlap / tight parallel fold-back
+    # ------------------------------------------------------------------
+    def test_cross_layer_same_net_overlap_error_warn_and_clean(self):
+        board = {
+            "units": "mm",
+            "tracks": [
+                # +3V3: F.Cu vs B.Cu direct vertical overlap (cdist=0, ov=4.0 mm) -> ERROR
+                _seg("p3_top", "+3V3", "F.Cu", 0, 0, 4, 0, 0.50),
+                _seg("p3_bot", "+3V3", "B.Cu", 0, 0, 4, 0, 0.50),
+                # SIG_ERR: F.Cu vs B.Cu reverse fold-back directly overlapping (ov=0.5 mm >= 0.30 mm) -> ERROR
+                _seg("se_top", "SIG_ERR", "F.Cu", 0, 5, 2, 5, 0.25),
+                _seg("se_bot", "SIG_ERR", "B.Cu", 2, 5, 1.5, 5, 0.25),
+                # SIG_WARN: tight parallel fold-back (w=0.30, cdist=0.40 -> edge_gap=0.10 mm, ov=1.2 mm >= 0.80 mm) -> WARN
+                _seg("sw_top", "SIG_WARN", "F.Cu", 0, 10, 2, 10, 0.30),
+                _seg("sw_bot", "SIG_WARN", "B.Cu", 0.5, 10.40, 1.7, 10.40, 0.30),
+                # GND: cross-layer direct overlap -> MUST be skipped
+                _seg("g_top", "GND", "F.Cu", 0, 15, 5, 15, 0.50),
+                _seg("g_bot", "GND", "B.Cu", 0, 15, 5, 15, 0.50),
+                # SIG_ORTHO: 90 deg orthogonal cross-layer crossing -> MUST NOT be reported
+                _seg("o_top", "SIG_ORTHO", "F.Cu", 0, 20, 4, 20, 0.25),
+                _seg("o_bot", "SIG_ORTHO", "B.Cu", 2, 18, 2, 22, 0.25),
+                # SIG_STUB: short via fanout stub (ov=0.25 mm < 0.30 mm) -> MUST NOT be reported
+                _seg("st_top", "SIG_STUB", "F.Cu", 0, 25, 2, 25, 0.25),
+                _seg("st_bot", "SIG_STUB", "B.Cu", 1.75, 25, 3, 25, 0.25),
+                # SIG_SHORT_WARN: edge_gap=0.10 mm but ov=0.50 mm (< 0.80 mm) -> MUST NOT be reported
+                _seg("shw_top", "SIG_SHORT_WARN", "F.Cu", 0, 30, 2, 30, 0.30),
+                _seg("shw_bot", "SIG_SHORT_WARN", "B.Cu", 0.5, 30.40, 1.0, 30.40, 0.30),
+                # SIG_FAR: edge_gap=0.20 mm (> 0.15 mm) -> MUST NOT be reported
+                _seg("far_top", "SIG_FAR", "F.Cu", 0, 35, 4, 35, 0.30),
+                _seg("far_bot", "SIG_FAR", "B.Cu", 0, 35.50, 4, 35.50, 0.30),
+                # SIG_SAME_LAYER: same layer overlap -> not handled by cross-layer check
+                _seg("sl_a", "SIG_SAME_LAYER", "F.Cu", 0, 40, 4, 40, 0.30),
+                _seg("sl_b", "SIG_SAME_LAYER", "F.Cu", 0, 40, 4, 40, 0.30),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("cross_layer_same_net_overlap",)))
+        by_net = {f["net"]: f for f in r["findings"]}
+        self.assertEqual(set(by_net.keys()), {"+3V3", "SIG_ERR", "SIG_WARN"})
+        self.assertEqual(r["summary"]["by_check"]["cross_layer_same_net_overlap"], {"ERROR": 2, "WARN": 1, "INFO": 0})
+        self.assertEqual(r["summary"]["totals"], {"ERROR": 2, "WARN": 1, "INFO": 0})
+        self.assertEqual(by_net["+3V3"]["severity"], "ERROR")
+        self.assertEqual(by_net["+3V3"]["details"]["kind"], "direct_overlap")
+        self.assertEqual(by_net["SIG_ERR"]["severity"], "ERROR")
+        self.assertEqual(by_net["SIG_ERR"]["details"]["kind"], "direct_overlap")
+        self.assertAlmostEqual(by_net["SIG_ERR"]["details"]["overlap_mm"], 0.50, places=2)
+        self.assertEqual(by_net["SIG_WARN"]["severity"], "WARN")
+        self.assertEqual(by_net["SIG_WARN"]["details"]["kind"], "near_parallel")
+        self.assertAlmostEqual(by_net["SIG_WARN"]["details"]["edge_gap_mm"], 0.10, places=3)
+
 import math  # noqa: E402
 
 if __name__ == "__main__":
