@@ -2934,14 +2934,8 @@ def check_micro_segment_staircase(
             micros: list[Segment] = []
             for s in layer_segs:
                 thresh = max(config.micro_seg_min_mm, config.micro_seg_w_mult * s.width)
-                if s.length >= thresh:
-                    continue
-                mx, my = 0.5 * (s.sx + s.ex), 0.5 * (s.sy + s.ey)
-                if _pt_near_pad(mx, my, layer, net_pads, config.pad_fanout_mm):
-                    continue
-                if _pt_near_any_via(mx, my, net_vias, config.pad_fanout_mm * 0.5):
-                    continue
-                micros.append(s)
+                if s.length <= thresh + 1e-6:
+                    micros.append(s)
 
             if len(micros) < min_run:
                 continue
@@ -2949,8 +2943,14 @@ def check_micro_segment_staircase(
             for group in _group_connected_segments(micros, snap):
                 if len(group) < min_run:
                     continue
+                if len(group) <= 2 and all(
+                    _pt_near_pad(0.5 * (s.sx + s.ex), 0.5 * (s.sy + s.ey), layer, net_pads, 0.35)
+                    or _pt_near_any_via(0.5 * (s.sx + s.ex), 0.5 * (s.sy + s.ey), net_vias, 0.25)
+                    for s in group
+                ):
+                    continue
                 total_len = sum(s.length for s in group)
-                sev = "ERROR" if is_critical else "WARN"
+                sev = "ERROR" if (is_critical or len(group) >= 4) else "WARN"
                 findings.append(
                     Finding(
                         check="micro_segment_staircase",

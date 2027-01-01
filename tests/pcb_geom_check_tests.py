@@ -576,7 +576,11 @@ class PcbGeomCheckTests(unittest.TestCase):
         board = {
             "units": "mm",
             "diffPairs": [{"name": "USB", "positiveNet": "USB_DP", "negativeNet": "USB_DM"}],
-            "pads": [_pad("p1", "GPIO_OK", 1, 0, 0)],
+            "pads": [
+                _pad("p1", "GPIO_OK", 1, 0, 0),
+                _pad("pw1", "VBUS_TEST", 1, 20.0, 0.0),
+                _pad("pw2", "VBUS_TEST", 1, 23.0, 0.0),
+            ],
             "tracks": [
                 # Consecutive micro-segments far from pad on ordinary net -> WARN
                 _seg("m1", "GPIO_1", 1, 10.0, 0.0, 10.2, 0.0, 0.15),
@@ -585,15 +589,23 @@ class PcbGeomCheckTests(unittest.TestCase):
                 # Consecutive micro-segments on diff-pair net -> ERROR
                 _seg("d1", "USB_DP", 1, 10.0, 5.0, 10.2, 5.0, 0.15),
                 _seg("d2", "USB_DP", 1, 10.2, 5.0, 10.4, 5.2, 0.15),
-                # Inside pad fanout zone -> EXEMPT
+                # Inside pad fanout zone (2 short escape segments) -> EXEMPT
                 _seg("f1", "GPIO_OK", 1, 0.0, 0.0, 0.2, 0.0, 0.15),
                 _seg("f2", "GPIO_OK", 1, 0.2, 0.0, 0.2, 0.2, 0.15),
+                # 0.4 mm power trace between two pads 3 mm apart with 5 segments (0.20-0.60 mm) -> ERROR
+                _seg("v1", "VBUS_TEST", 1, 20.0, 0.0, 20.6, 0.0, 0.4),
+                _seg("v2", "VBUS_TEST", 1, 20.6, 0.0, 20.8, 0.0, 0.4),
+                _seg("v3", "VBUS_TEST", 1, 20.8, 0.0, 21.1, 0.3, 0.4),
+                _seg("v4", "VBUS_TEST", 1, 21.1, 0.3, 21.5, 0.3, 0.4),
+                _seg("v5", "VBUS_TEST", 1, 21.5, 0.3, 21.9, 0.3, 0.4),
             ],
         }
         r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("micro_segment_staircase",)))
         by_net = {f["net"]: f for f in r["findings"]}
         self.assertEqual(by_net["GPIO_1"]["severity"], "WARN")
         self.assertEqual(by_net["USB_DP"]["severity"], "ERROR")
+        self.assertEqual(by_net["VBUS_TEST"]["severity"], "ERROR")
+        self.assertEqual(by_net["VBUS_TEST"]["details"]["segment_count"], 5)
         self.assertNotIn("GPIO_OK", by_net)
 
     # ------------------------------------------------------------------
