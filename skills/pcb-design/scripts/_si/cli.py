@@ -364,6 +364,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         merged_antipad_graze_mm=args.merged_antipad_graze_mm,
     )
     report = run_audit(raw, cfg)
+    triage_rc = _audit_output.handle_triage_output(
+        report,
+        args,
+        script_name="pcb_si_check",
+        format_fn=format_text_report,
+        max_print=args.max_print,
+        max_per_check=args.max_per_check,
+        as_json=args.json,
+    )
+    if triage_rc is not None:
+        return triage_rc
     if args.out_json:
         _audit_output.write_out_json(report, args.out_json)
     if args.json:

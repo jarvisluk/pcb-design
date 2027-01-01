@@ -1724,6 +1724,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         orientation_error_deg=args.orientation_error_deg,
     )
 
+    triage_rc = _audit_output.handle_triage_output(
+        report,
+        args,
+        script_name="pcb_antenna_check",
+        format_fn=_format_text_report,
+        max_print=args.max_print,
+        max_per_check=args.max_per_check,
+        as_json=args.as_json,
+    )
+    if triage_rc is not None:
+        return triage_rc
+
     if args.out_json:
         _audit_output.write_out_json(report, args.out_json)
 

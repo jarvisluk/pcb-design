@@ -20,6 +20,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+import _audit_triage
+
 SEVERITY_RANK: dict[str, int] = {"ERROR": 0, "WARN": 1, "INFO": 2}
 DEFAULT_SPILLOVER_THRESHOLD: int = 50
 DEFAULT_SPILLOVER_MAX_BYTES: int = 16 * 1024
@@ -55,8 +57,169 @@ def _norm_min_severity(val: str | None) -> str:
     return up
 
 
+def add_triage_args(parser: argparse.ArgumentParser) -> None:
+    """Register unified --tier, --waivers, and --worklist arguments across all audit CLIs."""
+    parser.add_argument(
+        "--tier",
+        default="",
+        help="Optional severity/priority tier gate (comma-separated: p0, p1, p2; e.g. 'p0' or 'p0,p1').",
+    )
+    parser.add_argument(
+        "--waivers",
+        default=None,
+        help="Path to audit_waivers.json with fingerprinted user-approved waivers.",
+    )
+    parser.add_argument(
+        "--worklist",
+        action="store_true",
+        help="Output clustered task cards instead of raw per-finding report.",
+    )
+    parser.add_argument(
+        "--worklist-limit",
+        type=_non_negative_int,
+        default=15,
+        help="Maximum task cards to display in --worklist mode (0 = unlimited; default: 15).",
+    )
+    parser.add_argument(
+        "--cluster-radius-mm",
+        type=float,
+        default=_audit_triage.DEFAULT_CLUSTER_RADIUS_MM,
+        help=f"Euclidean clustering radius in mm for --worklist (default: {_audit_triage.DEFAULT_CLUSTER_RADIUS_MM}).",
+    )
+    parser.add_argument(
+        "--worklist-format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format for --worklist: text or json (default: text).",
+    )
+
+
+def handle_triage_output(
+    report: dict[str, Any],
+    args: argparse.Namespace,
+    *,
+    script_name: str,
+    format_fn: Callable[..., str],
+    max_print: int = 0,
+    max_per_check: int = 0,
+    as_json: bool = False,
+) -> int | None:
+    """Handle --tier / --waivers / --worklist when any of them is active.
+
+    Returns an integer exit code when handled, or None when none of the triage
+    flags were passed (preserving 100% backward-compatible default behavior).
+    """
+    raw_tier = str(getattr(args, "tier", "") or "").strip()
+    waivers_path = getattr(args, "waivers", None)
+    want_worklist = bool(getattr(args, "worklist", False))
+
+    if not raw_tier and not waivers_path and not want_worklist:
+        return None
+
+    try:
+        tiers = _audit_triage.parse_tiers_arg(raw_tier) if raw_tier else ()
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    waivers: list[dict[str, Any]] | None = None
+    if waivers_path:
+        try:
+            waivers = _audit_triage.load_waivers(waivers_path)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            print(f"Error loading waivers '{waivers_path}': {exc}", file=sys.stderr)
+            return 2
+
+    cluster_radius_mm = float(getattr(args, "cluster_radius_mm", _audit_triage.DEFAULT_CLUSTER_RADIUS_MM))
+    worklist_limit = int(getattr(args, "worklist_limit", 15))
+    worklist_format = str(getattr(args, "worklist_format", "text"))
+    out_json_path = getattr(args, "out_json", None)
+
+    worklist = _audit_triage.build_worklist(
+        report,
+        script_name=script_name,
+        tiers=tiers or None,
+        waivers=waivers,
+        cluster_radius_mm=cluster_radius_mm,
+        limit=worklist_limit,
+    )
+
+    if out_json_path:
+        write_out_json(report, out_json_path)
+
+    if want_worklist:
+        if worklist_format == "json" or as_json:
+            print(_audit_triage.render_worklist_json(worklist))
+        else:
+            print(_audit_triage.render_worklist_text(worklist, out_json_path=out_json_path))
+    elif as_json:
+        payload = dict(report)
+        payload["triage"] = {
+            "selected_tiers": worklist["selected_tiers"],
+            "active_by_tier": worklist["active_by_tier"],
+            "active_in_tier": worklist["active_in_tier"],
+            "waived_count": worklist["waived_count"],
+            "stale_waivers": worklist["stale_waivers"],
+            "rejected_waivers": worklist["rejected_waivers"],
+            "passed": worklist["passed"],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        waiver_res = _audit_triage.apply_waivers(report.get("findings", []), waivers)
+        active_findings = waiver_res["active_findings"]
+        if tiers:
+            tier_set = set(tiers)
+            display_findings = [
+                f for f in active_findings if _audit_triage.classify_tier(f, script_name) in tier_set
+            ]
+        else:
+            display_findings = active_findings
+        filtered_report = dict(report)
+        filtered_report["findings"] = display_findings
+        body = render_adaptive_text_report(
+            filtered_report,
+            script_name=script_name,
+            format_fn=format_fn,
+            max_print=max_print,
+            max_per_check=max_per_check,
+            summary_only=bool(getattr(args, "summary_only", False)),
+            min_severity=str(getattr(args, "min_severity", "") or ""),
+            net_patterns=parse_csv_patterns(getattr(args, "net", "")),
+            layer_patterns=parse_csv_patterns(getattr(args, "layer", "")),
+            out_json_path=out_json_path,
+            spillover_threshold=int(getattr(args, "spillover_threshold", DEFAULT_SPILLOVER_THRESHOLD)),
+        )
+        footer_lines = ["", _audit_triage.format_tier_summary_line(worklist)]
+        if worklist.get("stale_waivers"):
+            footer_lines.append(f"Stale waivers (0 matches): {', '.join(worklist['stale_waivers'])}")
+        if worklist.get("rejected_waivers"):
+            footer_lines.append(
+                f"Rejected waivers (approved_by != 'user'): {', '.join(worklist['rejected_waivers'])}"
+            )
+        if tiers:
+            sel_label = ",".join(tiers)
+            gate_status = "PASS" if worklist["active_in_tier"] == 0 else "FAIL"
+            footer_lines.append(
+                f"Exit gate (--tier {sel_label}): {gate_status} ({worklist['active_in_tier']} active in tier)"
+            )
+        print(body + "\n".join(footer_lines))
+
+    if tiers:
+        return 1 if worklist["active_in_tier"] > 0 else 0
+
+    waiver_res = _audit_triage.apply_waivers(report.get("findings", []), waivers)
+    active_errors = sum(1 for f in waiver_res["active_findings"] if str(f.get("severity", "")).upper() == "ERROR")
+    active_warns = sum(1 for f in waiver_res["active_findings"] if str(f.get("severity", "")).upper() == "WARN")
+    if active_errors > 0:
+        return 1
+    if bool(getattr(args, "fail_on_warn", False)) and active_warns > 0:
+        return 1
+    return 0
+
+
 def add_output_filter_args(parser: argparse.ArgumentParser) -> None:
-    """Register unified display-only filter & summary flags across all audit CLIs."""
+    """Register unified display-only filter, summary & triage flags across all audit CLIs."""
+    add_triage_args(parser)
     parser.add_argument(
         "--summary-only",
         action="store_true",
