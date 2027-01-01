@@ -2043,6 +2043,56 @@ class PcbGeomCheckTests(unittest.TestCase):
         self.assertEqual(ob[0]["net"], "SPI_CLK")
         self.assertEqual(ob[0]["severity"], "WARN")
 
+    def test_rect_smd_pad_ref_pin_and_arbitrary_oblique_exit(self):
+        import math
+
+        dx13 = 1.0 * math.cos(math.radians(13.0))
+        dy13 = 1.0 * math.sin(math.radians(13.0))
+        board = {
+            "units": "mm",
+            "pads": [
+                {
+                    "id": "u1_1",
+                    "ref": "U1",
+                    "pin": "1",
+                    "net": "SIG_45",
+                    "layer": "Top",
+                    "x": 10.0,
+                    "y": 10.0,
+                    "w": 0.3,
+                    "h": 0.8,
+                    "shape": "rect",
+                },
+                {
+                    "id": "u1_2",
+                    "ref": "U1",
+                    "pin": "2",
+                    "net": "SIG_13",
+                    "layer": "Top",
+                    "x": 10.5,
+                    "y": 10.0,
+                    "w": 0.3,
+                    "h": 0.8,
+                    "shape": "rect",
+                },
+            ],
+            "tracks": [
+                _seg("ob_45", "SIG_45", "Top", 10.0, 10.0, 11.0, 11.0, 0.15),
+                _seg("ob_13", "SIG_13", "Top", 10.5, 10.0, 10.5 + dx13, 10.0 + dy13, 0.15),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("bad_angle",)))
+        ob = [f for f in r["findings"] if f["details"].get("kind") == "pad_oblique_exit"]
+        self.assertEqual(len(ob), 2)
+        by_net = {f["net"]: f for f in ob}
+        self.assertEqual(by_net["SIG_45"]["severity"], "ERROR")
+        self.assertTrue(by_net["SIG_45"]["details"].get("is_fine_pitch"))
+        self.assertEqual(by_net["SIG_45"]["details"].get("pad_label"), "U1.1")
+        self.assertEqual(by_net["SIG_13"]["severity"], "ERROR")
+        self.assertTrue(by_net["SIG_13"]["details"].get("is_fine_pitch"))
+        self.assertEqual(by_net["SIG_13"]["details"].get("pad_label"), "U1.2")
+        self.assertAlmostEqual(by_net["SIG_13"]["details"].get("angle_deg"), 13.0, delta=0.5)
+
     def test_fanout_angle_jog_does_not_exempt_90_or_hs_rf(self):
         board = {
             "units": "mm",

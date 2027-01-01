@@ -1033,9 +1033,8 @@ def check_bad_angles(
                             dy_l = oly - ly
                             ang_mod90 = abs(math.degrees(math.atan2(dy_l, dx_l))) % 90.0
                             axis_dev = min(ang_mod90, 90.0 - ang_mod90)
-                            if 30.0 <= axis_dev <= 60.0:
+                            if axis_dev > 2.0:
                                 seen_pad_exits.add(key)
-                                vertex_flagged_seg_ids.add(s.seg_id)
                                 pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else p.pad_id
                                 min_pitch: float | None = None
                                 if p.comp:
@@ -1052,6 +1051,11 @@ def check_bad_angles(
                                     sev = "WARN"
                                 else:
                                     sev = "INFO"
+                                # Only suppress standalone non_45_segment when this finding is already ERROR
+                                # or lies in the 45-degree band (30-60 deg) so non-fine-pitch arbitrary angles
+                                # are never silently downgraded from non_45_segment ERROR to pad_oblique_exit INFO.
+                                if 30.0 <= axis_dev <= 60.0 or sev == "ERROR":
+                                    vertex_flagged_seg_ids.add(s.seg_id)
                                 details_ob: dict[str, Any] = {
                                     "angle_deg": round(axis_dev, 2),
                                     "kind": "pad_oblique_exit",
