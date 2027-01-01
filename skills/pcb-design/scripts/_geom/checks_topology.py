@@ -3235,3 +3235,276 @@ def check_agnd_pgnd_single_point_tie(
             },
         )
     ]
+
+
+def _build_layer_graph(
+    segs: list[Segment],
+    snap: float,
+) -> tuple[list[tuple[float, float]], list[list[tuple[int, Segment, float, float]]]]:
+    """Build same-layer undirected graph clustering endpoints within `snap`.
+
+    Each adjacency entry on node `u` is `(v, seg, dir_x, dir_y)` where `(dir_x, dir_y)`
+    is the unit vector pointing FROM `u` TO `v` along `seg`.
+    """
+    nodes: list[tuple[float, float]] = []
+    adj: list[list[tuple[int, Segment, float, float]]] = []
+    buckets: dict[tuple[int, int], list[int]] = defaultdict(list)
+
+    def get_nid(x: float, y: float) -> int:
+        gx = int(round(x / snap))
+        gy = int(round(y / snap))
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for nid in buckets.get((gx + dx, gy + dy), ()):
+                    nx, ny = nodes[nid]
+                    if math.hypot(nx - x, ny - y) <= snap:
+                        return nid
+        nid = len(nodes)
+        nodes.append((x, y))
+        adj.append([])
+        buckets[(gx, gy)].append(nid)
+        return nid
+
+    for s in segs:
+        if s.length <= 1e-5:
+            continue
+        u = get_nid(s.sx, s.sy)
+        v = get_nid(s.ex, s.ey)
+        if u == v:
+            continue
+        ux = (s.ex - s.sx) / s.length
+        uy = (s.ey - s.sy) / s.length
+        adj[u].append((v, s, ux, uy))
+        adj[v].append((u, s, -ux, -uy))
+
+    return nodes, adj
+
+
+def check_micro_jog_kink(
+    segments_by_net: dict[str, list[Segment]],
+    vias_by_net: dict[str, list[Via]],
+    pads_by_net: dict[str, list[Pad]],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Detect small Z-shaped micro-jog / S-doglegs and 2-segment micro-angle kinks.
+
+    Pass 1 (3-segment Z-dogleg on degree-2 vertex chains):
+      s1 and s3 nearly parallel (angle_diff <= 5.0 deg, same forward direction),
+      len(s2) <= max(0.60, 3.0 * width), and lateral offset
+      d_perp = len(s2) * sin(angle(s1, s2)) in (0.02 mm, 0.45 mm].
+
+    Pass 2 (2-segment micro-angle kink):
+      a short segment (len < 0.35 mm) meets a neighbor at a degree-2 vertex with
+      small deflection (2.0 deg < deflection < 25.0 deg), excluding internal
+      pad-center alignment segments fully inside a single same-net pad bbox.
+    """
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+    net_classes = _manifest_net_classes(config)
+
+    for net, raw_segs in sorted(segments_by_net.items()):
+        if is_gnd_net(net, net_classes.get("gnd")):
+            continue
+        is_critical = is_high_speed_or_rf(net, diff_net_set)
+        sev = "ERROR" if is_critical else "WARN"
+        net_pads = pads_by_net.get(net, [])
+
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in raw_segs:
+            if s.length > 1e-5:
+                segs_by_layer[s.layer].append(s)
+
+        for layer, raw_layer_segs in sorted(segs_by_layer.items()):
+            split_segs = _split_t_junctions(raw_layer_segs, snap)
+            nodes, adj = _build_layer_graph(split_segs, snap)
+
+            # Pass 1: 3-segment Z-shaped micro-jog / S-dogleg (s1, s2, s3)
+            seen_mid_sids: set[str] = set()
+            flagged_mid_sids: set[str] = set()
+            for u, u_inc in enumerate(adj):
+                if len(u_inc) != 2:
+                    continue
+                for v, s2, d2x, d2y in u_inc:
+                    if s2.seg_id in seen_mid_sids:
+                        continue
+                    v_inc = adj[v]
+                    if len(v_inc) != 2:
+                        continue
+                    seen_mid_sids.add(s2.seg_id)
+
+                    other_u = [item for item in u_inc if item[1].seg_id != s2.seg_id]
+                    other_v = [item for item in v_inc if item[1].seg_id != s2.seg_id]
+                    if not other_u or not other_v:
+                        continue
+                    _, s1, o1x, o1y = other_u[0]
+                    _, s3, o3x, o3y = other_v[0]
+                    if s1.seg_id == s3.seg_id:
+                        continue
+
+                    # Forward direction along chain: -> u -> s2 -> v ->
+                    d1x, d1y = -o1x, -o1y
+                    d3x, d3y = o3x, o3y
+                    # Require same forward direction (Z-dogleg, not U-turn / meander)
+                    if d1x * d3x + d1y * d3y <= 0.0:
+                        continue
+
+                    ang_diff_13 = _angle_diff_mod180(
+                        _seg_dir_mod180(s1), _seg_dir_mod180(s3)
+                    )
+                    if ang_diff_13 > 5.0 + EPS:
+                        continue
+
+                    w = s2.width if s2.width > 0 else max(s1.width, s3.width, 0.15)
+                    max_mid_len = max(0.60, 3.0 * w)
+                    if s2.length > max_mid_len + EPS:
+                        continue
+
+                    sin_12 = abs(d1x * d2y - d1y * d2x)
+                    d_perp = s2.length * sin_12
+                    if not (0.02 < d_perp <= 0.45 + EPS):
+                        continue
+
+                    if _seg_inside_pad_rect(s2, layer, net_pads, margin=0.03):
+                        continue
+
+                    flagged_mid_sids.add(s2.seg_id)
+                    ux, uy = nodes[u]
+                    vx, vy = nodes[v]
+                    findings.append(
+                        Finding(
+                            check="micro_jog_kink",
+                            severity=sev,
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"micro_jog_kink (Z-dogleg, mid={s2.length:.3f} mm, "
+                                f"offset={d_perp:.3f} mm, parallel_diff={ang_diff_13:.1f} deg) "
+                                f"on net {net} layer {layer} at ({ux:.2f}, {uy:.2f}) mm"
+                            ),
+                            coords_mm=[_round_pt(ux, uy), _round_pt(vx, vy)],
+                            details={
+                                "kind": "z_micro_jog",
+                                "middle_length_mm": round(s2.length, 4),
+                                "lateral_offset_mm": round(d_perp, 4),
+                                "parallel_diff_deg": round(ang_diff_13, 2),
+                                "max_middle_length_mm": round(max_mid_len, 4),
+                                "is_critical_net": is_critical,
+                                "segment_ids": [s1.seg_id, s2.seg_id, s3.seg_id],
+                            },
+                        )
+                    )
+
+            # Pass 2: 2-segment micro-angle kink (short segment < 0.35 mm, 2..25 deg deflection)
+            for nid, inc in enumerate(adj):
+                if len(inc) != 2:
+                    continue
+                (_, s1, o1x, o1y), (_, s2, o2x, o2y) = inc
+                if s1.seg_id == s2.seg_id:
+                    continue
+                if s1.seg_id in flagged_mid_sids or s2.seg_id in flagged_mid_sids:
+                    continue
+                short_seg = s1 if s1.length <= s2.length else s2
+                if short_seg.length >= 0.35:
+                    continue
+                dot = max(-1.0, min(1.0, o1x * o2x + o1y * o2y))
+                interior_angle = math.degrees(math.acos(dot))
+                deflection = 180.0 - interior_angle
+                if not (2.0 < deflection < 25.0):
+                    continue
+                # Exclude internal pad-center alignment segments fully inside the pad bbox
+                if _seg_inside_pad_rect(short_seg, layer, net_pads, margin=0.03):
+                    continue
+                nx, ny = nodes[nid]
+                findings.append(
+                    Finding(
+                        check="micro_jog_kink",
+                        severity=sev,
+                        net=net,
+                        layer=layer,
+                        message=(
+                            f"micro_jog_kink (micro_angle_kink, deflection={deflection:.1f} deg, "
+                            f"short={short_seg.length:.3f} mm) on net {net} layer {layer} "
+                            f"at ({nx:.2f}, {ny:.2f}) mm"
+                        ),
+                        coords_mm=[_round_pt(nx, ny)],
+                        details={
+                            "kind": "micro_angle_kink",
+                            "deflection_deg": round(deflection, 2),
+                            "interior_angle_deg": round(interior_angle, 2),
+                            "short_length_mm": round(short_seg.length, 4),
+                            "is_critical_net": is_critical,
+                            "segment_ids": [s1.seg_id, s2.seg_id],
+                        },
+                    )
+                )
+
+    return findings
+
+
+def check_highspeed_90deg_bend(
+    segments_by_net: dict[str, list[Segment]],
+    pads_by_net: dict[str, list[Pad]],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Detect unchamfered 90-deg bends ([85, 95] deg) at degree-2 vertices on HS/diff-pair nets."""
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+    net_classes = _manifest_net_classes(config)
+
+    for net, raw_segs in sorted(segments_by_net.items()):
+        if is_gnd_net(net, net_classes.get("gnd")):
+            continue
+        if not is_high_speed_or_rf(net, diff_net_set):
+            continue
+        net_pads = pads_by_net.get(net, [])
+
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in raw_segs:
+            if s.length > 1e-5:
+                segs_by_layer[s.layer].append(s)
+
+        for layer, raw_layer_segs in sorted(segs_by_layer.items()):
+            split_segs = _split_t_junctions(raw_layer_segs, snap)
+            nodes, adj = _build_layer_graph(split_segs, snap)
+            for nid, inc in enumerate(adj):
+                if len(inc) != 2:
+                    continue
+                (_, s1, o1x, o1y), (_, s2, o2x, o2y) = inc
+                if s1.seg_id == s2.seg_id:
+                    continue
+                nx, ny = nodes[nid]
+                in_pad = False
+                for p in net_pads:
+                    if not p.is_through_hole and p.layer != layer:
+                        continue
+                    lx, ly = _pad_local_coords(nx, ny, p)
+                    if abs(lx) <= p.width * 0.5 + 0.03 and abs(ly) <= p.height * 0.5 + 0.03:
+                        in_pad = True
+                        break
+                if in_pad:
+                    continue
+                dot = max(-1.0, min(1.0, o1x * o2x + o1y * o2y))
+                angle = math.degrees(math.acos(dot))
+                if 85.0 <= angle <= 95.0:
+                    findings.append(
+                        Finding(
+                            check="highspeed_90deg_bend",
+                            severity="ERROR",
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"Unchamfered {angle:.1f} deg bend on high-speed/diff-pair net "
+                                f"{net} layer {layer} at ({nx:.2f}, {ny:.2f}) mm"
+                            ),
+                            coords_mm=[_round_pt(nx, ny)],
+                            details={
+                                "angle_deg": round(angle, 2),
+                                "is_diff_pair": net in diff_net_set,
+                                "segment_ids": [s1.seg_id, s2.seg_id],
+                            },
+                        )
+                    )
+
+    return findings

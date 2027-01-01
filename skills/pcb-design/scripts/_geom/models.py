@@ -62,6 +62,8 @@ ALL_CHECKS = (
     "trace_to_board_edge_and_slot_clearance",
     "pad_entry_thermal_symmetry",
     "agnd_pgnd_single_point_tie",
+    "micro_jog_kink",
+    "highspeed_90deg_bend",
 )
 
 
@@ -89,6 +91,8 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "high_speed_short_via_bridge",
         "diff_pair_via_inline_orientation",
         "meander_in_via_crossing_zone",
+        "micro_jog_kink",
+        "highspeed_90deg_bend",
     ),
     "via": (
         "close_redundant_via",
@@ -159,6 +163,8 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "same_net_trace_in_pour",
         "pad_entry_thermal_symmetry",
         "agnd_pgnd_single_point_tie",
+        "micro_jog_kink",
+        "highspeed_90deg_bend",
     ),
     "crystal": ("crystal_layout_check",),
 }

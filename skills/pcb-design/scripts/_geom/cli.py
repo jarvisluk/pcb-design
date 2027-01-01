@@ -44,6 +44,8 @@ from .checks_topology import (
     check_closed_loops,
     check_cross_layer_same_net_overlap,
     check_dangling_trace_stub,
+    check_highspeed_90deg_bend,
+    check_micro_jog_kink,
     check_micro_segment_staircase,
     check_narrow_serpentine,
     check_pad_entry_thermal_symmetry,
@@ -274,6 +276,18 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
         findings.extend(
             check_meander_in_via_crossing_zone(
                 segments_by_net, pads_by_net, vias_by_net, diff_pairs, cfg
+            )
+        )
+    if "micro_jog_kink" in enabled:
+        findings.extend(
+            check_micro_jog_kink(
+                segments_by_net, vias_by_net, pads_by_net, diff_net_set, cfg
+            )
+        )
+    if "highspeed_90deg_bend" in enabled:
+        findings.extend(
+            check_highspeed_90deg_bend(
+                segments_by_net, pads_by_net, diff_net_set, cfg
             )
         )
 
