@@ -221,13 +221,15 @@ def run_width_normalize(
                         if t.width >= w_nom - POWER_STEP_DIFF_THRESH:
                             continue
                         nbr_widths: List[float] = []
+                        has_both_nbrs = i > 0 and i + 1 < len(chain)
                         if i > 0:
                             nbr_widths.append(chain[i - 1].width)
                         if i + 1 < len(chain):
                             nbr_widths.append(chain[i + 1].width)
                         nbr_w = max(nbr_widths) if nbr_widths else t.width
+                        is_short_mid = has_both_nbrs and t.length() <= MAX_CAPSULE_LEN
                         # Descending backoff ladder: try w_nom, neighbor_w, then standard steps
-                        raw_ladder = [w_nom, nbr_w, 0.40, 0.35, 0.30, 0.25]
+                        raw_ladder = [w_nom, nbr_w, 0.40, 0.35, 0.30, 0.25, 0.20, 0.16]
                         candidates = sorted(
                             {
                                 snap_coord(w)
@@ -237,6 +239,13 @@ def run_width_normalize(
                             },
                             reverse=True,
                         )
+                        if is_short_mid:
+                            # Anti-bulge guard: never widen a short interior segment above its neighbors
+                            candidates = [
+                                w_cand
+                                for w_cand in candidates
+                                if w_cand <= nbr_w + WIDTH_MATCH_TOL
+                            ]
                         if not candidates:
                             continue
                         committed = False

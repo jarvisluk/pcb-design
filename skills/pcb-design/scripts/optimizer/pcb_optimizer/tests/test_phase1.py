@@ -1029,6 +1029,55 @@ class TestOptimizationPasses(unittest.TestCase):
         # 0.40 - (0.30/2 + 0.15/2) = 0.175 >= 0.165; 0.35 would be 0.150 < 0.165
         self.assertAlmostEqual(horiz[0].width, 0.30, places=2)
 
+    def test_width_normalize_anti_bulge_guard_and_016_020_ladder(self) -> None:
+        # 1. Short interior segment (0.4 mm <= 1.0 mm) flanked by 0.12 mm neighbors
+        #    MUST NOT be widened into an isolated 0.12 -> 0.25 -> 0.12 bulge even if
+        #    there is open space around the middle segment while neighbors are blocked.
+        pads = [
+            Pad("U1", "1", 0.0, 0.0, 0.4, 0.4, 0.0, "+5V_TEST", "F.Cu"),
+            Pad("U2", "1", 4.4, 0.0, 0.4, 0.4, 0.0, "+5V_TEST", "F.Cu"),
+        ]
+        t_left = Track(0.0, 0.0, 2.0, 0.0, 0.12, "F.Cu", "+5V_TEST")
+        t_mid = Track(2.0, 0.0, 2.4, 0.0, 0.12, "F.Cu", "+5V_TEST")
+        t_right = Track(2.4, 0.0, 4.4, 0.0, 0.12, "F.Cu", "+5V_TEST")
+        # Nominal 0.40 mm trunk elsewhere on +5V_TEST
+        t_nom = Track(10.0, 0.0, 12.0, 0.0, 0.40, "F.Cu", "+5V_TEST")
+        # Obstacles tight against t_left and t_right preventing them from widening past 0.12 mm
+        # (center_dist = 0.275, w_obs = 0.10 => edge_gap = 0.275 - 0.05 - 0.06 = 0.165 >= 0.16;
+        #  if t_left widened to 0.16, edge_gap = 0.145 < 0.16 -> blocked)
+        obs_left = Track(0.2, 0.275, 1.8, 0.275, 0.10, "F.Cu", "OBS_L")
+        obs_right = Track(2.6, 0.275, 4.2, 0.275, 0.10, "F.Cu", "OBS_R")
+
+        board_bulge = BoardModel(
+            tracks=[t_left, t_mid, t_right, t_nom, obs_left, obs_right],
+            pads=pads,
+        )
+        run_width_normalize(board_bulge, min_clearance=0.16, enable_power_stepup=True)
+        self.assertAlmostEqual(t_left.width, 0.12, places=3)
+        self.assertAlmostEqual(t_mid.width, 0.12, places=3)
+        self.assertAlmostEqual(t_right.width, 0.12, places=3)
+
+        # 2. Long/continuous segments step up cleanly to 0.20 mm and 0.16 mm on the extended ladder
+        t_20 = Track(0.0, 5.0, 3.0, 5.0, 0.12, "F.Cu", "+5V_STEP")
+        t_16 = Track(3.0, 5.0, 6.0, 5.0, 0.12, "F.Cu", "+5V_STEP")
+        t_nom2 = Track(6.0, 5.0, 8.0, 5.0, 0.40, "F.Cu", "+5V_STEP")
+        # For t_20: obs at dy=0.315, w=0.10 -> 0.315 - 0.05 - 0.10 = 0.165 >= 0.16 (allows 0.20, blocks 0.25)
+        # For t_16: obs at dy=0.295, w=0.10 -> 0.295 - 0.05 - 0.08 = 0.165 >= 0.16 (allows 0.16, blocks 0.20)
+        obs_20 = Track(0.2, 5.315, 2.8, 5.315, 0.10, "F.Cu", "OBS_20")
+        obs_16 = Track(3.2, 5.295, 5.8, 5.295, 0.10, "F.Cu", "OBS_16")
+        pads2 = [
+            Pad("U3", "1", 0.0, 5.0, 0.4, 0.4, 0.0, "+5V_STEP", "F.Cu"),
+            Pad("U4", "1", 8.0, 5.0, 0.4, 0.4, 0.0, "+5V_STEP", "F.Cu"),
+        ]
+        board_step = BoardModel(
+            tracks=[t_20, t_16, t_nom2, obs_20, obs_16],
+            pads=pads2,
+        )
+        res_step = run_width_normalize(board_step, min_clearance=0.16, enable_power_stepup=True)
+        self.assertGreaterEqual(res_step["committed"], 2, res_step)
+        self.assertAlmostEqual(t_20.width, 0.20, places=3)
+        self.assertAlmostEqual(t_16.width, 0.16, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

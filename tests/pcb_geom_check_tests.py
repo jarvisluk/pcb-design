@@ -692,9 +692,12 @@ class PcbGeomCheckTests(unittest.TestCase):
                 # GND: collinear duplicate equal-width trace -> ERROR (not exempted!)
                 _seg("g_a", "GND", 1, 0, 5, 8, 5, 0.40),
                 _seg("g_b", "GND", 1, 1, 5.01, 7, 5.01, 0.40),
-                # SIG_PART: partial parallel edge overlap (w=0.40, center_dist=0.30 <= 0.40) -> WARN
+                # SIG_PART: partial parallel edge overlap on signal net (edge_gap=-0.10 < -0.005) -> ERROR
                 _seg("s_a", "SIG_PART", 1, 0, 10, 8, 10, 0.40),
                 _seg("s_b", "SIG_PART", 1, 2, 10.30, 8, 10.30, 0.40),
+                # +3V3: partial parallel edge overlap on power net -> WARN
+                _seg("p3_a", "+3V3", 1, 0, 12, 8, 12, 0.40),
+                _seg("p3_b", "+3V3", 1, 2, 12.30, 8, 12.30, 0.40),
                 # SIG_CLEAN: non-overlapping parallel traces (w=0.40, center_dist=0.80 > 0.40) -> clean
                 _seg("c_a", "SIG_CLEAN", 1, 0, 15, 8, 15, 0.40),
                 _seg("c_b", "SIG_CLEAN", 1, 0, 15.80, 8, 15.80, 0.40),
@@ -714,13 +717,17 @@ class PcbGeomCheckTests(unittest.TestCase):
         }
         r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("same_net_overlap",)))
         by_net = {f["net"]: f for f in r["findings"]}
-        self.assertEqual(set(by_net.keys()), {"+5V_SYS", "GND", "SIG_PART"})
+        self.assertEqual(set(by_net.keys()), {"+5V_SYS", "+3V3", "GND", "SIG_PART"})
         self.assertEqual(by_net["+5V_SYS"]["severity"], "ERROR")
         self.assertEqual(by_net["+5V_SYS"]["details"]["kind"], "subsumed_narrow_under_wide")
         self.assertEqual(by_net["GND"]["severity"], "ERROR")
         self.assertEqual(by_net["GND"]["details"]["kind"], "collinear_duplicate")
-        self.assertEqual(by_net["SIG_PART"]["severity"], "WARN")
+        self.assertEqual(by_net["SIG_PART"]["severity"], "ERROR")
         self.assertEqual(by_net["SIG_PART"]["details"]["kind"], "partial_parallel_overlap")
+        self.assertAlmostEqual(by_net["SIG_PART"]["details"]["edge_gap_mm"], -0.10, places=3)
+        self.assertIn("edge_gap=-0.100 mm", by_net["SIG_PART"]["message"])
+        self.assertEqual(by_net["+3V3"]["severity"], "WARN")
+        self.assertEqual(by_net["+3V3"]["details"]["kind"], "partial_parallel_overlap")
 
     def test_power_neckdown_tightened_vs_signal_unchanged(self):
         board = {

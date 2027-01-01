@@ -3357,7 +3357,8 @@ def check_same_net_overlap(
     identical-ID artifacts). Classifies hits into:
       - subsumed_narrow_under_wide (ERROR): narrow trace copper lies fully inside wide trace span
       - collinear_duplicate        (ERROR): near-zero offset, equal width duplicate copper
-      - partial_parallel_overlap   (WARN):  overlapping copper edges side-by-side
+      - partial_parallel_overlap   (ERROR/WARN): overlapping copper edges side-by-side
+        (ERROR when edge_gap < -0.005 mm and overlap > 0.05 mm on non-power/GND nets)
     """
     findings: list[Finding] = []
     cos_limit = math.cos(math.radians(config.overlap_angle_deg))
@@ -3431,7 +3432,9 @@ def check_same_net_overlap(
                         continue
 
                     # Classify overlap defect
+                    edge_gap = center_dist - max_center
                     width_diff = w_wide - w_narrow
+                    is_pwr_or_gnd = is_gnd_net(net) or is_power_net(net, config.power_net_patterns)
                     if width_diff > wtol and (center_dist + 0.5 * w_narrow <= 0.5 * w_wide + EPS):
                         kind = "subsumed_narrow_under_wide"
                         sev = "ERROR"
@@ -3440,7 +3443,10 @@ def check_same_net_overlap(
                         sev = "ERROR"
                     else:
                         kind = "partial_parallel_overlap"
-                        sev = "WARN"
+                        if edge_gap < -0.005 and overlap > 0.05 and not is_pwr_or_gnd:
+                            sev = "ERROR"
+                        else:
+                            sev = "WARN"
 
                     mid_x = 0.5 * (mx + qx)
                     mid_y = 0.5 * (my + qy)
@@ -3453,7 +3459,8 @@ def check_same_net_overlap(
                             message=(
                                 f"Same-net overlap ({kind}) on net {net} layer {layer}: "
                                 f"{si.seg_id} (w={si.width:.3f} mm) & {sj.seg_id} (w={sj.width:.3f} mm), "
-                                f"overlap={overlap:.2f} mm, center_dist={center_dist:.3f} mm"
+                                f"overlap={overlap:.2f} mm, center_dist={center_dist:.3f} mm, "
+                                f"edge_gap={edge_gap:.3f} mm"
                             ),
                             coords_mm=[_round_pt(mid_x, mid_y)],
                             details={
@@ -3464,6 +3471,7 @@ def check_same_net_overlap(
                                 "overlap_mm": round(overlap, 3),
                                 "center_dist_mm": round(center_dist, 4),
                                 "max_center_dist_mm": round(max_center, 4),
+                                "edge_gap_mm": round(edge_gap, 4),
                             },
                         )
                     )
