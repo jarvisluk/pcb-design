@@ -19,9 +19,12 @@ import argparse
 import json
 import math
 import re
+import statistics
 import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import _audit_output
 
 Point = Tuple[float, float]
 Polygon = List[Point]
@@ -37,6 +40,7 @@ ALL_CHECKS: Tuple[str, ...] = (
     "antenna_cutout_vs_keepout",
     "antenna_orientation_check",
     "rf_feed_via_and_trace_check",
+    "rf_matching_stub_and_ipex_void",
 )
 
 MIL_TO_MM = 0.0254
@@ -70,7 +74,39 @@ _AGGRESSOR_CAT_TOKENS = (
 )
 
 
-def normalize_layer(raw: Any) -> str:
+def _infer_layer_count(data: Dict[str, Any]) -> Optional[int]:
+    """Infer PCB copper layer count from optional board metadata."""
+    for key in ("layer_count", "num_layers", "layers_count"):
+        val = data.get(key)
+        if val is not None:
+            try:
+                n = int(val)
+                if n > 0:
+                    return n
+            except (TypeError, ValueError):
+                pass
+    cl = data.get("copper_layers")
+    if isinstance(cl, int) and cl > 0:
+        return cl
+    if isinstance(cl, list) and cl:
+        return len(cl)
+    stackup = data.get("stackup")
+    if isinstance(stackup, dict):
+        for key in ("layer_count", "num_layers"):
+            val = stackup.get(key)
+            if isinstance(val, int) and val > 0:
+                return val
+        sc = stackup.get("copper_layers") or stackup.get("layers")
+        if isinstance(sc, int) and sc > 0:
+            return sc
+        if isinstance(sc, list) and sc:
+            return len(sc)
+    elif isinstance(stackup, list) and stackup:
+        return len(stackup)
+    return None
+
+
+def normalize_layer(raw: Any, layer_count: Optional[int] = None) -> str:
     """Normalize a copper or mechanical layer name to a canonical token."""
     if raw is None:
         return "ALL"
@@ -94,12 +130,14 @@ def normalize_layer(raw: Any) -> str:
         idx = int(m2.group(1))
         if idx == 1:
             return "Top"
+        if layer_count is not None and idx == layer_count and idx >= 2:
+            return "Bottom"
         return f"In{idx - 1}.Cu"
     return s
 
 
-def is_outer_layer(layer: str) -> bool:
-    return normalize_layer(layer) in ("Top", "Bottom")
+def is_outer_layer(layer: str, layer_count: Optional[int] = None) -> bool:
+    return normalize_layer(layer, layer_count=layer_count) in ("Top", "Bottom")
 
 
 def is_gnd_net(net: Any) -> bool:
@@ -117,14 +155,18 @@ def norm_net_set(nets: Optional[Iterable[Any]]) -> set:
     return {str(n).strip().lower() for n in nets if str(n).strip()}
 
 
-def layer_matches_zone(item_layer: str, zone_layers: Sequence[str]) -> bool:
+def layer_matches_zone(
+    item_layer: str,
+    zone_layers: Sequence[str],
+    layer_count: Optional[int] = None,
+) -> bool:
     """Return True if item_layer falls under any restricted zone layer."""
     if not zone_layers:
         return True
-    norm_zone = {normalize_layer(l) for l in zone_layers}
+    norm_zone = {normalize_layer(l, layer_count=layer_count) for l in zone_layers}
     if "ALL" in norm_zone:
         return True
-    norm_item = normalize_layer(item_layer)
+    norm_item = normalize_layer(item_layer, layer_count=layer_count)
     if norm_item == "ALL":
         return True
     return norm_item in norm_zone
@@ -152,11 +194,46 @@ def _bbox_to_poly(x1: float, y1: float, x2: float, y2: float) -> Polygon:
     return [(min_x, min_y), (max_x, min_y), (max_x, max_y), (min_x, max_y)]
 
 
-def parse_polygon(obj: Any, factor: float) -> Optional[Polygon]:
-    """Parse polygon from list of points, dict with polygon/points/bbox/xywh."""
+def _extract_segments_list(raw: Any, factor: float) -> List[Segment]:
+    segs: List[Segment] = []
+    if not isinstance(raw, list):
+        return segs
+    for s in raw:
+        if not isinstance(s, dict):
+            continue
+        if "start" in s and "end" in s:
+            p1 = _pt_from_any(s["start"], factor)
+            p2 = _pt_from_any(s["end"], factor)
+        elif all(k in s for k in ("x1", "y1", "x2", "y2")):
+            p1 = (_to_float(s["x1"]) * factor, _to_float(s["y1"]) * factor)
+            p2 = (_to_float(s["x2"]) * factor, _to_float(s["y2"]) * factor)
+        else:
+            p1, p2 = None, None
+        if p1 and p2:
+            segs.append((p1, p2))
+    return segs
+
+
+def parse_polygon(
+    obj: Any,
+    factor: float,
+    stitch_warnings: Optional[List[str]] = None,
+    label: str = "polygon",
+) -> Optional[Polygon]:
+    """Parse polygon from list of points, segment list, or dict with polygon/points/bbox/xywh."""
     if obj is None:
         return None
     if isinstance(obj, list):
+        if obj and isinstance(obj[0], dict) and (
+            ("x1" in obj[0] and "y1" in obj[0] and "x2" in obj[0] and "y2" in obj[0])
+            or ("start" in obj[0] and "end" in obj[0])
+        ):
+            segs = _extract_segments_list(obj, factor)
+            if segs:
+                poly, fell_back = _stitch_segments_with_status(segs)
+                if fell_back and stitch_warnings is not None:
+                    stitch_warnings.append(f"{label} segment chain failed to close; fell back to AABB")
+                return poly
         pts: Polygon = []
         for item in obj:
             p = _pt_from_any(item, factor)
@@ -164,9 +241,16 @@ def parse_polygon(obj: Any, factor: float) -> Optional[Polygon]:
                 pts.append(p)
         return pts if len(pts) >= 3 else None
     if isinstance(obj, dict):
+        if "segments" in obj and obj["segments"]:
+            segs = _extract_segments_list(obj["segments"], factor)
+            if segs:
+                poly, fell_back = _stitch_segments_with_status(segs)
+                if fell_back and stitch_warnings is not None:
+                    stitch_warnings.append(f"{label} segment chain failed to close; fell back to AABB")
+                return poly
         for key in ("polygon", "points", "courtyard", "outline", "vertices"):
             if key in obj and obj[key]:
-                poly = parse_polygon(obj[key], factor)
+                poly = parse_polygon(obj[key], factor, stitch_warnings=stitch_warnings, label=label)
                 if poly:
                     return poly
         if "bbox" in obj and obj["bbox"] is not None:
@@ -215,7 +299,11 @@ def parse_polygon(obj: Any, factor: float) -> Optional[Polygon]:
     return None
 
 
-def parse_board_outline(raw: Any, factor: float) -> Optional[Polygon]:
+def parse_board_outline(
+    raw: Any,
+    factor: float,
+    stitch_warnings: Optional[List[str]] = None,
+) -> Optional[Polygon]:
     """Parse board outline as a single outer polygon."""
     if raw is None:
         return None
@@ -225,37 +313,34 @@ def parse_board_outline(raw: Any, factor: float) -> Optional[Polygon]:
             ("x1" in first and "y1" in first and "x2" in first and "y2" in first)
             or ("start" in first and "end" in first)
         ):
-            segs: List[Segment] = []
-            for s in raw:
-                if "start" in s and "end" in s:
-                    p1 = _pt_from_any(s["start"], factor)
-                    p2 = _pt_from_any(s["end"], factor)
-                else:
-                    p1 = (_to_float(s["x1"]) * factor, _to_float(s["y1"]) * factor)
-                    p2 = (_to_float(s["x2"]) * factor, _to_float(s["y2"]) * factor)
-                if p1 and p2:
-                    segs.append((p1, p2))
+            segs = _extract_segments_list(raw, factor)
             if segs:
-                return _stitch_segments(segs)
+                poly, fell_back = _stitch_segments_with_status(segs)
+                if fell_back and stitch_warnings is not None:
+                    stitch_warnings.append("board_outline segment chain failed to close; fell back to AABB")
+                return poly
         if isinstance(first, list) and first and isinstance(first[0], (list, tuple, dict)):
             best: Optional[Polygon] = None
             best_area = -1.0
             for item in raw:
-                p = parse_polygon(item, factor)
+                p = parse_polygon(item, factor, stitch_warnings=stitch_warnings, label="board_outline")
                 if p:
                     a = abs(signed_polygon_area(p))
                     if a > best_area:
                         best_area = a
                         best = p
             return best
-    return parse_polygon(raw, factor)
+    return parse_polygon(raw, factor, stitch_warnings=stitch_warnings, label="board_outline")
 
 
-def _stitch_segments(segs: List[Segment], tol: float = 1e-3) -> Optional[Polygon]:
-    """Attempt to chain outline segments into a closed polygon; fallback to AABB."""
+def _stitch_segments_with_status(segs: List[Segment], tol: float = 1e-3) -> Tuple[Optional[Polygon], bool]:
+    """Chain outline segments into a closed polygon.
+
+    Returns (polygon, fell_back_to_aabb).
+    """
     remaining = list(segs)
     if not remaining:
-        return None
+        return None, False
     chain: List[Point] = [remaining[0][0], remaining[0][1]]
     remaining.pop(0)
     while remaining:
@@ -275,13 +360,23 @@ def _stitch_segments(segs: List[Segment], tol: float = 1e-3) -> Optional[Polygon
             break
         a, b = remaining.pop(found)
         chain.append(a if reverse else b)
-    if len(chain) >= 4 and math.hypot(chain[0][0] - chain[-1][0], chain[0][1] - chain[-1][1]) <= tol:
+    closed = (
+        len(chain) >= 4
+        and math.hypot(chain[0][0] - chain[-1][0], chain[0][1] - chain[-1][1]) <= tol
+    )
+    if closed:
         chain.pop()
-    if len(chain) >= 3:
-        return chain
+    if closed and not remaining and len(chain) >= 3:
+        return chain, False
     xs = [p[0] for seg in segs for p in seg]
     ys = [p[1] for seg in segs for p in seg]
-    return _bbox_to_poly(min(xs), min(ys), max(xs), max(ys))
+    return _bbox_to_poly(min(xs), min(ys), max(xs), max(ys)), True
+
+
+def _stitch_segments(segs: List[Segment], tol: float = 1e-3) -> Optional[Polygon]:
+    """Attempt to chain outline segments into a closed polygon; fallback to AABB."""
+    poly, _ = _stitch_segments_with_status(segs, tol=tol)
+    return poly
 
 
 # ---------------------------------------------------------------------------
@@ -627,7 +722,54 @@ def _resolve_units(data: Dict[str, Any], cli_units: str) -> Tuple[str, float]:
     if cli_units in ("mm", "mil"):
         return cli_units, (MIL_TO_MM if cli_units == "mil" else 1.0)
     raw = str(data.get("units") or data.get("unit") or "").strip().lower()
+    if raw in ("mm", "millimeter", "millimeters"):
+        return "mm", 1.0
     if raw in ("mil", "mils", "thou"):
+        return "mil", MIL_TO_MM
+
+    tracks = list(data.get("tracks") or []) + list(data.get("lines") or [])
+    widths: List[float] = []
+    for t in tracks[:500]:
+        if isinstance(t, dict):
+            w = _to_float(t.get("w", t.get("width", t.get("lineWidth", t.get("line_width", 0.0)))), 0.0)
+            if w > 0:
+                widths.append(w)
+
+    vias = list(data.get("vias") or [])
+    via_ds: List[float] = []
+    for v in vias[:200]:
+        if isinstance(v, dict):
+            d = _to_float(v.get("od", v.get("d", v.get("diameter", v.get("outer_diameter", v.get("outerDiameter", 0.0))))), 0.0)
+            if d > 0:
+                via_ds.append(d)
+
+    if widths:
+        med_w = statistics.median(widths)
+        if med_w >= 2.5:
+            return "mil", MIL_TO_MM
+        if via_ds and statistics.median(via_ds) >= 8.0:
+            return "mil", MIL_TO_MM
+        return "mm", 1.0
+    if via_ds:
+        return ("mil", MIL_TO_MM) if statistics.median(via_ds) >= 8.0 else ("mm", 1.0)
+
+    # Coordinate magnitude fallback when neither track widths nor via diameters are present
+    coords: List[float] = []
+    for src in (data.get("board_outline"),):
+        if isinstance(src, list):
+            for item in src[:200]:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    coords.extend((abs(_to_float(item[0])), abs(_to_float(item[1]))))
+                elif isinstance(item, dict):
+                    for k in ("x", "y", "x1", "y1", "x2", "y2"):
+                        if k in item:
+                            coords.append(abs(_to_float(item[k])))
+    for z in (data.get("antenna_zones") or [])[:50]:
+        if isinstance(z, dict):
+            for k in ("x", "y", "w", "h", "x1", "y1", "x2", "y2"):
+                if k in z:
+                    coords.append(abs(_to_float(z[k])))
+    if coords and max(coords) >= 500.0:
         return "mil", MIL_TO_MM
     return "mm", 1.0
 
@@ -716,7 +858,7 @@ def run_checks(
     *,
     units: str = "auto",
     only: Optional[Sequence[str]] = None,
-    max_per_check: int = 5,
+    max_per_check: int = 0,
     strict: bool = False,
     aggressor_clearance_mm: float = 5.0,
     edge_max_inset_mm: float = 1.0,
@@ -729,10 +871,14 @@ def run_checks(
 ) -> Dict[str, Any]:
     """Run deterministic antenna keepout & RF feedline checks on board JSON."""
     resolved_units, factor = _resolve_units(data, units)
+    layer_count = _infer_layer_count(data)
     enabled = set(ALL_CHECKS) if not only else {c.strip() for c in only if c.strip()}
     unknown = enabled - set(ALL_CHECKS)
     if unknown:
         raise ValueError(f"Unknown check(s): {', '.join(sorted(unknown))}")
+
+    all_findings: List[Dict[str, Any]] = []
+    stitch_warnings: List[str] = []
 
     raw_zones = data.get("antenna_zones") or []
     pours = list(data.get("pours") or []) + list(data.get("planes") or [])
@@ -741,11 +887,34 @@ def run_checks(
     pads = list(data.get("pads") or [])
     holes = list(data.get("holes") or [])
     components = list(data.get("components") or []) + list(data.get("footprints") or [])
-    board_outline = parse_board_outline(data.get("board_outline"), factor)
+    board_outline = parse_board_outline(data.get("board_outline"), factor, stitch_warnings=stitch_warnings)
+    for sw_msg in stitch_warnings:
+        all_findings.append(_make_finding(
+            check="antenna_edge_placement",
+            severity="WARN",
+            zone_id="BOARD",
+            net="",
+            layer="Edge.Cuts",
+            message=f"Polygon stitching fallback: {sw_msg}.",
+            coords_mm=[],
+            details={"reason": "polygon_stitch_aabb_fallback", "target": "board_outline"},
+        ))
 
     cutout_polys: List[Polygon] = []
-    for co in data.get("cutouts") or []:
-        cp = parse_polygon(co, factor)
+    for co_idx, co in enumerate(data.get("cutouts") or []):
+        co_warnings: List[str] = []
+        cp = parse_polygon(co, factor, stitch_warnings=co_warnings, label=f"cutout_{co_idx + 1}")
+        for sw_msg in co_warnings:
+            all_findings.append(_make_finding(
+                check="antenna_cutout_vs_keepout",
+                severity="WARN",
+                zone_id=f"cutout_{co_idx + 1}",
+                net="",
+                layer="Edge.Cuts",
+                message=f"Polygon stitching fallback: {sw_msg}.",
+                coords_mm=[],
+                details={"reason": "polygon_stitch_aabb_fallback", "target": f"cutout_{co_idx + 1}"},
+            ))
         if cp:
             cutout_polys.append(cp)
 
@@ -756,7 +925,6 @@ def run_checks(
             if pt:
                 gnd_via_pts.append(pt)
 
-    all_findings: List[Dict[str, Any]] = []
     stats: Dict[str, Any] = {
         "exempted_rf_tracks": 0,
         "exempted_pads": 0,
@@ -764,11 +932,24 @@ def run_checks(
     zones_checked = 0
 
     for idx, z_raw in enumerate(raw_zones):
-        zone_poly = parse_polygon(z_raw, factor)
+        z_label = str(z_raw.get("id") or z_raw.get("name") or f"zone_{idx + 1}")
+        z_warnings: List[str] = []
+        zone_poly = parse_polygon(z_raw, factor, stitch_warnings=z_warnings, label=z_label)
+        for sw_msg in z_warnings:
+            all_findings.append(_make_finding(
+                check="antenna_edge_placement",
+                severity="WARN",
+                zone_id=z_label,
+                net="",
+                layer="ALL",
+                message=f"Polygon stitching fallback: {sw_msg}.",
+                coords_mm=[],
+                details={"reason": "polygon_stitch_aabb_fallback", "target": z_label},
+            ))
         if not zone_poly:
             continue
         zones_checked += 1
-        zone_id = str(z_raw.get("id") or z_raw.get("name") or f"zone_{idx + 1}")
+        zone_id = z_label
         zone_name = str(z_raw.get("name") or zone_id)
         owner_ref = str(z_raw.get("owner_ref") or "").strip()
         raw_layers = z_raw.get("layers", "ALL")
@@ -785,8 +966,8 @@ def run_checks(
         # 1. antenna_copper_pour_intrusion (ERROR)
         if "antenna_copper_pour_intrusion" in enabled:
             for p_idx, pour in enumerate(pours):
-                p_layer = normalize_layer(pour.get("layer", "ALL"))
-                if not layer_matches_zone(p_layer, zone_layers):
+                p_layer = normalize_layer(pour.get("layer", "ALL"), layer_count=layer_count)
+                if not layer_matches_zone(p_layer, zone_layers, layer_count=layer_count):
                     continue
                 p_poly = parse_polygon(pour, factor)
                 if not p_poly:
@@ -813,8 +994,8 @@ def run_checks(
         # 2. antenna_trace_intrusion (ERROR)
         if "antenna_trace_intrusion" in enabled:
             for t_idx, tr in enumerate(tracks):
-                t_layer = normalize_layer(tr.get("layer", "ALL"))
-                if not layer_matches_zone(t_layer, zone_layers):
+                t_layer = normalize_layer(tr.get("layer", "ALL"), layer_count=layer_count)
+                if not layer_matches_zone(t_layer, zone_layers, layer_count=layer_count):
                     continue
                 t_net = str(tr.get("net") or "")
                 t_net_low = t_net.strip().lower()
@@ -847,7 +1028,7 @@ def run_checks(
                     continue
                 v_layers = v.get("layers")
                 if v_layers and isinstance(v_layers, list):
-                    if not any(layer_matches_zone(normalize_layer(l), zone_layers) for l in v_layers):
+                    if not any(layer_matches_zone(normalize_layer(l, layer_count=layer_count), zone_layers, layer_count=layer_count) for l in v_layers):
                         continue
                 od_mm = _to_float(v.get("od", v.get("diameter", v.get("outer_diameter", 0.0)))) * factor
                 v_net = str(v.get("net") or "")
@@ -872,8 +1053,8 @@ def run_checks(
                 if p_net and p_net.strip().lower() in exempt_all_nets:
                     stats["exempted_pads"] += 1
                     continue
-                p_layer = normalize_layer(pad.get("layer", "ALL"))
-                if not layer_matches_zone(p_layer, zone_layers):
+                p_layer = normalize_layer(pad.get("layer", "ALL"), layer_count=layer_count)
+                if not layer_matches_zone(p_layer, zone_layers, layer_count=layer_count):
                     continue
                 pt = _pt_from_any(pad.get("pos") or pad.get("center") or pad, factor)
                 if not pt:
@@ -919,7 +1100,7 @@ def run_checks(
                 c_ref = str(comp.get("ref") or comp.get("designator") or f"COMP_{c_idx + 1}").strip()
                 if owner_ref and c_ref.lower() == owner_ref.lower():
                     continue
-                c_layer = normalize_layer(comp.get("layer", "ALL"))
+                c_layer = normalize_layer(comp.get("layer", "ALL"), layer_count=layer_count)
                 c_poly = parse_polygon(comp, factor)
                 c_pt = _pt_from_any(comp.get("pos") or comp.get("center") or comp, factor)
                 if c_poly:
@@ -1102,18 +1283,17 @@ def run_checks(
                 ]
                 widths: List[float] = []
                 for tr in rf_tracks:
-                    t_layer = normalize_layer(tr.get("layer", "Top"))
+                    t_layer = normalize_layer(tr.get("layer", "Top"), layer_count=layer_count)
                     w_mm = _to_float(tr.get("width", 0.0)) * factor
                     if w_mm > 0:
                         widths.append(w_mm)
                     segs = _extract_track_segments(tr, factor)
                     ref_pt = segs[0][0] if segs else zone_centroid
 
-                    if not is_outer_layer(t_layer):
-                        sev = "ERROR" if strict else "WARN"
+                    if not is_outer_layer(t_layer, layer_count=layer_count):
                         all_findings.append(_make_finding(
                             check="rf_feed_via_and_trace_check",
-                            severity=sev,
+                            severity="ERROR",
                             zone_id=zone_id,
                             net=rf_net,
                             layer=t_layer,
@@ -1150,6 +1330,44 @@ def run_checks(
                                 },
                             ))
 
+                        # Bilateral CPWG GND via fence symmetry check (rf_feed_mode == "cpwg", seg >= 3.0 mm)
+                        feed_mode = str(z_raw.get("rf_feed_mode") or data.get("rf_feed_mode") or "").strip().lower()
+                        if feed_mode == "cpwg":
+                            for seg in segs:
+                                a, b = seg
+                                seg_len = math.hypot(b[0] - a[0], b[1] - a[1])
+                                if seg_len < 3.0 - EPS:
+                                    continue
+                                has_left = False
+                                has_right = False
+                                for gp in gnd_via_pts:
+                                    if point_to_segment_dist(gp, a, b) <= rf_gnd_via_max_dist_mm + EPS:
+                                        cr = _cross(a, b, gp)
+                                        if cr > EPS:
+                                            has_left = True
+                                        elif cr < -EPS:
+                                            has_right = True
+                                if has_left != has_right:
+                                    mid = ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5)
+                                    side = "left" if has_left else "right"
+                                    all_findings.append(_make_finding(
+                                        check="rf_feed_via_and_trace_check",
+                                        severity="WARN",
+                                        zone_id=zone_id,
+                                        net=rf_net,
+                                        layer=t_layer,
+                                        message=(
+                                            f"CPWG RF feed net '{rf_net}' (len={seg_len:.2f}mm) has GND stitching "
+                                            f"vias on only the {side} side (bilateral symmetry required)."
+                                        ),
+                                        coords_mm=_round_pt(mid),
+                                        details={
+                                            "reason": "cpwg_one_sided_gnd_fence",
+                                            "seg_len_mm": round(seg_len, 4),
+                                            "populated_side": side,
+                                        },
+                                    ))
+
                 if len(widths) >= 2:
                     min_w, max_w = min(widths), max(widths)
                     if (max_w - min_w) > rf_width_tol_mm + EPS:
@@ -1172,6 +1390,144 @@ def run_checks(
                                 "width_tol_mm": rf_width_tol_mm,
                             },
                         ))
+
+    # 9. rf_matching_stub_and_ipex_void (P1)
+    if "rf_matching_stub_and_ipex_void" in enabled:
+        all_rf_nets: set = norm_net_set(data.get("rf_feed_nets"))
+        for z_raw in raw_zones:
+            all_rf_nets |= norm_net_set(z_raw.get("rf_feed_nets"))
+
+        # (a) 0201 shunt matching cap on rf_feed_net (>= 0402 exempt)
+        if all_rf_nets:
+            l2_gnd_pours: List[Tuple[str, Polygon, List[Polygon]]] = []
+            for pour in pours:
+                p_layer = normalize_layer(pour.get("layer", ""), layer_count=layer_count)
+                if p_layer in ("In1.Cu", "Bottom") and is_gnd_net(pour.get("net")):
+                    p_poly = parse_polygon(pour, factor)
+                    if p_poly:
+                        p_holes = [hp for h_raw in (pour.get("holes") or pour.get("voids") or []) if (hp := parse_polygon(h_raw, factor))]
+                        l2_gnd_pours.append((p_layer, p_poly, p_holes))
+
+            for comp in components:
+                c_ref = str(comp.get("ref") or comp.get("designator") or "").strip()
+                c_type = str(comp.get("type") or comp.get("category") or "").strip().lower()
+                is_cap = c_type in ("capacitor", "cap", "c") or (len(c_ref) >= 2 and c_ref[0].upper() == "C" and c_ref[1].isdigit())
+                if not is_cap:
+                    continue
+                pkg_text = f"{comp.get('package', '')} {comp.get('footprint', '')} {comp.get('value', '')}"
+                if not re.search(r"\b0201\b", pkg_text):
+                    continue
+                c_nets = [str(n) for n in (comp.get("nets") or []) if n]
+                comp_pads = [p for p in pads if str(p.get("ref") or p.get("comp") or p.get("component") or "").strip() == c_ref]
+                for p in comp_pads:
+                    pn = str(p.get("net") or "")
+                    if pn and pn not in c_nets:
+                        c_nets.append(pn)
+                on_rf = any(n.strip().lower() in all_rf_nets for n in c_nets)
+                on_gnd = any(is_gnd_net(n) for n in c_nets)
+                if not (on_rf and on_gnd):
+                    continue
+                c_pt = _pt_from_any(comp.get("pos") or comp.get("center") or comp, factor) or (0.0, 0.0)
+                rf_net_hit = next(n for n in c_nets if n.strip().lower() in all_rf_nets)
+                unvoided_l2 = [
+                    pl for pl, pp, ph in l2_gnd_pours
+                    if point_in_polygon_with_holes(c_pt, pp, ph or None)
+                ]
+                if unvoided_l2:
+                    all_findings.append(_make_finding(
+                        check="rf_matching_stub_and_ipex_void",
+                        severity="WARN",
+                        zone_id="RF_MATCH",
+                        net=rf_net_hit,
+                        layer=unvoided_l2[0],
+                        message=(
+                            f"0201 shunt matching cap '{c_ref}' on RF feed '{rf_net_hit}' sits over "
+                            f"unvoided GND plane on {unvoided_l2[0]}; evaluate L2 pad clearance to control shunt stub/parasitics."
+                        ),
+                        coords_mm=_round_pt(c_pt),
+                        details={"reason": "rf_0201_shunt_l2_clearance", "comp_ref": c_ref, "package": "0201", "plane_layer": unvoided_l2[0]},
+                    ))
+                else:
+                    all_findings.append(_make_finding(
+                        check="rf_matching_stub_and_ipex_void",
+                        severity="INFO",
+                        zone_id="RF_MATCH",
+                        net=rf_net_hit,
+                        layer=normalize_layer(comp.get("layer", "Top"), layer_count=layer_count),
+                        message=(
+                            f"0201 shunt matching cap '{c_ref}' on RF feed '{rf_net_hit}': verify L2 clearance/harmonic-stub tuning."
+                        ),
+                        coords_mm=_round_pt(c_pt),
+                        details={"reason": "rf_0201_shunt_note", "comp_ref": c_ref, "package": "0201"},
+                    ))
+
+        # (b) IPEX/U.FL connector inner/bottom non-GND copper check beneath RF signal pad
+        ipex_re = re.compile(r"\b(?:IPEX|U\.?FL|UFL)\b", re.IGNORECASE)
+        rf_conn_refs = {str(r).strip() for r in (data.get("rf_connectors") or []) if r}
+        for comp in components:
+            c_ref = str(comp.get("ref") or comp.get("designator") or "").strip()
+            meta_text = f"{comp.get('package', '')} {comp.get('footprint', '')} {comp.get('value', '')} {comp.get('name', '')}"
+            if c_ref not in rf_conn_refs and not ipex_re.search(meta_text):
+                continue
+            comp_pads = [
+                p for p in pads
+                if str(p.get("ref") or p.get("comp") or p.get("component") or "").strip() == c_ref
+                and not is_gnd_net(p.get("net"))
+            ]
+            if not comp_pads:
+                continue
+            for rf_pad in comp_pads:
+                p_pt = _pt_from_any(rf_pad.get("pos") or rf_pad.get("center") or rf_pad, factor)
+                if not p_pt:
+                    continue
+                p_net = str(rf_pad.get("net") or "")
+                pad_layer = normalize_layer(rf_pad.get("layer", "Top"), layer_count=layer_count)
+                # Check non-GND pours on inner/bottom layers beneath RF signal pad
+                for p_idx, pour in enumerate(pours):
+                    pl = normalize_layer(pour.get("layer", ""), layer_count=layer_count)
+                    if pl == pad_layer or is_gnd_net(pour.get("net")):
+                        continue
+                    p_poly = parse_polygon(pour, factor)
+                    if not p_poly:
+                        continue
+                    p_holes = [hp for h_raw in (pour.get("holes") or pour.get("voids") or []) if (hp := parse_polygon(h_raw, factor))]
+                    if point_in_polygon_with_holes(p_pt, p_poly, p_holes or None):
+                        p_id = str(pour.get("id") or f"pour_{p_idx + 1}")
+                        all_findings.append(_make_finding(
+                            check="rf_matching_stub_and_ipex_void",
+                            severity="ERROR",
+                            zone_id=c_ref,
+                            net=str(pour.get("net") or ""),
+                            layer=pl,
+                            message=(
+                                f"Non-GND copper pour '{p_id}' ({pour.get('net', '')}) on {pl} sits directly "
+                                f"beneath IPEX/U.FL connector '{c_ref}' RF pad ({p_net})."
+                            ),
+                            coords_mm=_round_pt(p_pt),
+                            details={"reason": "ipex_pad_underneath_pour", "connector_ref": c_ref, "pour_id": p_id, "rf_net": p_net},
+                        ))
+                # Check non-GND traces on inner/bottom layers beneath RF signal pad
+                for t_idx, tr in enumerate(tracks):
+                    tl = normalize_layer(tr.get("layer", ""), layer_count=layer_count)
+                    if tl == pad_layer or is_gnd_net(tr.get("net")):
+                        continue
+                    w_mm = _to_float(tr.get("width", 0.0)) * factor
+                    for seg in _extract_track_segments(tr, factor):
+                        if point_to_segment_dist(p_pt, seg[0], seg[1]) <= max(0.5, w_mm * 0.5 + 0.25):
+                            all_findings.append(_make_finding(
+                                check="rf_matching_stub_and_ipex_void",
+                                severity="ERROR",
+                                zone_id=c_ref,
+                                net=str(tr.get("net") or ""),
+                                layer=tl,
+                                message=(
+                                    f"Non-GND trace ({tr.get('net', '')}) on {tl} routes directly "
+                                    f"beneath IPEX/U.FL connector '{c_ref}' RF pad ({p_net})."
+                                ),
+                                coords_mm=_round_pt(p_pt),
+                                details={"reason": "ipex_pad_underneath_trace", "connector_ref": c_ref, "track_index": t_idx, "rf_net": p_net},
+                            ))
+                            break
 
     by_check_total: Dict[str, int] = {}
     sev_counts = {"ERROR": 0, "WARN": 0, "INFO": 0}
@@ -1201,6 +1557,8 @@ def run_checks(
             "ERROR": sev_counts["ERROR"],
             "WARN": sev_counts["WARN"],
             "INFO": sev_counts["INFO"],
+            "totals": dict(sev_counts),
+            "passed": sev_counts["ERROR"] == 0,
             "by_check": by_check_total,
             "units": resolved_units,
             "antenna_zones_checked": zones_checked,
@@ -1211,16 +1569,83 @@ def run_checks(
     }
 
 
-def _format_text_report(report: Dict[str, Any]) -> str:
+def _format_text_report(
+    report: Dict[str, Any],
+    *,
+    max_per_check: int = 0,
+    max_print: int = 0,
+    summary_only: bool = False,
+    min_severity: str = "",
+    net_patterns: tuple[str, ...] = (),
+    layer_patterns: tuple[str, ...] = (),
+    out_json_path: str | None = None,
+) -> str:
     s = report["summary"]
+    totals = s.get("totals") or {"ERROR": s["ERROR"], "WARN": s["WARN"], "INFO": s["INFO"]}
     lines = [
         f"Antenna Check Summary: {s['total_findings']} findings "
         f"(ERROR={s['ERROR']}, WARN={s['WARN']}, INFO={s['INFO']}) "
         f"| zones={s['antenna_zones_checked']} | units={s['units']}"
     ]
-    for f in report["findings"]:
-        coords = f" @ {f['coords_mm']}" if f.get("coords_mm") else ""
-        lines.append(f"[{f['severity']}] {f['check']} ({f['zone_id']}): {f['message']}{coords}")
+    if s.get("by_check"):
+        lines.append("By check:")
+        for cname, cnt in s["by_check"].items():
+            lines.append(f"  - {cname:<30} count={cnt}")
+
+    all_findings = report["findings"]
+    if out_json_path:
+        lines.append("")
+        lines.append(f"Full untruncated JSON written to: {out_json_path}")
+
+    if all_findings and (summary_only or len(all_findings) >= 10):
+        lines.append("")
+        lines.extend(_audit_output.format_root_cause_groups(all_findings, top_k=10, primary_key="zone_id"))
+
+    findings, active_filters = _audit_output.filter_findings_for_display(
+        all_findings,
+        min_severity=min_severity,
+        net_patterns=net_patterns,
+        layer_patterns=layer_patterns,
+    )
+    if active_filters:
+        lines.append("")
+        lines.append(
+            _audit_output.format_display_filter_banner(
+                len(findings), len(all_findings), active_filters, totals
+            )
+        )
+
+    if summary_only:
+        return "\n".join(lines)
+
+    sev_key = lambda f: (_audit_output.SEVERITY_RANK.get(f.get("severity", ""), 3), f.get("check", ""), f.get("zone_id", ""))
+    ordered = sorted(findings, key=sev_key)
+
+    if max_print > 0:
+        shown = ordered[:max_print]
+        for f in shown:
+            coords = f" @ {f['coords_mm']}" if f.get("coords_mm") else ""
+            lines.append(f"[{f['severity']}] {f['check']} ({f['zone_id']}): {f['message']}{coords}")
+        if len(ordered) > max_print:
+            lines.append(f"... ({len(ordered) - max_print} more findings; pass --max-print 0 or --out-json <path>)")
+    elif max_per_check > 0:
+        seen_per_check: Dict[str, int] = {}
+        omitted_per_check: Dict[str, int] = {}
+        for f in ordered:
+            c = f["check"]
+            cnt = seen_per_check.get(c, 0)
+            if cnt < max_per_check:
+                coords = f" @ {f['coords_mm']}" if f.get("coords_mm") else ""
+                lines.append(f"[{f['severity']}] {f['check']} ({f['zone_id']}): {f['message']}{coords}")
+                seen_per_check[c] = cnt + 1
+            else:
+                omitted_per_check[c] = omitted_per_check.get(c, 0) + 1
+        for c, om in omitted_per_check.items():
+            lines.append(f"... ({om} more in {c}; pass --max-per-check 0 or --out-json <path>)")
+    else:
+        for f in ordered:
+            coords = f" @ {f['coords_mm']}" if f.get("coords_mm") else ""
+            lines.append(f"[{f['severity']}] {f['check']} ({f['zone_id']}): {f['message']}{coords}")
     return "\n".join(lines)
 
 
@@ -1228,17 +1653,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="EDA-agnostic onboard antenna keepout & RF feedline checker (stdlib only)."
     )
-    p.add_argument("input_json", help="Path to normalized PCB board JSON file.")
+    p.add_argument("input_json", help="Path to normalized PCB board JSON file (or '-' for stdin).")
     p.add_argument("--units", choices=("auto", "mm", "mil"), default="auto",
                    help="Coordinate units (default: auto).")
     p.add_argument("--json", action="store_true", dest="as_json",
-                   help="Emit JSON report to stdout.")
+                   help="Emit full untruncated JSON report to stdout.")
     p.add_argument("--out-json", default=None,
-                   help="Write JSON report to the specified file path.")
+                   help="Write full untruncated JSON report to the specified file path.")
     p.add_argument("--only", default=None,
                    help=f"Comma-separated subset of checks: {','.join(ALL_CHECKS)}")
-    p.add_argument("--max-per-check", type=int, default=5,
-                   help="Maximum findings emitted per check (0 = unlimited, default: 5).")
+    p.add_argument("--max-per-check", type=_audit_output.non_negative_int, default=0,
+                   help="Maximum findings printed per check in text mode (0 = unlimited, default: 0; never truncates JSON).")
+    p.add_argument("--max-print", type=_audit_output.non_negative_int, default=0,
+                   help="Legacy flat global cap in text mode (0 = unlimited, default: 0; never truncates JSON).")
+    p.add_argument("--fail-on-warn", action="store_true",
+                   help="Exit non-zero on WARN as well as ERROR.")
     p.add_argument("--strict", action="store_true",
                    help="Upgrade key WARN findings to ERROR.")
     p.add_argument("--aggressor-clearance-mm", type=float, default=5.0,
@@ -1257,6 +1686,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Angle threshold in degrees for skewed orientation warning (default: 45.0).")
     p.add_argument("--orientation-error-deg", type=float, default=90.0,
                    help="Angle threshold in degrees for inward orientation error (default: 90.0).")
+    _audit_output.add_output_filter_args(p)
     return p
 
 
@@ -1264,16 +1694,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    input_path = Path(args.input_json)
-    with input_path.open("r", encoding="utf-8") as fh:
-        data = json.load(fh)
+    if args.input_json == "-":
+        data = json.load(sys.stdin)
+    else:
+        input_path = Path(args.input_json)
+        with input_path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
 
     only_checks = [c.strip() for c in args.only.split(",") if c.strip()] if args.only else None
+    if only_checks is not None:
+        unknown = [c for c in only_checks if c not in ALL_CHECKS]
+        if unknown:
+            print(f"Unknown check(s): {', '.join(unknown)}", file=sys.stderr)
+            return 2
+    # Always collect 100% untruncated findings for JSON / --out-json; display capping applies only to text mode.
     report = run_checks(
         data,
         units=args.units,
         only=only_checks,
-        max_per_check=args.max_per_check,
+        max_per_check=0,
         strict=args.strict,
         aggressor_clearance_mm=args.aggressor_clearance_mm,
         edge_max_inset_mm=args.edge_max_inset_mm,
@@ -1286,17 +1725,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     if args.out_json:
-        out_path = Path(args.out_json)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with out_path.open("w", encoding="utf-8") as fh:
-            json.dump(report, fh, indent=2, ensure_ascii=False)
+        _audit_output.write_out_json(report, args.out_json)
 
     if args.as_json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        print(_format_text_report(report))
+        print(
+            _audit_output.render_adaptive_text_report(
+                report,
+                script_name="pcb_antenna_check",
+                format_fn=_format_text_report,
+                max_per_check=args.max_per_check,
+                max_print=args.max_print,
+                summary_only=args.summary_only,
+                min_severity=args.min_severity,
+                net_patterns=_audit_output.parse_csv_patterns(args.net),
+                layer_patterns=_audit_output.parse_csv_patterns(args.layer),
+                out_json_path=args.out_json,
+                spillover_threshold=args.spillover_threshold,
+            )
+        )
 
-    return 1 if report["summary"]["ERROR"] > 0 else 0
+    if report["summary"]["ERROR"] > 0:
+        return 1
+    if args.fail_on_warn and report["summary"]["WARN"] > 0:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
