@@ -10,6 +10,7 @@ from collections import defaultdict
 from typing import Any
 
 from .checks_dfm import _detect_bga_comps, _detect_layer_count, _is_exposed_thermal_pad
+from .checks_width import is_high_power_net_name, resolve_rail_currents
 from .geometry import (
     _circle_to_pad_edge_dist,
     _pad_aabb_half_extents,
@@ -1597,52 +1598,214 @@ def check_qfn_thermal_via_pitch_and_tenting(
     return findings
 
 
+def _cluster_vias_by_radius(vias: list[Via], radius_mm: float = 2.5) -> list[list[Via]]:
+    """Group same-net vias into connected components using Euclidean distance <= radius_mm."""
+    n = len(vias)
+    if n == 0:
+        return []
+    r2 = radius_mm * radius_mm
+    visited = [False] * n
+    clusters: list[list[Via]] = []
+    for i in range(n):
+        if visited[i]:
+            continue
+        visited[i] = True
+        queue = [i]
+        comp: list[Via] = []
+        while queue:
+            cur = queue.pop(0)
+            vc = vias[cur]
+            comp.append(vc)
+            for j in range(n):
+                if visited[j]:
+                    continue
+                vj = vias[j]
+                dx = vc.x - vj.x
+                dy = vc.y - vj.y
+                if dx * dx + dy * dy <= r2:
+                    visited[j] = True
+                    queue.append(j)
+        clusters.append(comp)
+    return clusters
+
+
+def _via_cluster_track_widths_by_layer(
+    cluster: list[Via],
+    net_segs: list[Segment],
+    snap: float,
+) -> dict[str, float]:
+    """Return mapping of layer -> max same-net segment width touching any via in cluster."""
+    max_w_by_layer: dict[str, float] = {}
+    for v in cluster:
+        tol = max(snap * 2.0, v.diameter * 0.5 + 0.05)
+        tol2 = tol * tol
+        for s in net_segs:
+            d2 = _point_to_seg_dist(v.x, v.y, s.sx, s.sy, s.ex, s.ey) ** 2
+            if d2 <= tol2:
+                prev = max_w_by_layer.get(s.layer, 0.0)
+                if s.width > prev:
+                    max_w_by_layer[s.layer] = s.width
+    return max_w_by_layer
+
+
 def check_power_via_ampacity_count(
     vias_by_net: dict[str, list[Via]],
     segments_by_net: dict[str, list[Segment]],
     raw: dict[str, Any],
     config: CheckConfig,
 ) -> list[Finding]:
-    """Check parallel via count for rails declared in `rail_currents_a` (0.20 A/via baseline)."""
-    rail_currents = raw.get("rail_currents_a") or raw.get("railCurrentsA")
-    if not isinstance(rail_currents, dict) or not rail_currents:
-        return []
+    """Check power via ampacity per 2.5 mm via cluster and single-via bottlenecks.
+
+    - For rails with declared or inferred current (`amps`):
+        - `cluster_size < ceil(amps / 0.50)` -> ERROR (`kind="power_via_cluster_ampacity"`)
+        - `cluster_size < ceil(amps / 0.25)` -> WARN  (`kind="power_via_cluster_ampacity"`)
+      Falls back to whole-net count when the rail spans multiple layers with no bridging cluster.
+    - Zero-config single-via bottleneck fallback (`kind="power_single_via_bottleneck"`):
+      Even without `rail_currents_a`, any power net matching high-power naming/class or carrying
+      >= 0.50 mm wide traces on >= 2 layers through an isolated single via (no same-net parallel
+      via within 2.5 mm) emits ERROR.
+    """
+    all_nets = set(segments_by_net.keys()) | set(vias_by_net.keys())
+    rail_currents, inferred_nets = resolve_rail_currents(raw, all_nets)
+    net_classes = _manifest_net_classes(config)
+    snap = config.snap_tol_mm
+    cluster_radius_mm = 2.5
+    thick_trace_mm = 0.50
+
     findings: list[Finding] = []
-    for net, raw_amps in sorted(rail_currents.items()):
-        try:
-            amps = float(raw_amps)
-        except (TypeError, ValueError):
-            continue
-        if amps <= 0:
-            continue
+    for net in sorted(all_nets | set(rail_currents.keys())):
         net_segs = segments_by_net.get(net, [])
         net_vias = vias_by_net.get(net, [])
-        layers = {s.layer for s in net_segs}
-        # Enforce when rail spans multiple layers or already uses vias
-        if len(layers) < 2 and len(net_vias) == 0:
-            continue
-        req = math.ceil(amps / 0.20)
-        actual = len(net_vias)
-        if actual >= req:
-            continue
-        sev = "ERROR" if actual < req * 0.5 else "WARN"
-        findings.append(
-            Finding(
-                check="power_via_ampacity_count",
-                severity=sev,
-                net=net,
-                layer="ALL",
-                message=(
-                    f"Power rail {net} ({amps:.2f} A) has {actual} via(s), "
-                    f"needs >= {req} parallel vias (0.20 A/via baseline)"
-                ),
-                coords_mm=[_round_pt(v.x, v.y) for v in net_vias[:4]],
-                details={
-                    "net": net,
-                    "current_a": amps,
-                    "actual_vias": actual,
-                    "required_vias": req,
-                },
+        amps = rail_currents.get(net)
+        is_pwr = is_power_net(net, config.power_net_patterns, net_classes.get("signal"))
+        is_hp_name = is_high_power_net_name(net)
+
+        if amps is not None and amps > 0:
+            err_req = math.ceil(amps / 0.50)
+            warn_req = math.ceil(amps / 0.25)
+            current_source = "inferred" if net in inferred_nets else "explicit"
+            clusters = _cluster_vias_by_radius(net_vias, cluster_radius_mm)
+            bridging_clusters: list[tuple[list[Via], list[str]]] = []
+            for cl in clusters:
+                cl_layers: set[str] = set()
+                for v in cl:
+                    cl_layers.update(_via_connected_track_layers(v, net_segs, snap))
+                if len(cl_layers) >= 2:
+                    bridging_clusters.append((cl, sorted(cl_layers)))
+
+            if bridging_clusters:
+                for cl, cl_layers in bridging_clusters:
+                    actual = len(cl)
+                    if actual >= warn_req:
+                        continue
+                    if actual < err_req:
+                        sev = "ERROR"
+                        req = err_req
+                    else:
+                        sev = "WARN"
+                        req = warn_req
+                    findings.append(
+                        Finding(
+                            check="power_via_ampacity_count",
+                            severity=sev,
+                            net=net,
+                            layer=",".join(cl_layers),
+                            message=(
+                                f"Power rail {net} ({amps:.2f} A) via cluster bridging "
+                                f"{','.join(cl_layers)} has {actual} parallel via(s), "
+                                f"needs >= {err_req} (0.50 A/via ERROR) / {warn_req} (0.25 A/via WARN)"
+                            ),
+                            coords_mm=[_round_pt(v.x, v.y) for v in cl[:4]],
+                            details={
+                                "kind": "power_via_cluster_ampacity",
+                                "net": net,
+                                "current_a": amps,
+                                "current_source": current_source,
+                                "actual_vias": actual,
+                                "required_vias": req,
+                                "error_min_vias": err_req,
+                                "warn_min_vias": warn_req,
+                                "cluster_size": actual,
+                                "cluster_layers": cl_layers,
+                                "via_ids": [v.via_id for v in cl],
+                            },
+                        )
+                    )
+                continue
+
+            # Whole-net fallback when rail spans >= 2 layers or has vias without a detected bridging cluster
+            layers = {s.layer for s in net_segs}
+            if len(layers) < 2 and len(net_vias) == 0:
+                continue
+            actual = len(net_vias)
+            if actual >= warn_req:
+                continue
+            sev = "ERROR" if actual < err_req else "WARN"
+            req = err_req if sev == "ERROR" else warn_req
+            findings.append(
+                Finding(
+                    check="power_via_ampacity_count",
+                    severity=sev,
+                    net=net,
+                    layer="ALL",
+                    message=(
+                        f"Power rail {net} ({amps:.2f} A) has {actual} via(s), "
+                        f"needs >= {err_req} (0.50 A/via ERROR) / {warn_req} (0.25 A/via WARN)"
+                    ),
+                    coords_mm=[_round_pt(v.x, v.y) for v in net_vias[:4]],
+                    details={
+                        "kind": "power_via_cluster_ampacity",
+                        "net": net,
+                        "current_a": amps,
+                        "current_source": current_source,
+                        "actual_vias": actual,
+                        "required_vias": req,
+                        "error_min_vias": err_req,
+                        "warn_min_vias": warn_req,
+                        "cluster_size": actual,
+                        "via_ids": [v.via_id for v in net_vias],
+                    },
+                )
             )
-        )
+            continue
+
+        # Zero-config single-via bottleneck fallback for power nets without rail_currents_a
+        if not net_vias or not (is_pwr or is_hp_name):
+            continue
+        has_thick_trace = any(s.width + EPS >= thick_trace_mm for s in net_segs)
+        if not (is_hp_name or has_thick_trace):
+            continue
+        for cl in _cluster_vias_by_radius(net_vias, cluster_radius_mm):
+            if len(cl) != 1:
+                continue
+            w_by_layer = _via_cluster_track_widths_by_layer(cl, net_segs, snap)
+            thick_layers = sorted(
+                ly for ly, mw in w_by_layer.items() if mw + EPS >= thick_trace_mm
+            )
+            if len(thick_layers) < 2:
+                continue
+            v = cl[0]
+            findings.append(
+                Finding(
+                    check="power_via_ampacity_count",
+                    severity="ERROR",
+                    net=net,
+                    layer=",".join(thick_layers),
+                    message=(
+                        f"Power rail {net} has isolated single via {v.via_id} bridging "
+                        f">= {thick_trace_mm:.2f} mm traces on {', '.join(thick_layers)} "
+                        f"with no parallel via within {cluster_radius_mm:.1f} mm"
+                    ),
+                    coords_mm=[_round_pt(v.x, v.y)],
+                    details={
+                        "kind": "power_single_via_bottleneck",
+                        "net": net,
+                        "actual_vias": 1,
+                        "cluster_size": 1,
+                        "cluster_layers": thick_layers,
+                        "layer_max_widths_mm": {ly: round(w_by_layer[ly], 4) for ly in thick_layers},
+                        "via_ids": [v.via_id],
+                    },
+                )
+            )
     return findings

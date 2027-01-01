@@ -972,6 +972,99 @@ def _merge_passthrough_field(
     return None, "absent"
 
 
+_VOLT_WATT_RE = re.compile(
+    r"(\d+(?:\.\d+)?)V.*?(\d+(?:\.\d+)?)W(?:$|[^A-Za-z])",
+    re.IGNORECASE,
+)
+_AMPS_RE = re.compile(
+    r"(?:^|[^0-9A-Za-z])(\d+(?:\.\d+)?)A(?:$|[^A-Za-z])",
+    re.IGNORECASE,
+)
+_HIGH_POWER_NET_RE = re.compile(
+    r"^(?:VBUS|VBAT|VIN)(?:$|[_-]|[0-9])|^PWR_.*W(?:$|[_-]|[0-9])",
+    re.IGNORECASE,
+)
+_SENSE_NET_TOKENS = ("SENSE", "KELVIN", "VSNS", "_FB", "FB_")
+
+
+def _infer_current_from_label(label: str) -> float | None:
+    if not label:
+        return None
+    m_vw = _VOLT_WATT_RE.search(label)
+    if m_vw:
+        try:
+            volts = float(m_vw.group(1))
+            watts = float(m_vw.group(2))
+            if volts > 0 and watts > 0:
+                return round(watts / volts, 4)
+        except (TypeError, ValueError):
+            pass
+    m_a = _AMPS_RE.search(label)
+    if m_a:
+        try:
+            amps = float(m_a.group(1))
+            if amps > 0:
+                return round(amps, 4)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _extract_netclass_labels(raw: dict[str, Any]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for key in ("net_classes", "netClasses", "netclass_map"):
+        src = raw.get(key)
+        if not isinstance(src, dict):
+            continue
+        for k, v in src.items():
+            if isinstance(v, list):
+                cls_name = str(k).strip()
+                for net in v:
+                    net_s = str(net).strip()
+                    if net_s and cls_name:
+                        out.setdefault(net_s, []).append(cls_name)
+            elif isinstance(v, str):
+                net_s = str(k).strip()
+                cls_name = v.strip()
+                if net_s and cls_name:
+                    out.setdefault(net_s, []).append(cls_name)
+            elif isinstance(v, dict):
+                cls_name = str(v.get("name") or v.get("class") or v.get("netclass") or k).strip()
+                members = v.get("nets") or v.get("members")
+                if isinstance(members, list):
+                    for net in members:
+                        net_s = str(net).strip()
+                        if net_s and cls_name:
+                            out.setdefault(net_s, []).append(cls_name)
+                else:
+                    net_s = str(k).strip()
+                    if net_s and cls_name:
+                        out.setdefault(net_s, []).append(cls_name)
+    return out
+
+
+def _infer_rail_currents(raw: dict[str, Any], nets: set[str]) -> dict[str, float]:
+    nc_labels = _extract_netclass_labels(raw)
+    all_nets = set(nets) | set(nc_labels.keys())
+    inferred: dict[str, float] = {}
+    for net in sorted(all_nets):
+        upper_net = net.upper()
+        if any(tok in upper_net for tok in _SENSE_NET_TOKENS):
+            continue
+        val: float | None = None
+        for cls_label in nc_labels.get(net, ()):
+            val = _infer_current_from_label(cls_label)
+            if val is not None:
+                break
+        if val is None:
+            val = _infer_current_from_label(net)
+        if val is not None and val > 0:
+            inferred[net] = val
+    return inferred
+
+
 def _build_metadata_coverage(
     field_sources: dict[str, str],
     summary_counts: dict[str, int],
@@ -1505,6 +1598,28 @@ def normalize_pcb_payload(
         if src != "absent":
             result[mkey] = val
 
+    # Infer default rail_currents_a from net_classes/netClasses/netclass_map and net names.
+    seen_nets: set[str] = {
+        str(item.get("net") or "").strip()
+        for item in (*tracks, *vias, *pads, *pours)
+        if str(item.get("net") or "").strip()
+    }
+    inferred_currents = _infer_rail_currents(raw, seen_nets)
+    if inferred_currents:
+        existing_rc = result.get("rail_currents_a")
+        if isinstance(existing_rc, dict) and existing_rc:
+            merged_rc = dict(inferred_currents)
+            merged_rc.update(existing_rc)
+            result["rail_currents_a"] = merged_rc
+        else:
+            result["rail_currents_a"] = inferred_currents
+            field_sources["rail_currents_a"] = "inferred"
+
+    resolved_rc = result.get("rail_currents_a") if isinstance(result.get("rail_currents_a"), dict) else {}
+    missing_hp_nets = sorted(
+        n for n in seen_nets if _HIGH_POWER_NET_RE.search(n) and n not in resolved_rc
+    )
+
     if diff_pairs:
         has_raw_dp = bool(raw.get("diffPairs"))
         field_sources["diffPairs"] = "merged" if (has_raw_dp and diff_pairs_manifest_merged) else ("manifest" if diff_pairs_manifest_merged else "raw")
@@ -1531,7 +1646,11 @@ def normalize_pcb_payload(
             if any(k in dp for k in ("interface", "data_rate_gbps", "bus_group", "target_z_ohm"))
         ),
     }
-    result["metadata_coverage"] = _build_metadata_coverage(field_sources, summary_counts)
+    cov = _build_metadata_coverage(field_sources, summary_counts)
+    cov["rail_currents_missing"] = bool(missing_hp_nets)
+    if missing_hp_nets:
+        cov["rail_currents_missing_nets"] = missing_hp_nets
+    result["metadata_coverage"] = cov
     return result
 
 
