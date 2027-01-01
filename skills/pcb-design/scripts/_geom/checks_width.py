@@ -579,3 +579,158 @@ def check_power_trace_ampacity_ipc2152(
                 )
             )
     return findings
+
+
+def check_power_neckdown(
+    segments_by_net: dict[str, list[Segment]],
+    pads_by_net: dict[str, list[Pad]],
+    vias_by_net: dict[str, list[Via]] | None = None,
+    config: CheckConfig = CheckConfig(),
+) -> list[Finding]:
+    """Detect severe power-trunk neck-downs and abnormally thin signal traces.
+
+    Rules:
+      - Non-GND power nets (matched by ``is_power_net``): any connected same-layer
+        run of segments with width ``< min(power_neckdown_abs_min_mm,
+        power_neckdown_ratio * net_max_width)`` and total length
+        ``>= power_neckdown_min_run_mm`` (default 1.5 mm, i.e. beyond a short
+        pad-escape fanout) is reported as ``ERROR``.
+      - Non-GND, non-power signal nets: any connected same-layer run with width
+        ``< signal_min_width_warn_mm`` (default 0.12 mm) and below the board's
+        median signal trace width is reported as ``WARN`` (or ``ERROR`` when
+        width ``< 0.10 mm``).
+    """
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+    net_classes = _manifest_net_classes(config)
+
+    # Compute board-wide median signal trace width (length-weighted median of
+    # segment widths on non-GND, non-power nets).
+    sig_width_lens: list[tuple[float, float]] = []
+    for net, net_segs in segments_by_net.items():
+        if is_gnd_net(net, net_classes.get("gnd")) or is_power_net(
+            net, config.power_net_patterns, net_classes.get("signal")
+        ):
+            continue
+        for s in net_segs:
+            if s.width > 0 and s.length > EPS:
+                sig_width_lens.append((s.width, s.length))
+    median_sig_w: float | None = None
+    if sig_width_lens:
+        sig_width_lens.sort(key=lambda item: item[0])
+        total_len = sum(l for _, l in sig_width_lens)
+        half = total_len * 0.5
+        acc = 0.0
+        for w, l in sig_width_lens:
+            acc += l
+            if acc >= half:
+                median_sig_w = w
+                break
+        if median_sig_w is None:
+            median_sig_w = sig_width_lens[-1][0]
+
+    for net, net_segs in sorted(segments_by_net.items()):
+        valid_segs = [s for s in net_segs if s.width > 0 and s.length > EPS]
+        if not valid_segs:
+            continue
+        if is_gnd_net(net, net_classes.get("gnd")):
+            continue
+
+        is_pwr = is_power_net(net, config.power_net_patterns, net_classes.get("signal"))
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in valid_segs:
+            segs_by_layer[s.layer].append(s)
+
+        if is_pwr:
+            net_max_w = max(s.width for s in valid_segs)
+            thresh_w = min(config.power_neckdown_abs_min_mm, config.power_neckdown_ratio * net_max_w)
+            if thresh_w <= EPS:
+                continue
+            for layer, layer_segs in sorted(segs_by_layer.items()):
+                narrow_segs = [s for s in layer_segs if s.width < thresh_w - EPS]
+                if not narrow_segs:
+                    continue
+                for run in _group_connected_segments(narrow_segs, snap):
+                    run_len = sum(s.length for s in run)
+                    if run_len < config.power_neckdown_min_run_mm - EPS:
+                        continue
+                    min_w = min(s.width for s in run)
+                    avg_w = sum(s.width * s.length for s in run) / max(run_len, EPS)
+                    findings.append(
+                        Finding(
+                            check="power_neckdown",
+                            severity="ERROR",
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"Power neckdown on net {net} layer {layer}: "
+                                f"width {min_w:.3f} mm (< {thresh_w:.3f} mm, net max {net_max_w:.3f} mm) "
+                                f"for {run_len:.2f} mm ({len(run)} segs)"
+                            ),
+                            coords_mm=[
+                                _round_pt(run[0].sx, run[0].sy),
+                                _round_pt(run[-1].ex, run[-1].ey),
+                            ],
+                            details={
+                                "kind": "power_trunk_neckdown",
+                                "net_class": "power",
+                                "net_max_width_mm": round(net_max_w, 4),
+                                "threshold_mm": round(thresh_w, 4),
+                                "min_width_mm": round(min_w, 4),
+                                "avg_width_mm": round(avg_w, 4),
+                                "run_length_mm": round(run_len, 3),
+                                "min_run_threshold_mm": round(config.power_neckdown_min_run_mm, 3),
+                                "segment_count": len(run),
+                                "segment_ids": [s.seg_id for s in run],
+                            },
+                        )
+                    )
+        else:
+            sig_thresh = config.signal_min_width_warn_mm
+            if median_sig_w is not None:
+                sig_thresh = min(sig_thresh, median_sig_w)
+            for layer, layer_segs in sorted(segs_by_layer.items()):
+                thin_segs = [s for s in layer_segs if s.width < sig_thresh - EPS]
+                if not thin_segs:
+                    continue
+                for run in _group_connected_segments(thin_segs, snap):
+                    run_len = sum(s.length for s in run)
+                    min_w = min(s.width for s in run)
+                    sev = "ERROR" if min_w < 0.10 - EPS else "WARN"
+                    med_str = f", board median {median_sig_w:.3f} mm" if median_sig_w is not None else ""
+                    findings.append(
+                        Finding(
+                            check="power_neckdown",
+                            severity=sev,
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"Abnormally thin signal trace on net {net} layer {layer}: "
+                                f"width {min_w:.4f} mm (< {config.signal_min_width_warn_mm:.3f} mm{med_str}) "
+                                f"for {run_len:.2f} mm ({len(run)} segs)"
+                            ),
+                            coords_mm=[
+                                _round_pt(run[0].sx, run[0].sy),
+                                _round_pt(run[-1].ex, run[-1].ey),
+                            ],
+                            details={
+                                "kind": "thin_signal_trace",
+                                "net_class": "signal",
+                                "threshold_mm": round(config.signal_min_width_warn_mm, 4),
+                                "median_signal_width_mm": round(median_sig_w, 4) if median_sig_w is not None else None,
+                                "min_width_mm": round(min_w, 4),
+                                "run_length_mm": round(run_len, 3),
+                                "segment_count": len(run),
+                                "segment_ids": [s.seg_id for s in run],
+                            },
+                        )
+                    )
+
+    findings.sort(
+        key=lambda f: (
+            {"ERROR": 0, "WARN": 1, "INFO": 2}.get(f.severity, 3),
+            -float(f.details.get("run_length_mm", 0.0)),
+            f.net,
+        )
+    )
+    return findings

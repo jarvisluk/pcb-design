@@ -58,6 +58,7 @@ ALL_CHECKS = (
     "thermal_via_array_density",
     "power_via_ampacity_count",
     "power_trace_ampacity_ipc2152",
+    "power_neckdown",
     "trace_to_board_edge_and_slot_clearance",
     "pad_entry_thermal_symmetry",
     "agnd_pgnd_single_point_tie",
@@ -75,6 +76,7 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "same_net_trace_in_pour",
         "power_via_ampacity_count",
         "power_trace_ampacity_ipc2152",
+        "power_neckdown",
         "agnd_pgnd_single_point_tie",
     ),
     "overlap": ("same_net_overlap", "cross_layer_same_net_overlap", "same_net_trace_in_pour"),
@@ -120,6 +122,7 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "bga_vip_without_pofv_and_microvia",
         "qfn_thermal_via_pitch_and_tenting",
         "thermal_via_array_density",
+        "power_neckdown",
         "trace_to_board_edge_and_slot_clearance",
         "pad_entry_thermal_symmetry",
     ),
@@ -146,6 +149,7 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "bad_angle",
         "narrow_serpentine",
         "trace_width_uniformity",
+        "power_neckdown",
         "micro_segment_staircase",
         "staircase_routing",
         "same_net_overlap",
@@ -468,6 +472,10 @@ class CheckConfig:
     serpentine_parallel_deg: float = 15.0
     neckdown_max_len_mm: float = 1.5
     power_neckdown_max_len_mm: float = 0.8
+    power_neckdown_abs_min_mm: float = 0.25
+    power_neckdown_ratio: float = 0.5
+    power_neckdown_min_run_mm: float = 1.5
+    signal_min_width_warn_mm: float = 0.12
     via_neckdown_max_len_mm: float = 1.5
     power_via_neckdown_max_len_mm: float = 0.0
     hs_via_neckdown_max_len_mm: float = 0.0

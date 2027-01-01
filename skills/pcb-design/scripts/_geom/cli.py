@@ -71,6 +71,7 @@ from .checks_via_special import (
 )
 from .checks_width import (
     check_power_trace_ampacity_ipc2152,
+    check_power_neckdown,
     check_trace_width_uniformity,
 )
 from .models import ALL_CHECKS, CHECK_GROUPS, CheckConfig, FAB_PRESETS, Finding, MIL_TO_MM, Pad, Segment, Via
@@ -150,6 +151,15 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
         )
     if "narrow_serpentine" in enabled:
         findings.extend(check_narrow_serpentine(segments_by_net, pads_by_net, diff_net_set, cfg))
+    if "power_neckdown" in enabled:
+        findings.extend(
+            check_power_neckdown(
+                segments_by_net,
+                pads_by_net,
+                vias_by_net=vias_by_net,
+                config=cfg,
+            )
+        )
     if "trace_width_uniformity" in enabled:
         findings.extend(
             check_trace_width_uniformity(

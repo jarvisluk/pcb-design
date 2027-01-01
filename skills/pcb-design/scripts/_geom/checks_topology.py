@@ -942,7 +942,7 @@ def check_bad_angles(
                         a1 = math.atan2(u1y, u1x)
                         a2 = math.atan2(u2y, u2x)
                         diff = math.degrees((a2 - a1) % (2.0 * math.pi))
-                        if diff < 90.0 - tol and diff > 1.0:
+                        if diff < 90.0 - tol and diff >= 0.0:
                             # Exempt <= 0.8 mm pad/via teardrops at T/X junctions
                             min_leg = min(s1.length, s2.length)
                             if (
@@ -1123,7 +1123,11 @@ def check_bad_angles(
                 dot_ac = max(-1.0, min(1.0, (d1x * d3x + d1y * d3y) / (l1 * l3)))
                 turn_deg = math.degrees(math.acos(dot_ac))
                 if turn_deg >= 135.0 - tol:
-                    sev_fb = "ERROR" if (is_critical or config.strict_angles) else "WARN"
+                    sev_fb = (
+                        "ERROR"
+                        if (is_critical or config.strict_angles or turn_deg >= 165.0 - tol)
+                        else "WARN"
+                    )
                     vertex_flagged_seg_ids.update((sa.seg_id, s_mid.seg_id, sc.seg_id))
                     findings.append(
                         Finding(
@@ -2292,30 +2296,65 @@ def check_dangling_trace_stub(
                 if len(adj[tip_nid]) != 1:
                     continue
                 tip_anchor = anchors[tip_nid]
-                if tip_anchor == "track_body_marginal":
+                tip_is_marginal = tip_anchor == "track_body_marginal"
+                if tip_is_marginal:
                     tx_m, ty_m = nodes[tip_nid]
                     _, first_eid_m, first_seg_m, first_orig_m = adj[tip_nid][0]
-                    visited_eids.add(first_eid_m)
-                    findings.append(
-                        Finding(
-                            check="dangling_trace_stub",
-                            severity="WARN",
-                            net=net,
-                            layer=layer,
-                            message=(
-                                f"Trace endpoint on net {net} layer {layer} at ({tx_m:.2f}, {ty_m:.2f}) mm "
-                                f"grazes same-net track body (marginal copper overlap / centerline offset)"
-                            ),
-                            coords_mm=[_round_pt(tx_m, ty_m)],
-                            details={
-                                "kind": "marginal_track_body_overlap",
-                                "tip_mm": _round_pt(tx_m, ty_m),
-                                "segment_width_mm": round(first_seg_m.width, 4),
-                                "segment_ids": [first_orig_m],
-                            },
-                        )
+                    # Peek along the dead-end chain first; if this is a real stub
+                    # (length >= error threshold), fall through and report it as ERROR
+                    # instead of swallowing it as a marginal-overlap WARN.
+                    peek_cur = tip_nid
+                    peek_prev = -1
+                    peek_len = 0.0
+                    peek_seen: set[int] = set()
+                    peek_stopped_at = "floating"
+                    while True:
+                        peek_next = None
+                        for pnxt, peid, pseg, _ in adj[peek_cur]:
+                            if peid == peek_prev:
+                                continue
+                            peek_next = (pnxt, peid, pseg)
+                            break
+                        if peek_next is None or peek_next[1] in peek_seen:
+                            break
+                        pnxt, peid, pseg = peek_next
+                        peek_seen.add(peid)
+                        peek_len += pseg.length
+                        if anchors[pnxt] is not None:
+                            peek_stopped_at = f"anchor_{anchors[pnxt]}"
+                            break
+                        if len(adj[pnxt]) != 2:
+                            peek_stopped_at = "junction" if len(adj[pnxt]) >= 3 else "floating"
+                            break
+                        peek_cur = pnxt
+                        peek_prev = peid
+                    err_thr = (
+                        config.dangling_stub_hs_error_mm
+                        if is_crit
+                        else config.dangling_stub_normal_error_mm
                     )
-                    continue
+                    if peek_stopped_at == "anchor_pad" or peek_len < err_thr:
+                        visited_eids.add(first_eid_m)
+                        findings.append(
+                            Finding(
+                                check="dangling_trace_stub",
+                                severity="WARN",
+                                net=net,
+                                layer=layer,
+                                message=(
+                                    f"Trace endpoint on net {net} layer {layer} at ({tx_m:.2f}, {ty_m:.2f}) mm "
+                                    f"grazes same-net track body (marginal copper overlap / centerline offset)"
+                                ),
+                                coords_mm=[_round_pt(tx_m, ty_m)],
+                                details={
+                                    "kind": "marginal_track_body_overlap",
+                                    "tip_mm": _round_pt(tx_m, ty_m),
+                                    "segment_width_mm": round(first_seg_m.width, 4),
+                                    "segment_ids": [first_orig_m],
+                                },
+                            )
+                        )
+                        continue
                 tip_in_pour_halo = False
                 tip_is_pour = tip_anchor == "pour"
                 if tip_is_pour:
@@ -2330,7 +2369,7 @@ def check_dangling_trace_stub(
                         if _circle_to_pad_edge_dist(tx_c, ty_c, 0.0, p) <= 0.6:
                             tip_in_pour_halo = True
                             break
-                if tip_anchor is not None and not tip_is_pour:
+                if tip_anchor is not None and not tip_is_pour and not tip_is_marginal:
                     continue
                 _, first_eid, _, _ = adj[tip_nid][0]
                 if first_eid in visited_eids:
