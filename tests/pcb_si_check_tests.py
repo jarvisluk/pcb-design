@@ -416,6 +416,158 @@ class PcbSiCheckTests(unittest.TestCase):
         self.assertEqual(r["summary"]["by_check"]["fiber_weave_skew_risk"]["WARN"], 1)
         self.assertGreaterEqual(r["findings"][0]["details"]["per_leg_ortho_mm"], 50.0)
 
+    # ------------------------------------------------------------------
+    # 13. Diff-pair coupling & via symmetry
+    # ------------------------------------------------------------------
+    def test_diff_pair_coupling_pass_tightly_coupled(self):
+        board = {
+            "units": "mm",
+            "diffPairs": [{"name": "USB3_TX", "pos": "USB3_TX_P", "neg": "USB3_TX_N"}],
+            "pads": [
+                {"id": "pp1", "net": "USB3_TX_P", "layer": "Top", "x": 0, "y": 0, "w": 0.3, "h": 0.3},
+                {"id": "pn1", "net": "USB3_TX_N", "layer": "Top", "x": 0, "y": 0.35, "w": 0.3, "h": 0.3},
+                {"id": "pp2", "net": "USB3_TX_P", "layer": "Top", "x": 15, "y": 0, "w": 0.3, "h": 0.3},
+                {"id": "pn2", "net": "USB3_TX_N", "layer": "Top", "x": 15, "y": 0.35, "w": 0.3, "h": 0.3},
+            ],
+            "tracks": [
+                {"id": "p1", "net": "USB3_TX_P", "layer": "Top", "sx": 0, "sy": 0, "ex": 15, "ey": 0, "w": 0.15},
+                {"id": "n1", "net": "USB3_TX_N", "layer": "Top", "sx": 0, "sy": 0.35, "ex": 15, "ey": 0.35, "w": 0.15},
+            ],
+            "vias": [
+                {"id": "vp", "net": "USB3_TX_P", "x": 7.0, "y": 0.0, "d": 0.45, "hole": 0.25},
+                {"id": "vn", "net": "USB3_TX_N", "x": 7.0, "y": 0.35, "d": 0.45, "hole": 0.25},
+            ],
+        }
+        r = si.run_audit(
+            board,
+            si.SIConfig(enabled_checks=("diff_pair_uncoupled", "diff_pair_coupling_loose", "diff_pair_via_asymmetry")),
+        )
+        self.assertEqual(r["summary"]["totals"]["ERROR"], 0)
+        self.assertEqual(r["summary"]["totals"]["WARN"], 0)
+
+    def test_diff_pair_coupling_error_diverged_and_layer_mismatch(self):
+        board = {
+            "units": "mm",
+            "diffPairs": [{"name": "USB3_RX", "pos": "USB3_RX_P", "neg": "USB3_RX_N"}],
+            "tracks": [
+                {"id": "p1", "net": "USB3_RX_P", "layer": "Top", "sx": 0, "sy": 0, "ex": 10, "ey": 0, "w": 0.15},
+                {"id": "n1", "net": "USB3_RX_N", "layer": "Top", "sx": 0, "sy": 3.0, "ex": 10, "ey": 3.0, "w": 0.15},
+            ],
+        }
+        r = si.run_audit(
+            board,
+            si.SIConfig(enabled_checks=("diff_pair_uncoupled", "diff_pair_coupling_loose")),
+        )
+        self.assertEqual(r["summary"]["by_check"]["diff_pair_uncoupled"]["ERROR"], 1)
+        det = r["findings"][0]["details"]
+        self.assertEqual(det["coupled_ratio"], 0.0)
+        self.assertAlmostEqual(det["body_max_sep_mm"], 3.0, places=2)
+        self.assertGreater(det["uncoupled_len_mm"], 9.0)
+
+        # Same XY but different layer -> layer_mismatch_len_mm > 0 and ERROR
+        board_lm = {
+            "units": "mm",
+            "diffPairs": [{"name": "USB3_LM", "pos": "USB3_LM_P", "neg": "USB3_LM_N"}],
+            "tracks": [
+                {"id": "p1", "net": "USB3_LM_P", "layer": "Top", "sx": 0, "sy": 0, "ex": 10, "ey": 0, "w": 0.15},
+                {"id": "n1", "net": "USB3_LM_N", "layer": "Bottom", "sx": 0, "sy": 0.35, "ex": 10, "ey": 0.35, "w": 0.15},
+            ],
+        }
+        r_lm = si.run_audit(
+            board_lm,
+            si.SIConfig(enabled_checks=("diff_pair_uncoupled", "diff_pair_coupling_loose")),
+        )
+        self.assertEqual(r_lm["summary"]["by_check"]["diff_pair_uncoupled"]["ERROR"], 1)
+        self.assertGreater(r_lm["findings"][0]["details"]["layer_mismatch_len_mm"], 9.0)
+
+    def test_diff_pair_coupling_warn_loose(self):
+        # Center-to-center sep = 0.95 mm (> 0.85 WARN, <= 1.50 ERROR), length 10 mm
+        # Wait: coupled_ratio with default sep 0.75 would be 0.0 -> ERROR!
+        # To test WARN specifically: coupled for 8.0 mm at 0.35 mm, slight bump to 1.0 mm for 2.0 mm.
+        # coupled_ratio = 8/10 = 0.80 (< 0.85 WARN, >= 0.70), body_max_sep = 1.0 (> 0.85, <= 1.50), uncoupled_len = 2.0 (<= 4.0)
+        board = {
+            "units": "mm",
+            "diffPairs": [{"name": "USB2_A", "pos": "USB2_A_P", "neg": "USB2_A_N"}],
+            "tracks": [
+                {"id": "p1", "net": "USB2_A_P", "layer": "Top", "sx": 0, "sy": 0, "ex": 10, "ey": 0, "w": 0.15},
+                {"id": "n1", "net": "USB2_A_N", "layer": "Top", "sx": 0, "sy": 0.35, "ex": 4, "ey": 0.35, "w": 0.15},
+                {"id": "n2", "net": "USB2_A_N", "layer": "Top", "sx": 4, "sy": 1.0, "ex": 6, "ey": 1.0, "w": 0.15},
+                {"id": "n3", "net": "USB2_A_N", "layer": "Top", "sx": 6, "sy": 0.35, "ex": 10, "ey": 0.35, "w": 0.15},
+            ],
+        }
+        r = si.run_audit(
+            board,
+            si.SIConfig(enabled_checks=("diff_pair_uncoupled", "diff_pair_coupling_loose")),
+        )
+        self.assertEqual(r["summary"]["by_check"]["diff_pair_uncoupled"]["ERROR"], 0)
+        self.assertEqual(r["summary"]["by_check"]["diff_pair_coupling_loose"]["WARN"], 1)
+
+    def test_diff_pair_via_asymmetry_count_and_distance(self):
+        # Unequal via count -> ERROR
+        board_cnt = {
+            "units": "mm",
+            "diffPairs": [{"name": "DP_V1", "pos": "DP_V1_P", "neg": "DP_V1_N"}],
+            "tracks": [
+                {"id": "p1", "net": "DP_V1_P", "layer": "Top", "sx": 0, "sy": 0, "ex": 10, "ey": 0, "w": 0.15},
+                {"id": "n1", "net": "DP_V1_N", "layer": "Top", "sx": 0, "sy": 0.35, "ex": 10, "ey": 0.35, "w": 0.15},
+            ],
+            "vias": [
+                {"id": "vp1", "net": "DP_V1_P", "x": 5.0, "y": 0.0, "d": 0.45, "hole": 0.25},
+                {"id": "vp2", "net": "DP_V1_P", "x": 8.0, "y": 0.0, "d": 0.45, "hole": 0.25},
+                {"id": "vn1", "net": "DP_V1_N", "x": 5.0, "y": 0.35, "d": 0.45, "hole": 0.25},
+            ],
+        }
+        r_cnt = si.run_audit(board_cnt, si.SIConfig(enabled_checks=("diff_pair_via_asymmetry",)))
+        self.assertEqual(r_cnt["summary"]["by_check"]["diff_pair_via_asymmetry"]["ERROR"], 1)
+
+        # Equal via count, distance 1.5 mm (1.0..2.0) -> WARN
+        board_warn = dict(board_cnt)
+        board_warn["vias"] = [
+            {"id": "vp1", "net": "DP_V1_P", "x": 5.0, "y": 0.0, "d": 0.45, "hole": 0.25},
+            {"id": "vn1", "net": "DP_V1_N", "x": 6.5, "y": 0.0, "d": 0.45, "hole": 0.25},
+        ]
+        r_warn = si.run_audit(board_warn, si.SIConfig(enabled_checks=("diff_pair_via_asymmetry",)))
+        self.assertEqual(r_warn["summary"]["by_check"]["diff_pair_via_asymmetry"]["WARN"], 1)
+        self.assertEqual(r_warn["summary"]["by_check"]["diff_pair_via_asymmetry"]["ERROR"], 0)
+
+        # Equal via count, distance 2.5 mm (> 2.0) -> ERROR
+        board_err = dict(board_cnt)
+        board_err["vias"] = [
+            {"id": "vp1", "net": "DP_V1_P", "x": 5.0, "y": 0.0, "d": 0.45, "hole": 0.25},
+            {"id": "vn1", "net": "DP_V1_N", "x": 7.5, "y": 0.0, "d": 0.45, "hole": 0.25},
+        ]
+        r_err = si.run_audit(board_err, si.SIConfig(enabled_checks=("diff_pair_via_asymmetry",)))
+        self.assertEqual(r_err["summary"]["by_check"]["diff_pair_via_asymmetry"]["ERROR"], 1)
+
+    def test_diff_pair_short_direct_connect_no_false_positive(self):
+        # Length = 2.0 mm (< 3.0 mm threshold) even if separated -> PASS
+        board = {
+            "units": "mm",
+            "diffPairs": [{"name": "SHORT_DP", "pos": "SHORT_P", "neg": "SHORT_N"}],
+            "tracks": [
+                {"id": "p1", "net": "SHORT_P", "layer": "Top", "sx": 0, "sy": 0, "ex": 2.0, "ey": 0, "w": 0.15},
+                {"id": "n1", "net": "SHORT_N", "layer": "Top", "sx": 0, "sy": 2.0, "ex": 2.0, "ey": 2.0, "w": 0.15},
+            ],
+        }
+        r = si.run_audit(
+            board,
+            si.SIConfig(enabled_checks=("diff_pair_uncoupled", "diff_pair_coupling_loose", "diff_pair_via_asymmetry")),
+        )
+        self.assertEqual(r["summary"]["totals"]["ERROR"], 0)
+        self.assertEqual(r["summary"]["totals"]["WARN"], 0)
+
+    def test_diff_pair_accepts_short_p_n_keys(self):
+        board = {
+            "units": "mm",
+            "diffPairs": [{"name": "USB_SHORTKEY", "p": "USB_P", "n": "USB_N"}],
+            "tracks": [
+                {"id": "p1", "net": "USB_P", "layer": "Top", "sx": 0, "sy": 0, "ex": 10, "ey": 0, "w": 0.15},
+                {"id": "n1", "net": "USB_N", "layer": "Top", "sx": 0, "sy": 3.0, "ex": 10, "ey": 3.0, "w": 0.15},
+            ],
+        }
+        r = si.run_audit(board, si.SIConfig(enabled_checks=("diff_pair_uncoupled",)))
+        self.assertEqual(r["summary"]["by_check"]["diff_pair_uncoupled"]["ERROR"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
