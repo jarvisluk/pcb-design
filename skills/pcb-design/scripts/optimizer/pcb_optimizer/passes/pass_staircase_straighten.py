@@ -67,8 +67,8 @@ def _extract_oriented_polylines(
     net_pads: List[Pad],
     net_vias: List[Via],
 ) -> List[Tuple[List[Tuple[float, float]], List[Track]]]:
-    """Return list of (points, ordered_tracks) for degree-2 chains >= 3 segments."""
-    if len(segs) < 3:
+    """Return list of (points, ordered_tracks) for degree-2 chains >= 2 segments."""
+    if len(segs) < 2:
         return []
     seg_clusters, cluster_eps, cluster_pos = _cluster_endpoints(segs, ENDPOINT_SNAP_TOL)
 
@@ -83,14 +83,22 @@ def _extract_oriented_polylines(
             return False
         s0, s1 = eps[0][0], eps[1][0]
         exclude = {s0, s1}
-        # Exclude immediate 2-hop chain neighbors (degree-2 at the far end of s0/s1)
-        # so consecutive 0.10 mm micro-staircase segments do not falsely trigger T-junction detection.
+        # Exclude immediate chain neighbors (up to 3 hops through degree-2 vertices)
+        # so consecutive 0.10-0.25 mm micro-staircase/corner segments do not falsely
+        # trigger T-junction detection against the next segment in the same chain.
         for s_adj in (s0, s1):
-            sc1, sc2 = seg_clusters[s_adj]
-            far_cid = sc2 if sc1 == cid else sc1
-            if len(cluster_eps[far_cid]) == 2:
-                for n_seg, _n_ei in cluster_eps[far_cid]:
-                    exclude.add(n_seg)
+            cur_s = s_adj
+            cur_c = cid
+            for _hop in range(2):
+                sc1, sc2 = seg_clusters[cur_s]
+                far_cid = sc2 if sc1 == cur_c else sc1
+                if len(cluster_eps[far_cid]) != 2:
+                    break
+                f_eps = cluster_eps[far_cid]
+                nxt_s = f_eps[0][0] if f_eps[1][0] == cur_s else f_eps[1][0]
+                exclude.add(nxt_s)
+                cur_c = far_cid
+                cur_s = nxt_s
         w_max = max(segs[s0].width, segs[s1].width)
         if _touches_other_track_interior(
             px, py, w_max, segs, exclude, TRACK_INTERIOR_TOL
@@ -140,7 +148,7 @@ def _extract_oriented_polylines(
         chain_idxs = list(reversed(back_segs)) + [i] + fwd_segs
         for si in chain_idxs:
             visited.add(si)
-        if len(chain_idxs) < 3:
+        if len(chain_idxs) < 2:
             continue
 
         # Orient track endpoints from start_cid -> end_cid
@@ -251,6 +259,20 @@ def _detour_candidates(
     return out
 
 
+def _is_approx_90_corner(
+    p0: Tuple[float, float], p1: Tuple[float, float], p2: Tuple[float, float], tol_deg: float = 10.0
+) -> bool:
+    v1x, v1y = p1[0] - p0[0], p1[1] - p0[1]
+    v2x, v2y = p2[0] - p1[0], p2[1] - p1[1]
+    l1 = math.hypot(v1x, v1y)
+    l2 = math.hypot(v2x, v2y)
+    if l1 < MIN_SEG_LEN or l2 < MIN_SEG_LEN:
+        return False
+    cos_a = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+    ang_deg = math.degrees(math.acos(cos_a))
+    return abs(ang_deg - 90.0) <= tol_deg
+
+
 def _generate_candidates(
     p1: Tuple[float, float],
     p2: Tuple[float, float],
@@ -259,6 +281,7 @@ def _generate_candidates(
     width: float,
     layer: str,
     net: str,
+    mid_pt_for_2seg: Optional[Tuple[float, float]] = None,
 ) -> List[List[Track]]:
     cands: List[List[Track]] = []
     # 1. Single straight octilinear segment
@@ -266,10 +289,16 @@ def _generate_candidates(
         trks = _make_tracks([p1, p2], width, layer, net)
         if trks and len(trks) < span:
             cands.append(trks)
-    # 2. 2-segment octilinear doglegs
+    # 2. 2-segment octilinear doglegs (also allow for a 2-segment ~90° micro-jog to chamfer to 135°)
+    allow_2seg_chamfer = (
+        span == 2
+        and short_count >= 2
+        and mid_pt_for_2seg is not None
+        and _is_approx_90_corner(p1, mid_pt_for_2seg, p2)
+    )
     for path in _dogleg_candidates(p1, p2):
         trks = _make_tracks(path, width, layer, net)
-        if trks and len(trks) < span:
+        if trks and (len(trks) < span or allow_2seg_chamfer):
             cands.append(trks)
     # 3. 3-segment octilinear detours (only when span >= 4 and >= 3 short segments)
     if span >= 4 and short_count >= 3:
@@ -390,7 +419,11 @@ def run_staircase_straighten(
                         span = j - i
                         sub_segs = segs[i:j]
                         w = snap_coord(min(t.width for t in sub_segs))
-                        cands = _generate_candidates(pts[i], pts[j], span, short_count, w, layer, net)
+                        mid_pt = pts[i + 1] if span == 2 else None
+                        cands = _generate_candidates(
+                            pts[i], pts[j], span, short_count, w, layer, net,
+                            mid_pt_for_2seg=mid_pt,
+                        )
                         if not cands:
                             continue
                         exclude_ids = {id(t) for t in sub_segs}

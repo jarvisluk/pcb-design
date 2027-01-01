@@ -197,7 +197,7 @@ def run_width_normalize(
                         break
 
     # ------------------------------------------------------------------
-    # Part B: Safe Narrow-Power Step-Up
+    # Part B: Safe Narrow-Power Step-Up (with descending backoff ladder & propagation)
     # ------------------------------------------------------------------
     if enable_power_stepup:
         net_max_w: Dict[str, float] = defaultdict(float)
@@ -205,43 +205,76 @@ def run_width_normalize(
             if t.width > net_max_w[t.net]:
                 net_max_w[t.net] = t.width
 
-        for (net, layer), segs in sorted(grouped.items()):
-            w_nom = net_max_w.get(net, 0.0)
-            if not (is_power_net(net) or w_nom >= POWER_NOM_THRESH):
-                continue
-            if w_nom < POWER_NOM_THRESH:
-                continue
-            net_pads = pads_by_net.get(net, [])
-            net_vias = vias_by_net.get(net, [])
-            chains = _extract_degree2_chains(segs, layer, net_pads, net_vias)
-            for chain in chains:
-                for i, t in enumerate(chain):
-                    if t.width >= w_nom - POWER_STEP_DIFF_THRESH:
-                        continue
-                    nbr_widths: List[float] = []
-                    if i > 0:
-                        nbr_widths.append(chain[i - 1].width)
-                    if i + 1 < len(chain):
-                        nbr_widths.append(chain[i + 1].width)
-                    # Only step up toward a wider neighbor (or w_nom if neighbor is already w_nom)
-                    cand_w = max(nbr_widths) if nbr_widths else t.width
-                    if cand_w <= t.width + WIDTH_MATCH_TOL:
-                        continue
-                    target_w = snap_coord(min(cand_w, w_nom))
-                    if _touches_fine_pitch_smd(t, net_pads, target_w):
-                        continue
-                    ok, err, _ = txn.try_apply(
-                        modify_widths=[(t, target_w)],
-                        reason=f"power_width_stepup:{net}:{layer}",
-                    )
-                    details.append({
-                        "kind": "power_width_stepup",
-                        "net": net,
-                        "layer": layer,
-                        "new_width": target_w,
-                        "status": "committed" if ok else "rolled_back",
-                        "error": err,
-                    })
+        for _prop_round in range(3):
+            round_changed = False
+            for (net, layer), segs in sorted(grouped.items()):
+                w_nom = net_max_w.get(net, 0.0)
+                if not (is_power_net(net) or w_nom >= POWER_NOM_THRESH):
+                    continue
+                if w_nom < POWER_NOM_THRESH:
+                    continue
+                net_pads = pads_by_net.get(net, [])
+                net_vias = vias_by_net.get(net, [])
+                chains = _extract_degree2_chains(segs, layer, net_pads, net_vias)
+                for chain in chains:
+                    for i, t in enumerate(chain):
+                        if t.width >= w_nom - POWER_STEP_DIFF_THRESH:
+                            continue
+                        nbr_widths: List[float] = []
+                        if i > 0:
+                            nbr_widths.append(chain[i - 1].width)
+                        if i + 1 < len(chain):
+                            nbr_widths.append(chain[i + 1].width)
+                        nbr_w = max(nbr_widths) if nbr_widths else t.width
+                        # Descending backoff ladder: try w_nom, neighbor_w, then standard steps
+                        raw_ladder = [w_nom, nbr_w, 0.40, 0.35, 0.30, 0.25]
+                        candidates = sorted(
+                            {
+                                snap_coord(w)
+                                for w in raw_ladder
+                                if snap_coord(w) > t.width + WIDTH_MATCH_TOL
+                                and snap_coord(w) <= w_nom + 1e-4
+                            },
+                            reverse=True,
+                        )
+                        if not candidates:
+                            continue
+                        committed = False
+                        last_err = None
+                        last_target = candidates[0]
+                        for target_w in candidates:
+                            last_target = target_w
+                            if _touches_fine_pitch_smd(t, net_pads, target_w):
+                                last_err = "fine_pitch_smd"
+                                continue
+                            ok, err, _ = txn.try_apply(
+                                modify_widths=[(t, target_w)],
+                                reason=f"power_width_stepup:{net}:{layer}",
+                            )
+                            if ok:
+                                details.append({
+                                    "kind": "power_width_stepup",
+                                    "net": net,
+                                    "layer": layer,
+                                    "new_width": target_w,
+                                    "status": "committed",
+                                    "error": None,
+                                })
+                                committed = True
+                                round_changed = True
+                                break
+                            last_err = err
+                        if not committed:
+                            details.append({
+                                "kind": "power_width_stepup",
+                                "net": net,
+                                "layer": layer,
+                                "new_width": last_target,
+                                "status": "rolled_back",
+                                "error": last_err,
+                            })
+            if not round_changed:
+                break
 
     res = txn.stats()
     res["patches"] = txn.patches

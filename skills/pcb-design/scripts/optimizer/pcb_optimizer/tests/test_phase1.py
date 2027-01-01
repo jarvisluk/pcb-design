@@ -981,6 +981,54 @@ class TestOptimizationPasses(unittest.TestCase):
         self.assertEqual(count_bad_angle_segments(board.tracks), 0)
         self.assertEqual(count_bad_vertex_angles(board, affected_nets={"DFP1_MUX_TX_P", "DFP1_MUX_TX_N"}), 0)
 
+    def test_vbus_mid_2seg_chamfer_and_power_width_backoff(self) -> None:
+        # Exact VBUS_MID B.Cu corner with Q3_DRAIN obstacle at y=6.2 (0.40 mm below y=5.8)
+        pads = [
+            Pad("J6", "1", 20.2, 5.8, 0.5, 0.5, 0.0, "VBUS_MID", "B.Cu"),
+            Pad("C10", "1", 23.75, 10.2, 0.6, 0.6, 0.0, "VBUS_MID", "B.Cu"),
+        ]
+        tracks = [
+            Track(20.2, 5.8, 23.2, 5.8, 0.20, "B.Cu", "VBUS_MID"),
+            Track(23.2, 5.8, 23.2, 6.0, 0.20, "B.Cu", "VBUS_MID"),
+            Track(23.2, 6.0, 23.4, 6.0, 0.20, "B.Cu", "VBUS_MID"),
+            Track(23.4, 6.0, 23.4, 9.85, 0.35, "B.Cu", "VBUS_MID"),
+            Track(23.4, 9.85, 23.75, 10.2, 0.35, "B.Cu", "VBUS_MID"),
+            # Nominal 0.50 mm power trunk elsewhere on VBUS_MID
+            Track(24.4, 7.8, 24.4, 10.2, 0.50, "B.Cu", "VBUS_MID"),
+            # Nearby Q3_DRAIN obstacle blocking 0.35/0.50 mm along y=5.8
+            Track(19.5, 6.2, 22.05, 6.2, 0.15, "B.Cu", "Q3_DRAIN"),
+            Track(22.05, 6.2, 22.6723, 6.8223, 0.15, "B.Cu", "Q3_DRAIN"),
+        ]
+        vias = [
+            Via(22.6723, 6.8223, 0.40, 0.20, "Q3_DRAIN", ["F.Cu", "B.Cu"]),
+        ]
+        board = BoardModel(tracks=tracks, vias=vias, pads=pads)
+
+        # 1. staircase_straighten collapses the 2-seg 0.20 mm corner into (23.2,5.8)->(23.4,6.0)
+        s_res = run_staircase_straighten(board, min_clearance=0.165)
+        self.assertGreaterEqual(s_res["committed"], 1, s_res)
+        diag = [
+            t for t in board.tracks
+            if t.net == "VBUS_MID" and (
+                (abs(t.x1 - 23.2) < 1e-3 and abs(t.y1 - 5.8) < 1e-3 and abs(t.x2 - 23.4) < 1e-3 and abs(t.y2 - 6.0) < 1e-3)
+                or (abs(t.x2 - 23.2) < 1e-3 and abs(t.y2 - 5.8) < 1e-3 and abs(t.x1 - 23.4) < 1e-3 and abs(t.y1 - 6.0) < 1e-3)
+            )
+        ]
+        self.assertEqual(len(diag), 1, f"Expected collapsed 45-deg diagonal, tracks={board.tracks}")
+        self.assertEqual(count_bad_vertex_angles(board, affected_nets={"VBUS_MID"}), 0)
+
+        # 2. width_normalize uses backoff ladder to widen diagonal >= 0.35 mm and y=5.8 run to 0.30 mm
+        w_res = run_width_normalize(board, min_clearance=0.165, enable_power_stepup=True)
+        self.assertGreaterEqual(w_res["committed"], 1, w_res)
+        self.assertGreaterEqual(diag[0].width, 0.35 - 1e-3)
+        horiz = [
+            t for t in board.tracks
+            if t.net == "VBUS_MID" and abs(t.y1 - 5.8) < 1e-3 and abs(t.y2 - 5.8) < 1e-3
+        ]
+        self.assertEqual(len(horiz), 1)
+        # 0.40 - (0.30/2 + 0.15/2) = 0.175 >= 0.165; 0.35 would be 0.150 < 0.165
+        self.assertAlmostEqual(horiz[0].width, 0.30, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()
