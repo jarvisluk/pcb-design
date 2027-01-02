@@ -28,6 +28,8 @@ _WILDCARD_CHARS = ("*", "?", "[", "]")
 _STATIC_TIER_MAP: dict[str, str] = {
     # --- pcb_geom_check: P0 ---
     "power_trace_ampacity_ipc2152": "p0",
+    "power_neckdown": "p0",
+    "self_crossing": "p0",
     "power_via_ampacity_count": "p0",
     "trace_to_trace_pad_clearance": "p0",
     "drill_to_copper_and_hole_to_hole": "p0",
@@ -60,6 +62,7 @@ _STATIC_TIER_MAP: dict[str, str] = {
     "thermal_via_array_density": "p1",
     "pad_entry_thermal_symmetry": "p1",
     "same_net_overlap": "p1",
+    "cross_layer_same_net_overlap": "p2",
     # --- pcb_geom_check: P2 ---
     "micro_jog_kink": "p2",
     "micro_segment_staircase": "p2",
@@ -76,6 +79,7 @@ _STATIC_TIER_MAP: dict[str, str] = {
     # --- pcb_si_check: P1 ---
     "antipad_slot_crossing": "p1",
     "inter_net_crosstalk_spacing": "p1",
+    "diff_pair_coupling_loose": "p1",
     "inter_layer_broadside_crosstalk": "p1",
     "via_stub_length": "p1",
     "diff_pair_local_skew": "p1",
