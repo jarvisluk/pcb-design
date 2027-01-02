@@ -12,6 +12,7 @@ from .geometry import (
     _circle_to_pad_edge_dist,
     _group_connected_segments,
     _pad_local_coords,
+    _proper_seg_crossing,
     _pt_in_same_net_pour,
     _pt_near_any_via,
     _pt_near_pad,
@@ -19,6 +20,7 @@ from .geometry import (
     _round_pt,
     _run_terminal_endpoints,
     _seg_to_seg_dist,
+    _segs_share_endpoint,
     _split_t_junctions,
     _weighted_median_width,
 )
@@ -940,7 +942,7 @@ def check_bad_angles(
                         a1 = math.atan2(u1y, u1x)
                         a2 = math.atan2(u2y, u2x)
                         diff = math.degrees((a2 - a1) % (2.0 * math.pi))
-                        if diff < 90.0 - tol and diff > 1.0:
+                        if diff < 90.0 - tol and diff >= 0.0:
                             # Exempt <= 0.8 mm pad/via teardrops at T/X junctions
                             min_leg = min(s1.length, s2.length)
                             if (
@@ -1031,9 +1033,8 @@ def check_bad_angles(
                             dy_l = oly - ly
                             ang_mod90 = abs(math.degrees(math.atan2(dy_l, dx_l))) % 90.0
                             axis_dev = min(ang_mod90, 90.0 - ang_mod90)
-                            if 30.0 <= axis_dev <= 60.0:
+                            if axis_dev > 2.0:
                                 seen_pad_exits.add(key)
-                                vertex_flagged_seg_ids.add(s.seg_id)
                                 pad_label = f"{p.comp}.{p.num}" if (p.comp and p.num) else p.pad_id
                                 min_pitch: float | None = None
                                 if p.comp:
@@ -1050,6 +1051,11 @@ def check_bad_angles(
                                     sev = "WARN"
                                 else:
                                     sev = "INFO"
+                                # Only suppress standalone non_45_segment when this finding is already ERROR
+                                # or lies in the 45-degree band (30-60 deg) so non-fine-pitch arbitrary angles
+                                # are never silently downgraded from non_45_segment ERROR to pad_oblique_exit INFO.
+                                if 30.0 <= axis_dev <= 60.0 or sev == "ERROR":
+                                    vertex_flagged_seg_ids.add(s.seg_id)
                                 details_ob: dict[str, Any] = {
                                     "angle_deg": round(axis_dev, 2),
                                     "kind": "pad_oblique_exit",
@@ -1117,7 +1123,11 @@ def check_bad_angles(
                 dot_ac = max(-1.0, min(1.0, (d1x * d3x + d1y * d3y) / (l1 * l3)))
                 turn_deg = math.degrees(math.acos(dot_ac))
                 if turn_deg >= 135.0 - tol:
-                    sev_fb = "ERROR" if (is_critical or config.strict_angles) else "WARN"
+                    sev_fb = (
+                        "ERROR"
+                        if (is_critical or config.strict_angles or turn_deg >= 165.0 - tol)
+                        else "WARN"
+                    )
                     vertex_flagged_seg_ids.update((sa.seg_id, s_mid.seg_id, sc.seg_id))
                     findings.append(
                         Finding(
@@ -1516,14 +1526,8 @@ def check_micro_segment_staircase(
             micros: list[Segment] = []
             for s in layer_segs:
                 thresh = _seg_thresh(s)
-                if s.length >= thresh:
-                    continue
-                mx, my = 0.5 * (s.sx + s.ex), 0.5 * (s.sy + s.ey)
-                if _pt_near_pad(mx, my, layer, net_pads, config.pad_fanout_mm):
-                    continue
-                if _pt_near_any_via(mx, my, net_vias, config.pad_fanout_mm * 0.5):
-                    continue
-                micros.append(s)
+                if s.length <= thresh + 1e-6:
+                    micros.append(s)
 
             if len(micros) < min_run:
                 continue
@@ -1531,12 +1535,18 @@ def check_micro_segment_staircase(
             for group in _group_connected_segments(micros, snap):
                 if len(group) < min_run:
                     continue
+                if len(group) <= 2 and all(
+                    _pt_near_pad(0.5 * (s.sx + s.ex), 0.5 * (s.sy + s.ey), layer, net_pads, 0.35)
+                    or _pt_near_any_via(0.5 * (s.sx + s.ex), 0.5 * (s.sy + s.ey), net_vias, 0.25)
+                    for s in group
+                ):
+                    continue
                 if _is_clean_45_bevel_group(
                     group, layer_segs, snap, config.angle_tol_deg, _seg_thresh
                 ):
                     continue
                 total_len = sum(s.length for s in group)
-                sev = "ERROR" if is_critical else "WARN"
+                sev = "ERROR" if (is_critical or len(group) >= 4) else "WARN"
                 findings.append(
                     Finding(
                         check="micro_segment_staircase",
@@ -1573,7 +1583,8 @@ def check_same_net_overlap(
     identical-ID artifacts). Classifies hits into:
       - subsumed_narrow_under_wide (ERROR): narrow trace copper lies fully inside wide trace span
       - collinear_duplicate        (ERROR): near-zero offset, equal width duplicate copper
-      - partial_parallel_overlap   (WARN):  overlapping copper edges side-by-side
+      - partial_parallel_overlap   (ERROR/WARN): overlapping copper edges side-by-side
+        (ERROR when edge_gap < -0.005 mm and overlap > 0.05 mm on non-power/GND nets)
     """
     findings: list[Finding] = []
     cos_limit = math.cos(math.radians(config.overlap_angle_deg))
@@ -1647,7 +1658,9 @@ def check_same_net_overlap(
                         continue
 
                     # Classify overlap defect
+                    edge_gap = center_dist - max_center
                     width_diff = w_wide - w_narrow
+                    is_pwr_or_gnd = is_gnd_net(net) or is_power_net(net, config.power_net_patterns)
                     if width_diff > wtol and (center_dist + 0.5 * w_narrow <= 0.5 * w_wide + EPS):
                         kind = "subsumed_narrow_under_wide"
                         sev = "ERROR"
@@ -1656,7 +1669,10 @@ def check_same_net_overlap(
                         sev = "ERROR"
                     else:
                         kind = "partial_parallel_overlap"
-                        sev = "WARN"
+                        if edge_gap < -0.005 and overlap > 0.05 and not is_pwr_or_gnd:
+                            sev = "ERROR"
+                        else:
+                            sev = "WARN"
 
                     mid_x = 0.5 * (mx + qx)
                     mid_y = 0.5 * (my + qy)
@@ -1669,7 +1685,8 @@ def check_same_net_overlap(
                             message=(
                                 f"Same-net overlap ({kind}) on net {net} layer {layer}: "
                                 f"{si.seg_id} (w={si.width:.3f} mm) & {sj.seg_id} (w={sj.width:.3f} mm), "
-                                f"overlap={overlap:.2f} mm, center_dist={center_dist:.3f} mm"
+                                f"overlap={overlap:.2f} mm, center_dist={center_dist:.3f} mm, "
+                                f"edge_gap={edge_gap:.3f} mm"
                             ),
                             coords_mm=[_round_pt(mid_x, mid_y)],
                             details={
@@ -1680,9 +1697,207 @@ def check_same_net_overlap(
                                 "overlap_mm": round(overlap, 3),
                                 "center_dist_mm": round(center_dist, 4),
                                 "max_center_dist_mm": round(max_center, 4),
+                                "edge_gap_mm": round(edge_gap, 4),
                             },
                         )
                     )
+
+    return findings
+
+
+def check_cross_layer_same_net_overlap(
+    segments_by_net: dict[str, list[Segment]],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Detect same-net traces overlapping or running tightly parallel on different copper layers.
+
+    Skips GND nets (to avoid false positives on ground planes and stitching).
+    For non-GND same-net segment pairs with s1.layer != s2.layer:
+      - Angle difference <= config.overlap_angle_deg (default 5.0 deg)
+      - Axial projection overlap >= 0.30 mm (filters short via fanout stubs)
+      - edge_gap = center_dist - 0.5 * (w1 + w2) <= 0.0 mm -> ERROR (direct overlap)
+      - 0.0 < edge_gap <= 0.15 mm and overlap >= 0.80 mm -> WARN (tight parallel fold-back)
+    """
+    findings: list[Finding] = []
+    cos_limit = math.cos(math.radians(config.overlap_angle_deg))
+    net_classes = _manifest_net_classes(config)
+    gnd_patterns = net_classes.get("gnd")
+    min_overlap_err = 0.30
+    min_overlap_warn = 0.80
+    max_edge_gap_warn = 0.15
+
+    for net, raw_segs in sorted(segments_by_net.items()):
+        if is_gnd_net(net, gnd_patterns):
+            continue
+        segs = [s for s in raw_segs if s.length > 1e-5]
+        n = len(segs)
+        if n < 2:
+            continue
+
+        for i in range(n):
+            si = segs[i]
+            li = si.length
+            for j in range(i + 1, n):
+                sj = segs[j]
+                if si.layer == sj.layer or si.seg_id == sj.seg_id:
+                    continue
+                lj = sj.length
+
+                max_center = 0.5 * (si.width + sj.width)
+                bbox_margin = max_center + max_edge_gap_warn
+                if (
+                    max(si.sx, si.ex) + bbox_margin < min(sj.sx, sj.ex) - EPS
+                    or max(sj.sx, sj.ex) + bbox_margin < min(si.sx, si.ex) - EPS
+                    or max(si.sy, si.ey) + bbox_margin < min(sj.sy, sj.ey) - EPS
+                    or max(sj.sy, sj.ey) + bbox_margin < min(si.sy, si.ey) - EPS
+                ):
+                    continue
+
+                if li >= lj:
+                    s_ref, l_ref, s_oth = si, li, sj
+                else:
+                    s_ref, l_ref, s_oth = sj, lj, si
+
+                urx, ury = s_ref.dx / l_ref, s_ref.dy / l_ref
+                uox, uoy = s_oth.dx / s_oth.length, s_oth.dy / s_oth.length
+                if abs(urx * uox + ury * uoy) < cos_limit:
+                    continue
+
+                p1 = (s_oth.sx - s_ref.sx) * urx + (s_oth.sy - s_ref.sy) * ury
+                p2 = (s_oth.ex - s_ref.sx) * urx + (s_oth.ey - s_ref.sy) * ury
+                ov_lo = max(0.0, min(p1, p2))
+                ov_hi = min(l_ref, max(p1, p2))
+                overlap = ov_hi - ov_lo
+                if overlap < min_overlap_err - EPS:
+                    continue
+
+                t_mid = 0.5 * (ov_lo + ov_hi)
+                mx = s_ref.sx + t_mid * urx
+                my = s_ref.sy + t_mid * ury
+                d2, qx, qy, _ = _pt_to_seg_dist_sq(mx, my, s_oth)
+                center_dist = math.sqrt(d2)
+                edge_gap = center_dist - max_center
+
+                if edge_gap <= EPS:
+                    sev = "ERROR"
+                    kind = "direct_overlap"
+                elif edge_gap <= max_edge_gap_warn + EPS and overlap >= min_overlap_warn - EPS:
+                    sev = "WARN"
+                    kind = "near_parallel"
+                else:
+                    continue
+
+                la, lb = sorted((si.layer, sj.layer))
+                layer_pair = f"{la}/{lb}"
+                mid_x = 0.5 * (mx + qx)
+                mid_y = 0.5 * (my + qy)
+                findings.append(
+                    Finding(
+                        check="cross_layer_same_net_overlap",
+                        severity=sev,
+                        net=net,
+                        layer=layer_pair,
+                        message=(
+                            f"Cross-layer same-net overlap ({kind}) on net {net} layers {layer_pair}: "
+                            f"{si.seg_id} ({si.layer}, w={si.width:.3f} mm) & "
+                            f"{sj.seg_id} ({sj.layer}, w={sj.width:.3f} mm), "
+                            f"overlap={overlap:.2f} mm, center_dist={center_dist:.3f} mm, "
+                            f"edge_gap={edge_gap:.3f} mm"
+                        ),
+                        coords_mm=[_round_pt(mid_x, mid_y)],
+                        details={
+                            "kind": kind,
+                            "layers": [si.layer, sj.layer],
+                            "segment_ids": [si.seg_id, sj.seg_id],
+                            "w1_mm": round(si.width, 4),
+                            "w2_mm": round(sj.width, 4),
+                            "overlap_mm": round(overlap, 3),
+                            "center_dist_mm": round(center_dist, 4),
+                            "edge_gap_mm": round(edge_gap, 4),
+                        },
+                    )
+                )
+
+    return findings
+
+
+def check_self_crossing(
+    segments_by_net: dict[str, list[Segment]],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Flag proper interior-to-interior X-crossings between non-adjacent same-(net, layer) segments."""
+    findings: list[Finding] = []
+    tol = config.snap_tol_mm
+    cell = max(tol * 20.0, 1.0)
+    net_classes = _manifest_net_classes(config)
+
+    for net, raw_segs in sorted(segments_by_net.items()):
+        if len(raw_segs) < 2:
+            continue
+        net_is_gnd = is_gnd_net(net, net_classes.get("gnd"))
+        net_is_pwr = is_power_net(net, config.power_net_patterns, net_classes.get("signal"))
+        net_class = "gnd" if net_is_gnd else ("power" if net_is_pwr else "signal")
+        sev = "WARN" if (net_is_gnd or net_is_pwr) else "ERROR"
+
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in raw_segs:
+            segs_by_layer[s.layer].append(s)
+
+        for layer, layer_segs in sorted(segs_by_layer.items()):
+            if len(layer_segs) < 2:
+                continue
+            grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+            for idx, s in enumerate(layer_segs):
+                x0 = int(math.floor((min(s.sx, s.ex) - tol) / cell))
+                x1 = int(math.floor((max(s.sx, s.ex) + tol) / cell))
+                y0 = int(math.floor((min(s.sy, s.ey) - tol) / cell))
+                y1 = int(math.floor((max(s.sy, s.ey) + tol) / cell))
+                for gx in range(x0, x1 + 1):
+                    for gy in range(y0, y1 + 1):
+                        grid[(gx, gy)].append(idx)
+
+            checked_pairs: set[tuple[int, int]] = set()
+            for idxs in grid.values():
+                if len(idxs) < 2:
+                    continue
+                for pos_a in range(len(idxs)):
+                    i = idxs[pos_a]
+                    for pos_b in range(pos_a + 1, len(idxs)):
+                        j = idxs[pos_b]
+                        if i == j:
+                            continue
+                        pair = (i, j) if i < j else (j, i)
+                        if pair in checked_pairs:
+                            continue
+                        checked_pairs.add(pair)
+                        sa, sb = layer_segs[pair[0]], layer_segs[pair[1]]
+                        if _segs_share_endpoint(sa, sb, tol):
+                            continue
+                        hit = _proper_seg_crossing(sa, sb, eps=0.001)
+                        if hit is None:
+                            continue
+                        t, u, ix, iy = hit
+                        findings.append(
+                            Finding(
+                                check="self_crossing",
+                                severity=sev,
+                                net=net,
+                                layer=layer,
+                                message=(
+                                    f"Self-crossing on {net_class} net {net} layer {layer} "
+                                    f"at ({ix:.3f}, {iy:.3f}) mm: {sa.seg_id} x {sb.seg_id} "
+                                    f"(t={t:.4f}, u={u:.4f})"
+                                ),
+                                coords_mm=[_round_pt(ix, iy)],
+                                details={
+                                    "net_class": net_class,
+                                    "crossing_mm": _round_pt(ix, iy),
+                                    "segment_ids": [sa.seg_id, sb.seg_id],
+                                    "t": round(t, 4),
+                                    "u": round(u, 4),
+                                },
+                            )
+                        )
 
     return findings
 
@@ -2081,30 +2296,65 @@ def check_dangling_trace_stub(
                 if len(adj[tip_nid]) != 1:
                     continue
                 tip_anchor = anchors[tip_nid]
-                if tip_anchor == "track_body_marginal":
+                tip_is_marginal = tip_anchor == "track_body_marginal"
+                if tip_is_marginal:
                     tx_m, ty_m = nodes[tip_nid]
                     _, first_eid_m, first_seg_m, first_orig_m = adj[tip_nid][0]
-                    visited_eids.add(first_eid_m)
-                    findings.append(
-                        Finding(
-                            check="dangling_trace_stub",
-                            severity="WARN",
-                            net=net,
-                            layer=layer,
-                            message=(
-                                f"Trace endpoint on net {net} layer {layer} at ({tx_m:.2f}, {ty_m:.2f}) mm "
-                                f"grazes same-net track body (marginal copper overlap / centerline offset)"
-                            ),
-                            coords_mm=[_round_pt(tx_m, ty_m)],
-                            details={
-                                "kind": "marginal_track_body_overlap",
-                                "tip_mm": _round_pt(tx_m, ty_m),
-                                "segment_width_mm": round(first_seg_m.width, 4),
-                                "segment_ids": [first_orig_m],
-                            },
-                        )
+                    # Peek along the dead-end chain first; if this is a real stub
+                    # (length >= error threshold), fall through and report it as ERROR
+                    # instead of swallowing it as a marginal-overlap WARN.
+                    peek_cur = tip_nid
+                    peek_prev = -1
+                    peek_len = 0.0
+                    peek_seen: set[int] = set()
+                    peek_stopped_at = "floating"
+                    while True:
+                        peek_next = None
+                        for pnxt, peid, pseg, _ in adj[peek_cur]:
+                            if peid == peek_prev:
+                                continue
+                            peek_next = (pnxt, peid, pseg)
+                            break
+                        if peek_next is None or peek_next[1] in peek_seen:
+                            break
+                        pnxt, peid, pseg = peek_next
+                        peek_seen.add(peid)
+                        peek_len += pseg.length
+                        if anchors[pnxt] is not None:
+                            peek_stopped_at = f"anchor_{anchors[pnxt]}"
+                            break
+                        if len(adj[pnxt]) != 2:
+                            peek_stopped_at = "junction" if len(adj[pnxt]) >= 3 else "floating"
+                            break
+                        peek_cur = pnxt
+                        peek_prev = peid
+                    err_thr = (
+                        config.dangling_stub_hs_error_mm
+                        if is_crit
+                        else config.dangling_stub_normal_error_mm
                     )
-                    continue
+                    if peek_stopped_at == "anchor_pad" or peek_len < err_thr:
+                        visited_eids.add(first_eid_m)
+                        findings.append(
+                            Finding(
+                                check="dangling_trace_stub",
+                                severity="WARN",
+                                net=net,
+                                layer=layer,
+                                message=(
+                                    f"Trace endpoint on net {net} layer {layer} at ({tx_m:.2f}, {ty_m:.2f}) mm "
+                                    f"grazes same-net track body (marginal copper overlap / centerline offset)"
+                                ),
+                                coords_mm=[_round_pt(tx_m, ty_m)],
+                                details={
+                                    "kind": "marginal_track_body_overlap",
+                                    "tip_mm": _round_pt(tx_m, ty_m),
+                                    "segment_width_mm": round(first_seg_m.width, 4),
+                                    "segment_ids": [first_orig_m],
+                                },
+                            )
+                        )
+                        continue
                 tip_in_pour_halo = False
                 tip_is_pour = tip_anchor == "pour"
                 if tip_is_pour:
@@ -2119,7 +2369,7 @@ def check_dangling_trace_stub(
                         if _circle_to_pad_edge_dist(tx_c, ty_c, 0.0, p) <= 0.6:
                             tip_in_pour_halo = True
                             break
-                if tip_anchor is not None and not tip_is_pour:
+                if tip_anchor is not None and not tip_is_pour and not tip_is_marginal:
                     continue
                 _, first_eid, _, _ = adj[tip_nid][0]
                 if first_eid in visited_eids:
@@ -2985,3 +3235,276 @@ def check_agnd_pgnd_single_point_tie(
             },
         )
     ]
+
+
+def _build_layer_graph(
+    segs: list[Segment],
+    snap: float,
+) -> tuple[list[tuple[float, float]], list[list[tuple[int, Segment, float, float]]]]:
+    """Build same-layer undirected graph clustering endpoints within `snap`.
+
+    Each adjacency entry on node `u` is `(v, seg, dir_x, dir_y)` where `(dir_x, dir_y)`
+    is the unit vector pointing FROM `u` TO `v` along `seg`.
+    """
+    nodes: list[tuple[float, float]] = []
+    adj: list[list[tuple[int, Segment, float, float]]] = []
+    buckets: dict[tuple[int, int], list[int]] = defaultdict(list)
+
+    def get_nid(x: float, y: float) -> int:
+        gx = int(round(x / snap))
+        gy = int(round(y / snap))
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for nid in buckets.get((gx + dx, gy + dy), ()):
+                    nx, ny = nodes[nid]
+                    if math.hypot(nx - x, ny - y) <= snap:
+                        return nid
+        nid = len(nodes)
+        nodes.append((x, y))
+        adj.append([])
+        buckets[(gx, gy)].append(nid)
+        return nid
+
+    for s in segs:
+        if s.length <= 1e-5:
+            continue
+        u = get_nid(s.sx, s.sy)
+        v = get_nid(s.ex, s.ey)
+        if u == v:
+            continue
+        ux = (s.ex - s.sx) / s.length
+        uy = (s.ey - s.sy) / s.length
+        adj[u].append((v, s, ux, uy))
+        adj[v].append((u, s, -ux, -uy))
+
+    return nodes, adj
+
+
+def check_micro_jog_kink(
+    segments_by_net: dict[str, list[Segment]],
+    vias_by_net: dict[str, list[Via]],
+    pads_by_net: dict[str, list[Pad]],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Detect small Z-shaped micro-jog / S-doglegs and 2-segment micro-angle kinks.
+
+    Pass 1 (3-segment Z-dogleg on degree-2 vertex chains):
+      s1 and s3 nearly parallel (angle_diff <= 5.0 deg, same forward direction),
+      len(s2) <= max(0.60, 3.0 * width), and lateral offset
+      d_perp = len(s2) * sin(angle(s1, s2)) in (0.02 mm, 0.45 mm].
+
+    Pass 2 (2-segment micro-angle kink):
+      a short segment (len < 0.35 mm) meets a neighbor at a degree-2 vertex with
+      small deflection (2.0 deg < deflection < 25.0 deg), excluding internal
+      pad-center alignment segments fully inside a single same-net pad bbox.
+    """
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+    net_classes = _manifest_net_classes(config)
+
+    for net, raw_segs in sorted(segments_by_net.items()):
+        if is_gnd_net(net, net_classes.get("gnd")):
+            continue
+        is_critical = is_high_speed_or_rf(net, diff_net_set)
+        sev = "ERROR" if is_critical else "WARN"
+        net_pads = pads_by_net.get(net, [])
+
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in raw_segs:
+            if s.length > 1e-5:
+                segs_by_layer[s.layer].append(s)
+
+        for layer, raw_layer_segs in sorted(segs_by_layer.items()):
+            split_segs = _split_t_junctions(raw_layer_segs, snap)
+            nodes, adj = _build_layer_graph(split_segs, snap)
+
+            # Pass 1: 3-segment Z-shaped micro-jog / S-dogleg (s1, s2, s3)
+            seen_mid_sids: set[str] = set()
+            flagged_mid_sids: set[str] = set()
+            for u, u_inc in enumerate(adj):
+                if len(u_inc) != 2:
+                    continue
+                for v, s2, d2x, d2y in u_inc:
+                    if s2.seg_id in seen_mid_sids:
+                        continue
+                    v_inc = adj[v]
+                    if len(v_inc) != 2:
+                        continue
+                    seen_mid_sids.add(s2.seg_id)
+
+                    other_u = [item for item in u_inc if item[1].seg_id != s2.seg_id]
+                    other_v = [item for item in v_inc if item[1].seg_id != s2.seg_id]
+                    if not other_u or not other_v:
+                        continue
+                    _, s1, o1x, o1y = other_u[0]
+                    _, s3, o3x, o3y = other_v[0]
+                    if s1.seg_id == s3.seg_id:
+                        continue
+
+                    # Forward direction along chain: -> u -> s2 -> v ->
+                    d1x, d1y = -o1x, -o1y
+                    d3x, d3y = o3x, o3y
+                    # Require same forward direction (Z-dogleg, not U-turn / meander)
+                    if d1x * d3x + d1y * d3y <= 0.0:
+                        continue
+
+                    ang_diff_13 = _angle_diff_mod180(
+                        _seg_dir_mod180(s1), _seg_dir_mod180(s3)
+                    )
+                    if ang_diff_13 > 5.0 + EPS:
+                        continue
+
+                    w = s2.width if s2.width > 0 else max(s1.width, s3.width, 0.15)
+                    max_mid_len = max(0.60, 3.0 * w)
+                    if s2.length > max_mid_len + EPS:
+                        continue
+
+                    sin_12 = abs(d1x * d2y - d1y * d2x)
+                    d_perp = s2.length * sin_12
+                    if not (0.02 < d_perp <= 0.45 + EPS):
+                        continue
+
+                    if _seg_inside_pad_rect(s2, layer, net_pads, margin=0.03):
+                        continue
+
+                    flagged_mid_sids.add(s2.seg_id)
+                    ux, uy = nodes[u]
+                    vx, vy = nodes[v]
+                    findings.append(
+                        Finding(
+                            check="micro_jog_kink",
+                            severity=sev,
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"micro_jog_kink (Z-dogleg, mid={s2.length:.3f} mm, "
+                                f"offset={d_perp:.3f} mm, parallel_diff={ang_diff_13:.1f} deg) "
+                                f"on net {net} layer {layer} at ({ux:.2f}, {uy:.2f}) mm"
+                            ),
+                            coords_mm=[_round_pt(ux, uy), _round_pt(vx, vy)],
+                            details={
+                                "kind": "z_micro_jog",
+                                "middle_length_mm": round(s2.length, 4),
+                                "lateral_offset_mm": round(d_perp, 4),
+                                "parallel_diff_deg": round(ang_diff_13, 2),
+                                "max_middle_length_mm": round(max_mid_len, 4),
+                                "is_critical_net": is_critical,
+                                "segment_ids": [s1.seg_id, s2.seg_id, s3.seg_id],
+                            },
+                        )
+                    )
+
+            # Pass 2: 2-segment micro-angle kink (short segment < 0.35 mm, 2..25 deg deflection)
+            for nid, inc in enumerate(adj):
+                if len(inc) != 2:
+                    continue
+                (_, s1, o1x, o1y), (_, s2, o2x, o2y) = inc
+                if s1.seg_id == s2.seg_id:
+                    continue
+                if s1.seg_id in flagged_mid_sids or s2.seg_id in flagged_mid_sids:
+                    continue
+                short_seg = s1 if s1.length <= s2.length else s2
+                if short_seg.length >= 0.35:
+                    continue
+                dot = max(-1.0, min(1.0, o1x * o2x + o1y * o2y))
+                interior_angle = math.degrees(math.acos(dot))
+                deflection = 180.0 - interior_angle
+                if not (2.0 < deflection < 25.0):
+                    continue
+                # Exclude internal pad-center alignment segments fully inside the pad bbox
+                if _seg_inside_pad_rect(short_seg, layer, net_pads, margin=0.03):
+                    continue
+                nx, ny = nodes[nid]
+                findings.append(
+                    Finding(
+                        check="micro_jog_kink",
+                        severity=sev,
+                        net=net,
+                        layer=layer,
+                        message=(
+                            f"micro_jog_kink (micro_angle_kink, deflection={deflection:.1f} deg, "
+                            f"short={short_seg.length:.3f} mm) on net {net} layer {layer} "
+                            f"at ({nx:.2f}, {ny:.2f}) mm"
+                        ),
+                        coords_mm=[_round_pt(nx, ny)],
+                        details={
+                            "kind": "micro_angle_kink",
+                            "deflection_deg": round(deflection, 2),
+                            "interior_angle_deg": round(interior_angle, 2),
+                            "short_length_mm": round(short_seg.length, 4),
+                            "is_critical_net": is_critical,
+                            "segment_ids": [s1.seg_id, s2.seg_id],
+                        },
+                    )
+                )
+
+    return findings
+
+
+def check_highspeed_90deg_bend(
+    segments_by_net: dict[str, list[Segment]],
+    pads_by_net: dict[str, list[Pad]],
+    diff_net_set: set[str],
+    config: CheckConfig,
+) -> list[Finding]:
+    """Detect unchamfered 90-deg bends ([85, 95] deg) at degree-2 vertices on HS/diff-pair nets."""
+    findings: list[Finding] = []
+    snap = config.snap_tol_mm
+    net_classes = _manifest_net_classes(config)
+
+    for net, raw_segs in sorted(segments_by_net.items()):
+        if is_gnd_net(net, net_classes.get("gnd")):
+            continue
+        if not is_high_speed_or_rf(net, diff_net_set):
+            continue
+        net_pads = pads_by_net.get(net, [])
+
+        segs_by_layer: dict[str, list[Segment]] = defaultdict(list)
+        for s in raw_segs:
+            if s.length > 1e-5:
+                segs_by_layer[s.layer].append(s)
+
+        for layer, raw_layer_segs in sorted(segs_by_layer.items()):
+            split_segs = _split_t_junctions(raw_layer_segs, snap)
+            nodes, adj = _build_layer_graph(split_segs, snap)
+            for nid, inc in enumerate(adj):
+                if len(inc) != 2:
+                    continue
+                (_, s1, o1x, o1y), (_, s2, o2x, o2y) = inc
+                if s1.seg_id == s2.seg_id:
+                    continue
+                nx, ny = nodes[nid]
+                in_pad = False
+                for p in net_pads:
+                    if not p.is_through_hole and p.layer != layer:
+                        continue
+                    lx, ly = _pad_local_coords(nx, ny, p)
+                    if abs(lx) <= p.width * 0.5 + 0.03 and abs(ly) <= p.height * 0.5 + 0.03:
+                        in_pad = True
+                        break
+                if in_pad:
+                    continue
+                dot = max(-1.0, min(1.0, o1x * o2x + o1y * o2y))
+                angle = math.degrees(math.acos(dot))
+                if 85.0 <= angle <= 95.0:
+                    findings.append(
+                        Finding(
+                            check="highspeed_90deg_bend",
+                            severity="ERROR",
+                            net=net,
+                            layer=layer,
+                            message=(
+                                f"Unchamfered {angle:.1f} deg bend on high-speed/diff-pair net "
+                                f"{net} layer {layer} at ({nx:.2f}, {ny:.2f}) mm"
+                            ),
+                            coords_mm=[_round_pt(nx, ny)],
+                            details={
+                                "angle_deg": round(angle, 2),
+                                "is_diff_pair": net in diff_net_set,
+                                "segment_ids": [s1.seg_id, s2.seg_id],
+                            },
+                        )
+                    )
+
+    return findings

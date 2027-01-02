@@ -579,7 +579,11 @@ class PcbGeomCheckTests(unittest.TestCase):
         board = {
             "units": "mm",
             "diffPairs": [{"name": "USB", "positiveNet": "USB_DP", "negativeNet": "USB_DM"}],
-            "pads": [_pad("p1", "GPIO_OK", 1, 0, 0)],
+            "pads": [
+                _pad("p1", "GPIO_OK", 1, 0, 0),
+                _pad("pw1", "VBUS_TEST", 1, 20.0, 0.0),
+                _pad("pw2", "VBUS_TEST", 1, 23.0, 0.0),
+            ],
             "tracks": [
                 # Consecutive micro-segments far from pad on ordinary net -> WARN
                 _seg("m1", "GPIO_1", 1, 10.0, 0.0, 10.2, 0.0, 0.15),
@@ -588,15 +592,23 @@ class PcbGeomCheckTests(unittest.TestCase):
                 # Consecutive micro-segments on diff-pair net -> ERROR
                 _seg("d1", "USB_DP", 1, 10.0, 5.0, 10.2, 5.0, 0.15),
                 _seg("d2", "USB_DP", 1, 10.2, 5.0, 10.4, 5.2, 0.15),
-                # Inside pad fanout zone -> EXEMPT
+                # Inside pad fanout zone (2 short escape segments) -> EXEMPT
                 _seg("f1", "GPIO_OK", 1, 0.0, 0.0, 0.2, 0.0, 0.15),
                 _seg("f2", "GPIO_OK", 1, 0.2, 0.0, 0.2, 0.2, 0.15),
+                # 0.4 mm power trace between two pads 3 mm apart with 5 non-collinear segments (0.30-0.42 mm) -> ERROR
+                _seg("v1", "VBUS_TEST", 1, 20.0, 0.0, 20.4, 0.0, 0.4),
+                _seg("v2", "VBUS_TEST", 1, 20.4, 0.0, 20.4, 0.3, 0.4),
+                _seg("v3", "VBUS_TEST", 1, 20.4, 0.3, 20.8, 0.3, 0.4),
+                _seg("v4", "VBUS_TEST", 1, 20.8, 0.3, 21.1, 0.0, 0.4),
+                _seg("v5", "VBUS_TEST", 1, 21.1, 0.0, 21.5, 0.0, 0.4),
             ],
         }
         r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("micro_segment_staircase",)))
         by_net = {f["net"]: f for f in r["findings"]}
         self.assertEqual(by_net["GPIO_1"]["severity"], "WARN")
         self.assertEqual(by_net["USB_DP"]["severity"], "ERROR")
+        self.assertEqual(by_net["VBUS_TEST"]["severity"], "ERROR")
+        self.assertEqual(by_net["VBUS_TEST"]["details"]["segment_count"], 5)
         self.assertNotIn("GPIO_OK", by_net)
 
     # ------------------------------------------------------------------
@@ -695,9 +707,12 @@ class PcbGeomCheckTests(unittest.TestCase):
                 # GND: collinear duplicate equal-width trace -> ERROR (not exempted!)
                 _seg("g_a", "GND", 1, 0, 5, 8, 5, 0.40),
                 _seg("g_b", "GND", 1, 1, 5.01, 7, 5.01, 0.40),
-                # SIG_PART: partial parallel edge overlap (w=0.40, center_dist=0.30 <= 0.40) -> WARN
+                # SIG_PART: partial parallel edge overlap on signal net (edge_gap=-0.10 < -0.005) -> ERROR
                 _seg("s_a", "SIG_PART", 1, 0, 10, 8, 10, 0.40),
                 _seg("s_b", "SIG_PART", 1, 2, 10.30, 8, 10.30, 0.40),
+                # +3V3: partial parallel edge overlap on power net -> WARN
+                _seg("p3_a", "+3V3", 1, 0, 12, 8, 12, 0.40),
+                _seg("p3_b", "+3V3", 1, 2, 12.30, 8, 12.30, 0.40),
                 # SIG_CLEAN: non-overlapping parallel traces (w=0.40, center_dist=0.80 > 0.40) -> clean
                 _seg("c_a", "SIG_CLEAN", 1, 0, 15, 8, 15, 0.40),
                 _seg("c_b", "SIG_CLEAN", 1, 0, 15.80, 8, 15.80, 0.40),
@@ -717,13 +732,17 @@ class PcbGeomCheckTests(unittest.TestCase):
         }
         r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("same_net_overlap",)))
         by_net = {f["net"]: f for f in r["findings"]}
-        self.assertEqual(set(by_net.keys()), {"+5V_SYS", "GND", "SIG_PART"})
+        self.assertEqual(set(by_net.keys()), {"+5V_SYS", "+3V3", "GND", "SIG_PART"})
         self.assertEqual(by_net["+5V_SYS"]["severity"], "ERROR")
         self.assertEqual(by_net["+5V_SYS"]["details"]["kind"], "subsumed_narrow_under_wide")
         self.assertEqual(by_net["GND"]["severity"], "ERROR")
         self.assertEqual(by_net["GND"]["details"]["kind"], "collinear_duplicate")
-        self.assertEqual(by_net["SIG_PART"]["severity"], "WARN")
+        self.assertEqual(by_net["SIG_PART"]["severity"], "ERROR")
         self.assertEqual(by_net["SIG_PART"]["details"]["kind"], "partial_parallel_overlap")
+        self.assertAlmostEqual(by_net["SIG_PART"]["details"]["edge_gap_mm"], -0.10, places=3)
+        self.assertIn("edge_gap=-0.100 mm", by_net["SIG_PART"]["message"])
+        self.assertEqual(by_net["+3V3"]["severity"], "WARN")
+        self.assertEqual(by_net["+3V3"]["details"]["kind"], "partial_parallel_overlap")
 
     def test_power_neckdown_tightened_vs_signal_unchanged(self):
         board = {
@@ -2024,6 +2043,56 @@ class PcbGeomCheckTests(unittest.TestCase):
         self.assertEqual(ob[0]["net"], "SPI_CLK")
         self.assertEqual(ob[0]["severity"], "WARN")
 
+    def test_rect_smd_pad_ref_pin_and_arbitrary_oblique_exit(self):
+        import math
+
+        dx13 = 1.0 * math.cos(math.radians(13.0))
+        dy13 = 1.0 * math.sin(math.radians(13.0))
+        board = {
+            "units": "mm",
+            "pads": [
+                {
+                    "id": "u1_1",
+                    "ref": "U1",
+                    "pin": "1",
+                    "net": "SIG_45",
+                    "layer": "Top",
+                    "x": 10.0,
+                    "y": 10.0,
+                    "w": 0.3,
+                    "h": 0.8,
+                    "shape": "rect",
+                },
+                {
+                    "id": "u1_2",
+                    "ref": "U1",
+                    "pin": "2",
+                    "net": "SIG_13",
+                    "layer": "Top",
+                    "x": 10.5,
+                    "y": 10.0,
+                    "w": 0.3,
+                    "h": 0.8,
+                    "shape": "rect",
+                },
+            ],
+            "tracks": [
+                _seg("ob_45", "SIG_45", "Top", 10.0, 10.0, 11.0, 11.0, 0.15),
+                _seg("ob_13", "SIG_13", "Top", 10.5, 10.0, 10.5 + dx13, 10.0 + dy13, 0.15),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("bad_angle",)))
+        ob = [f for f in r["findings"] if f["details"].get("kind") == "pad_oblique_exit"]
+        self.assertEqual(len(ob), 2)
+        by_net = {f["net"]: f for f in ob}
+        self.assertEqual(by_net["SIG_45"]["severity"], "ERROR")
+        self.assertTrue(by_net["SIG_45"]["details"].get("is_fine_pitch"))
+        self.assertEqual(by_net["SIG_45"]["details"].get("pad_label"), "U1.1")
+        self.assertEqual(by_net["SIG_13"]["severity"], "ERROR")
+        self.assertTrue(by_net["SIG_13"]["details"].get("is_fine_pitch"))
+        self.assertEqual(by_net["SIG_13"]["details"].get("pad_label"), "U1.2")
+        self.assertAlmostEqual(by_net["SIG_13"]["details"].get("angle_deg"), 13.0, delta=0.5)
+
     def test_fanout_angle_jog_does_not_exempt_90_or_hs_rf(self):
         board = {
             "units": "mm",
@@ -2917,6 +2986,56 @@ class PlacementAndMechanicalHardGateTests(unittest.TestCase):
         fs = r["findings"]
         self.assertEqual(len(fs), 1)
         self.assertIn("U1.EP", fs[0]["message"])
+
+    # ------------------------------------------------------------------
+    # Cross-layer same-net overlap / tight parallel fold-back
+    # ------------------------------------------------------------------
+    def test_cross_layer_same_net_overlap_error_warn_and_clean(self):
+        board = {
+            "units": "mm",
+            "tracks": [
+                # +3V3: F.Cu vs B.Cu direct vertical overlap (cdist=0, ov=4.0 mm) -> ERROR
+                _seg("p3_top", "+3V3", "F.Cu", 0, 0, 4, 0, 0.50),
+                _seg("p3_bot", "+3V3", "B.Cu", 0, 0, 4, 0, 0.50),
+                # SIG_ERR: F.Cu vs B.Cu reverse fold-back directly overlapping (ov=0.5 mm >= 0.30 mm) -> ERROR
+                _seg("se_top", "SIG_ERR", "F.Cu", 0, 5, 2, 5, 0.25),
+                _seg("se_bot", "SIG_ERR", "B.Cu", 2, 5, 1.5, 5, 0.25),
+                # SIG_WARN: tight parallel fold-back (w=0.30, cdist=0.40 -> edge_gap=0.10 mm, ov=1.2 mm >= 0.80 mm) -> WARN
+                _seg("sw_top", "SIG_WARN", "F.Cu", 0, 10, 2, 10, 0.30),
+                _seg("sw_bot", "SIG_WARN", "B.Cu", 0.5, 10.40, 1.7, 10.40, 0.30),
+                # GND: cross-layer direct overlap -> MUST be skipped
+                _seg("g_top", "GND", "F.Cu", 0, 15, 5, 15, 0.50),
+                _seg("g_bot", "GND", "B.Cu", 0, 15, 5, 15, 0.50),
+                # SIG_ORTHO: 90 deg orthogonal cross-layer crossing -> MUST NOT be reported
+                _seg("o_top", "SIG_ORTHO", "F.Cu", 0, 20, 4, 20, 0.25),
+                _seg("o_bot", "SIG_ORTHO", "B.Cu", 2, 18, 2, 22, 0.25),
+                # SIG_STUB: short via fanout stub (ov=0.25 mm < 0.30 mm) -> MUST NOT be reported
+                _seg("st_top", "SIG_STUB", "F.Cu", 0, 25, 2, 25, 0.25),
+                _seg("st_bot", "SIG_STUB", "B.Cu", 1.75, 25, 3, 25, 0.25),
+                # SIG_SHORT_WARN: edge_gap=0.10 mm but ov=0.50 mm (< 0.80 mm) -> MUST NOT be reported
+                _seg("shw_top", "SIG_SHORT_WARN", "F.Cu", 0, 30, 2, 30, 0.30),
+                _seg("shw_bot", "SIG_SHORT_WARN", "B.Cu", 0.5, 30.40, 1.0, 30.40, 0.30),
+                # SIG_FAR: edge_gap=0.20 mm (> 0.15 mm) -> MUST NOT be reported
+                _seg("far_top", "SIG_FAR", "F.Cu", 0, 35, 4, 35, 0.30),
+                _seg("far_bot", "SIG_FAR", "B.Cu", 0, 35.50, 4, 35.50, 0.30),
+                # SIG_SAME_LAYER: same layer overlap -> not handled by cross-layer check
+                _seg("sl_a", "SIG_SAME_LAYER", "F.Cu", 0, 40, 4, 40, 0.30),
+                _seg("sl_b", "SIG_SAME_LAYER", "F.Cu", 0, 40, 4, 40, 0.30),
+            ],
+        }
+        r = gc.run_audit(board, gc.CheckConfig(enabled_checks=("cross_layer_same_net_overlap",)))
+        by_net = {f["net"]: f for f in r["findings"]}
+        self.assertEqual(set(by_net.keys()), {"+3V3", "SIG_ERR", "SIG_WARN"})
+        self.assertEqual(r["summary"]["by_check"]["cross_layer_same_net_overlap"], {"ERROR": 2, "WARN": 1, "INFO": 0})
+        self.assertEqual(r["summary"]["totals"], {"ERROR": 2, "WARN": 1, "INFO": 0})
+        self.assertEqual(by_net["+3V3"]["severity"], "ERROR")
+        self.assertEqual(by_net["+3V3"]["details"]["kind"], "direct_overlap")
+        self.assertEqual(by_net["SIG_ERR"]["severity"], "ERROR")
+        self.assertEqual(by_net["SIG_ERR"]["details"]["kind"], "direct_overlap")
+        self.assertAlmostEqual(by_net["SIG_ERR"]["details"]["overlap_mm"], 0.50, places=2)
+        self.assertEqual(by_net["SIG_WARN"]["severity"], "WARN")
+        self.assertEqual(by_net["SIG_WARN"]["details"]["kind"], "near_parallel")
+        self.assertAlmostEqual(by_net["SIG_WARN"]["details"]["edge_gap_mm"], 0.10, places=3)
 
 import math  # noqa: E402
 

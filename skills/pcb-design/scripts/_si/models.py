@@ -679,6 +679,9 @@ ALL_CHECKS: Tuple[str, ...] = (
     "inter_layer_broadside_crosstalk",
     "via_stub_length",
     "diff_pair_local_skew",
+    "diff_pair_uncoupled",
+    "diff_pair_coupling_loose",
+    "diff_pair_via_asymmetry",
     "diff_pair_breakout_and_meander_5w",
     "diff_pair_inter_pair_skew",
     "esd_tvs_path_via_and_stub",
@@ -765,6 +768,19 @@ class SIConfig:
     fiber_weave_min_ratio: float = 0.90
     fiber_weave_ortho_tol_deg: float = 2.0
     fiber_weave_panel_rotation_min_deg: float = 7.0
+
+    # Part 4: Diff-pair coupling & via symmetry
+    diff_pair_sample_step_mm: float = 0.25
+    diff_pair_fanout_excl_mm: float = 1.0
+    diff_pair_min_len_mm: float = 3.0
+    diff_pair_default_sep_mm: float = 0.75
+    diff_pair_coupled_ratio_error: float = 0.70
+    diff_pair_coupled_ratio_warn: float = 0.85
+    diff_pair_body_max_sep_error_mm: float = 1.50
+    diff_pair_body_max_sep_warn_mm: float = 0.85
+    diff_pair_uncoupled_len_error_mm: float = 4.0
+    diff_pair_via_dist_warn_mm: float = 1.0
+    diff_pair_via_dist_error_mm: float = 2.0
 
     # General
     report_info: bool = False

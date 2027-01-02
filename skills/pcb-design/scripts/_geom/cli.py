@@ -42,12 +42,16 @@ from .checks_topology import (
     check_agnd_pgnd_single_point_tie,
     check_bad_angles,
     check_closed_loops,
+    check_cross_layer_same_net_overlap,
     check_dangling_trace_stub,
+    check_highspeed_90deg_bend,
+    check_micro_jog_kink,
     check_micro_segment_staircase,
     check_narrow_serpentine,
     check_pad_entry_thermal_symmetry,
     check_same_net_overlap,
     check_same_net_trace_in_pour,
+    check_self_crossing,
     check_staircase_routing,
 )
 from .checks_via_special import (
@@ -69,6 +73,7 @@ from .checks_via_special import (
 )
 from .checks_width import (
     check_power_trace_ampacity_ipc2152,
+    check_power_neckdown,
     check_trace_width_uniformity,
 )
 from .models import ALL_CHECKS, CHECK_GROUPS, CheckConfig, FAB_PRESETS, Finding, MIL_TO_MM, Pad, Segment, Via
@@ -148,6 +153,15 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
         )
     if "narrow_serpentine" in enabled:
         findings.extend(check_narrow_serpentine(segments_by_net, pads_by_net, diff_net_set, cfg))
+    if "power_neckdown" in enabled:
+        findings.extend(
+            check_power_neckdown(
+                segments_by_net,
+                pads_by_net,
+                vias_by_net=vias_by_net,
+                config=cfg,
+            )
+        )
     if "trace_width_uniformity" in enabled:
         findings.extend(
             check_trace_width_uniformity(
@@ -216,6 +230,10 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
         findings.extend(check_agnd_pgnd_single_point_tie(segments_by_net, vias_by_net, pads, pours, cfg))
     if "same_net_overlap" in enabled:
         findings.extend(check_same_net_overlap(segments_by_net, cfg))
+    if "cross_layer_same_net_overlap" in enabled:
+        findings.extend(check_cross_layer_same_net_overlap(segments_by_net, cfg))
+    if "self_crossing" in enabled:
+        findings.extend(check_self_crossing(segments_by_net, cfg))
     mounting_hole_count = 0
     if "mounting_hole_screw_head_clearance" in enabled:
         mh_findings, mounting_hole_count = check_mounting_hole_screw_head_clearance(
@@ -258,6 +276,18 @@ def run_audit(raw: dict[str, Any], config: CheckConfig | None = None) -> dict[st
         findings.extend(
             check_meander_in_via_crossing_zone(
                 segments_by_net, pads_by_net, vias_by_net, diff_pairs, cfg
+            )
+        )
+    if "micro_jog_kink" in enabled:
+        findings.extend(
+            check_micro_jog_kink(
+                segments_by_net, vias_by_net, pads_by_net, diff_net_set, cfg
+            )
+        )
+    if "highspeed_90deg_bend" in enabled:
+        findings.extend(
+            check_highspeed_90deg_bend(
+                segments_by_net, pads_by_net, diff_net_set, cfg
             )
         )
 
@@ -435,7 +465,7 @@ def _finding_sort_key(f: dict[str, Any]) -> tuple[int, int, float, str]:
     )
     if sev_rank == 0 and is_pwr_width:
         sub_rank = 0
-    elif sev_rank == 0 and f.get("check") == "same_net_overlap":
+    elif sev_rank == 0 and f.get("check") in ("same_net_overlap", "cross_layer_same_net_overlap"):
         sub_rank = 1
     elif sev_rank == 0:
         sub_rank = 2

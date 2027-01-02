@@ -13,6 +13,7 @@ from _si.checks_crosstalk_skew import (
     inter_net_crosstalk_spacing,
     via_stub_length,
 )
+from _si.checks_diff_pair_coupling import analyze_diff_pair_coupling_and_vias
 from _si.checks_plane import (
     adjacent_reference_layers,
     check_antipad_slot_crossing,
@@ -61,6 +62,7 @@ __all__ = [
     "Track",
     "Via",
     "adjacent_reference_layers",
+    "analyze_diff_pair_coupling_and_vias",
     "canonical_layer_name",
     "check_antipad_slot_crossing",
     "check_plane_edge_clearance",

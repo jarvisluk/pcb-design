@@ -78,14 +78,42 @@ def _pt_near_pad(x: float, y: float, layer: str | None, pads: list[Pad], margin:
     return False
 
 
+def _segs_share_endpoint(a: Segment, b: Segment, tol: float) -> bool:
+    for ax, ay in ((a.sx, a.sy), (a.ex, a.ey)):
+        for bx, by in ((b.sx, b.sy), (b.ex, b.ey)):
+            if math.hypot(ax - bx, ay - by) <= tol:
+                return True
+    return False
+
+
+def _proper_seg_crossing(
+    a: Segment, b: Segment, eps: float = 0.001
+) -> tuple[float, float, float, float] | None:
+    """Return (t, u, ix, iy) for proper interior-to-interior crossing of non-collinear segments."""
+    la = a.length
+    lb = b.length
+    if la < 1e-6 or lb < 1e-6:
+        return None
+    denom = a.dx * b.dy - a.dy * b.dx
+    if abs(denom) < 1e-12 or abs(denom) / (la * lb) < 1e-6:
+        return None
+    qpx = b.sx - a.sx
+    qpy = b.sy - a.sy
+    t = (qpx * b.dy - qpy * b.dx) / denom
+    u = (qpx * a.dy - qpy * a.dx) / denom
+    if eps < t < 1.0 - eps and eps < u < 1.0 - eps:
+        return (t, u, a.sx + t * a.dx, a.sy + t * a.dy)
+    return None
+
+
 def _split_t_junctions(segs: list[Segment], tol: float) -> list[Segment]:
-    """Split segments where another same-layer segment endpoint lands on their interior."""
+    """Split segments at endpoint-on-interior T-junctions and proper interior X-crossings."""
     if len(segs) <= 1:
         return segs
     tol2 = tol * tol
     split_params: dict[int, list[float]] = defaultdict(list)
 
-    # Spatial grid for fast endpoint lookup
+    # Spatial grid for fast endpoint & segment-pair lookup
     cell = max(tol * 20.0, 1.0)
     pts: list[tuple[float, float]] = []
     for s in segs:
@@ -110,6 +138,31 @@ def _split_t_junctions(segs: list[Segment], tol: float) -> list[Segment]:
             if d2 <= tol2 and 0.0 < t < 1.0:
                 if t * s.length > tol and (1.0 - t) * s.length > tol:
                     split_params[s_idx].append(t)
+
+    # Also detect proper interior-to-interior X-crossings between non-adjacent segments
+    # and split BOTH segments so closed-loop detection sees the exact crossing node.
+    checked_pairs: set[tuple[int, int]] = set()
+    for idxs in grid.values():
+        if len(idxs) < 2:
+            continue
+        for pos_a in range(len(idxs)):
+            i = idxs[pos_a]
+            for pos_b in range(pos_a + 1, len(idxs)):
+                j = idxs[pos_b]
+                if i == j:
+                    continue
+                pair = (i, j) if i < j else (j, i)
+                if pair in checked_pairs:
+                    continue
+                checked_pairs.add(pair)
+                sa, sb = segs[pair[0]], segs[pair[1]]
+                if _segs_share_endpoint(sa, sb, tol):
+                    continue
+                hit = _proper_seg_crossing(sa, sb, eps=0.001)
+                if hit is not None:
+                    t, u, _, _ = hit
+                    split_params[pair[0]].append(t)
+                    split_params[pair[1]].append(u)
 
     if not split_params:
         return segs

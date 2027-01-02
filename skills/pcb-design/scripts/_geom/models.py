@@ -35,6 +35,8 @@ ALL_CHECKS = (
     "crystal_layout_check",
     "sw_bst_via_check",
     "same_net_overlap",
+    "cross_layer_same_net_overlap",
+    "self_crossing",
     "mounting_hole_screw_head_clearance",
     "dangling_trace_stub",
     "same_net_trace_in_pour",
@@ -56,9 +58,12 @@ ALL_CHECKS = (
     "thermal_via_array_density",
     "power_via_ampacity_count",
     "power_trace_ampacity_ipc2152",
+    "power_neckdown",
     "trace_to_board_edge_and_slot_clearance",
     "pad_entry_thermal_symmetry",
     "agnd_pgnd_single_point_tie",
+    "micro_jog_kink",
+    "highspeed_90deg_bend",
 )
 
 
@@ -69,12 +74,14 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "sw_bst_via_check",
         "power_plane_via_transition",
         "same_net_overlap",
+        "cross_layer_same_net_overlap",
         "same_net_trace_in_pour",
         "power_via_ampacity_count",
         "power_trace_ampacity_ipc2152",
+        "power_neckdown",
         "agnd_pgnd_single_point_tie",
     ),
-    "overlap": ("same_net_overlap", "same_net_trace_in_pour"),
+    "overlap": ("same_net_overlap", "cross_layer_same_net_overlap", "same_net_trace_in_pour"),
     "diff_pair": (
         "diff_pair_uncoupled",
         "diff_pair_via_asymmetry",
@@ -84,6 +91,8 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "high_speed_short_via_bridge",
         "diff_pair_via_inline_orientation",
         "meander_in_via_crossing_zone",
+        "micro_jog_kink",
+        "highspeed_90deg_bend",
     ),
     "via": (
         "close_redundant_via",
@@ -107,6 +116,7 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "via_pad_clearance",
         "bad_angle",
         "same_net_overlap",
+        "cross_layer_same_net_overlap",
         "mounting_hole_screw_head_clearance",
         "dangling_trace_stub",
         "trace_to_trace_pad_clearance",
@@ -116,6 +126,7 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "bga_vip_without_pofv_and_microvia",
         "qfn_thermal_via_pitch_and_tenting",
         "thermal_via_array_density",
+        "power_neckdown",
         "trace_to_board_edge_and_slot_clearance",
         "pad_entry_thermal_symmetry",
     ),
@@ -142,13 +153,18 @@ CHECK_GROUPS: dict[str, tuple[str, ...]] = {
         "bad_angle",
         "narrow_serpentine",
         "trace_width_uniformity",
+        "power_neckdown",
         "micro_segment_staircase",
         "staircase_routing",
         "same_net_overlap",
+        "cross_layer_same_net_overlap",
+        "self_crossing",
         "dangling_trace_stub",
         "same_net_trace_in_pour",
         "pad_entry_thermal_symmetry",
         "agnd_pgnd_single_point_tie",
+        "micro_jog_kink",
+        "highspeed_90deg_bend",
     ),
     "crystal": ("crystal_layout_check",),
 }
@@ -462,6 +478,10 @@ class CheckConfig:
     serpentine_parallel_deg: float = 15.0
     neckdown_max_len_mm: float = 1.5
     power_neckdown_max_len_mm: float = 0.8
+    power_neckdown_abs_min_mm: float = 0.25
+    power_neckdown_ratio: float = 0.5
+    power_neckdown_min_run_mm: float = 1.5
+    signal_min_width_warn_mm: float = 0.12
     via_neckdown_max_len_mm: float = 1.5
     power_via_neckdown_max_len_mm: float = 0.0
     hs_via_neckdown_max_len_mm: float = 0.0

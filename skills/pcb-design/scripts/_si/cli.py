@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import _audit_output
 
 from .checks_crosstalk_skew import _P2run_checks
+from .checks_diff_pair_coupling import _check_diff_pair_coupling_and_vias
 from .checks_plane import (
     check_ac_coupling_cap_pad_void_and_placement,
     check_antipad_slot_crossing,
@@ -193,6 +194,13 @@ def run_audit(raw: Dict[str, Any], config: Optional[SIConfig] = None) -> Dict[st
         board2 = _board1_to_p2(board1)
         p2_report = _P2run_checks(board2, config=p2_cfg, only=p2_checks)
         findings.extend(_convert_p2_finding(f) for f in p2_report.findings)
+
+    if (
+        "diff_pair_uncoupled" in enabled
+        or "diff_pair_coupling_loose" in enabled
+        or "diff_pair_via_asymmetry" in enabled
+    ):
+        findings.extend(_check_diff_pair_coupling_and_vias(board1, cfg, enabled))
 
     if "esd_tvs_path_via_and_stub" in enabled:
         findings.extend(_check_esd_tvs_path_via_and_stub(board1, raw, cfg))
